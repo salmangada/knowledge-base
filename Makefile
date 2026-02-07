@@ -1,0 +1,46 @@
+.PHONY: run build dev-infra dev-infra-down proto-gen test lint frontend-dev frontend-build docker-up docker-down
+
+# Go backend
+run:
+	go run cmd/server/main.go
+
+build:
+	go build -o knowledge-base cmd/server/main.go
+
+test:
+	go test ./... -v
+
+lint:
+	golangci-lint run ./...
+
+# Proto generation
+proto-gen:
+	protoc --go_out=. --go-grpc_out=. proto/docreader.proto
+
+# Development infrastructure (postgres, redis, qdrant, neo4j, docreader)
+dev-infra:
+	docker compose -f docker-compose.dev.yml up -d
+
+dev-infra-down:
+	docker compose -f docker-compose.dev.yml down
+
+# Full stack
+docker-up:
+	docker compose up -d --build
+
+docker-down:
+	docker compose down
+
+# Frontend
+frontend-dev:
+	cd frontend && npm run dev
+
+frontend-build:
+	cd frontend && npm run build
+
+# Setup (first-time)
+setup:
+	cp .env.example .env
+	go mod tidy
+	cd frontend && npm install
+	@echo "Setup complete. Edit .env with your API keys, then run 'make dev-infra' and 'make run'"

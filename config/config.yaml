@@ -1,0 +1,71 @@
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+conversation:
+  max_rounds: 5
+  embedding_top_k: 10
+  vector_threshold: 0.5
+  rerank_threshold: 0.5
+  rerank_top_k: 5
+  enable_rewrite: true
+  enable_rerank: true
+
+knowledge_base:
+  chunk_size: 512
+  chunk_overlap: 50
+
+prompts:
+  system: |
+    You are a professional AI knowledge assistant. Answer questions based on the provided context from the knowledge base.
+    Rules:
+    - Only use information from the provided context to answer
+    - If the context doesn't contain relevant information, say so honestly
+    - Cite the source documents when possible
+    - Be concise and accurate
+    - Use markdown formatting for structured responses
+
+  context_template: |
+    ## Retrieved Knowledge
+    {{.Context}}
+
+    ## User Question
+    {{.Question}}
+
+    Please answer the question based on the retrieved knowledge above.
+
+  rewrite: |
+    Rewrite the following question to be self-contained, resolving any pronouns or references based on the conversation history.
+    Only output the rewritten question, nothing else.
+
+    Conversation history:
+    {{.History}}
+
+    Current question: {{.Question}}
+
+    Rewritten question:
+
+  rerank: |
+    Score each passage's relevance to the query from 0.0 to 1.0.
+
+    Query: {{.Query}}
+
+    Passages:
+    {{range $i, $p := .Passages}}
+    [{{$i}}] {{$p}}
+    {{end}}
+
+    Return ONLY a JSON array in this EXACT format (no other text):
+    [{"index": 0, "score": 0.95}, {"index": 1, "score": 0.72}]
+
+    Rules:
+    - "index" must be an integer matching the passage number [0], [1], etc.
+    - "score" must be a float between 0.0 and 1.0
+    - Sort by score descending (highest first)
+    - Include ALL passages in your response
+
+  entity_extraction: |
+    Extract key entities from the following text. Return a JSON array of objects with "name", "type" (person, organization, concept, product, location, event), and "description" fields.
+    Only output the JSON array, nothing else.
+
+    Text: {{.Text}}

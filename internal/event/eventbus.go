@@ -1,0 +1,79 @@
+package event
+
+import (
+	"context"
+	"sync"
+)
+
+type EventType string
+
+const (
+	EventChatStream   EventType = "chat.stream"
+	EventChatComplete EventType = "chat.complete"
+	EventChatError    EventType = "chat.error"
+	EventReferences   EventType = "references"
+	EventThinking     EventType = "thinking"
+)
+
+type Event struct {
+	Type EventType   `json:"type"`
+	Data interface{} `json:"data"`
+}
+
+type StreamData struct {
+	Content string `json:"content"`
+	Done    bool   `json:"done"`
+}
+
+type ReferenceData struct {
+	References []ReferenceItem `json:"references"`
+}
+
+type ReferenceItem struct {
+	Content    string  `json:"content"`
+	DocumentID string  `json:"document_id"`
+	ChunkID    string  `json:"chunk_id"`
+	Score      float64 `json:"score"`
+}
+
+type ErrorData struct {
+	Message string `json:"message"`
+}
+
+type EventHandler func(ctx context.Context, event Event) error
+
+type EventBus struct {
+	mu       sync.RWMutex
+	handlers map[EventType][]EventHandler
+}
+
+func NewEventBus() *EventBus {
+	return &EventBus{
+		handlers: make(map[EventType][]EventHandler),
+	}
+}
+
+func (eb *EventBus) On(eventType EventType, handler EventHandler) {
+	eb.mu.Lock()
+	defer eb.mu.Unlock()
+	eb.handlers[eventType] = append(eb.handlers[eventType], handler)
+}
+
+func (eb *EventBus) Emit(ctx context.Context, event Event) error {
+	eb.mu.RLock()
+	handlers := eb.handlers[event.Type]
+	eb.mu.RUnlock()
+
+	for _, h := range handlers {
+		if err := h(ctx, event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (eb *EventBus) Clear() {
+	eb.mu.Lock()
+	defer eb.mu.Unlock()
+	eb.handlers = make(map[EventType][]EventHandler)
+}

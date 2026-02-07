@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package docreader;
+
+option go_package = "github.com/salman/knowledge-base/proto/docreader";
+
+service DocReader {
+  rpc ParseDocument(ParseRequest) returns (ParseResponse) {}
+}
+
+message ParseRequest {
+  bytes file_content = 1;
+  string file_name = 2;
+  string file_type = 3;
+  int32 chunk_size = 4;
+  int32 chunk_overlap = 5;
+}
+
+message DocChunk {
+  string content = 1;
+  int32 seq = 2;
+  int32 start = 3;
+  int32 end = 4;
+  string metadata = 5;
+}
+
+message ParseResponse {
+  repeated DocChunk chunks = 1;
+  string error = 2;
+}

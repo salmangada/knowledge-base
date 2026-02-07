@@ -1,0 +1,101 @@
+package handler
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/salman/knowledge-base/internal/event"
+	"github.com/salman/knowledge-base/internal/service"
+)
+
+type ChatHandler struct {
+	chatSvc *service.ChatService
+}
+
+func NewChatHandler(chatSvc *service.ChatService) *ChatHandler {
+	return &ChatHandler{chatSvc: chatSvc}
+}
+
+type chatRequest struct {
+	Query            string   `json:"query" binding:"required"`
+	KnowledgeBaseIDs []string `json:"knowledge_base_ids"`
+	Model            string   `json:"model,omitempty"`
+	Provider         string   `json:"provider,omitempty"`
+}
+
+func (h *ChatHandler) Chat(c *gin.Context) {
+	var req chatRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	userID := c.GetString("userID")
+	sessionID := c.Param("session_id")
+
+	chatReq := &service.ChatRequest{
+		SessionID:        sessionID,
+		Query:            req.Query,
+		KnowledgeBaseIDs: req.KnowledgeBaseIDs,
+		Model:            req.Model,
+		Provider:         req.Provider,
+	}
+
+	eventBus := event.NewEventBus()
+
+	// Start chat pipeline in background
+	go func() {
+		if err := h.chatSvc.StreamChat(c.Request.Context(), chatReq, userID, eventBus); err != nil {
+			eventBus.Emit(c.Request.Context(), event.Event{
+				Type: event.EventChatError,
+				Data: event.ErrorData{Message: err.Error()},
+			})
+		}
+	}()
+
+	// Stream SSE to client (blocking)
+	event.StreamToSSE(c, eventBus)
+}
+
+// Session management endpoints
+
+type createSessionRequest struct {
+	Title           string `json:"title"`
+	KnowledgeBaseID string `json:"knowledge_base_id"`
+}
+
+func (h *ChatHandler) CreateSession(c *gin.Context) {
+	var req createSessionRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	userID := c.GetString("userID")
+	session, err := h.chatSvc.CreateSession(c.Request.Context(), userID, req.Title, req.KnowledgeBaseID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusCreated, session)
+}
+
+func (h *ChatHandler) ListSessions(c *gin.Context) {
+	userID := c.GetString("userID")
+	sessions, err := h.chatSvc.ListSessions(c.Request.Context(), userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, sessions)
+}
+
+func (h *ChatHandler) DeleteSession(c *gin.Context) {
+	sessionID := c.Param("id")
+	if err := h.chatSvc.DeleteSession(c.Request.Context(), sessionID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "deleted"})
+}

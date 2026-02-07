@@ -1,0 +1,37 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/knowledge-base
+
+# Go
+/vendor/
+go.sum
+
+# Environment
+.env
+
+# Uploads
+/uploads/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Proto generated
+proto/docreader/*.go
+
+# Temp
+tmp/

@@ -1,0 +1,69 @@
+package router
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/salman/knowledge-base/internal/handler"
+	"github.com/salman/knowledge-base/internal/middleware"
+)
+
+func NewRouter(
+	jwtSecret string,
+	authHandler *handler.AuthHandler,
+	docHandler *handler.DocumentHandler,
+	chatHandler *handler.ChatHandler,
+	searchHandler *handler.SearchHandler,
+	kbHandler *handler.KnowledgeBaseHandler,
+) *gin.Engine {
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(gin.Logger())
+	r.Use(middleware.CORSMiddleware())
+
+	// Health check
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
+	// Public auth routes
+	r.POST("/api/v1/auth/register", authHandler.Register)
+	r.POST("/api/v1/auth/login", authHandler.Login)
+
+	// Protected routes
+	api := r.Group("/api/v1")
+	api.Use(middleware.AuthMiddleware(jwtSecret))
+	{
+		// User
+		api.GET("/auth/me", authHandler.Me)
+
+		// Knowledge Bases
+		kb := api.Group("/knowledge-bases")
+		{
+			kb.POST("", kbHandler.Create)
+			kb.GET("", kbHandler.List)
+			kb.GET("/:id", kbHandler.Get)
+			kb.PUT("/:id", kbHandler.Update)
+			kb.DELETE("/:id", kbHandler.Delete)
+			kb.POST("/:id/documents", docHandler.Upload)
+			kb.GET("/:id/documents", docHandler.List)
+		}
+
+		// Documents
+		api.GET("/documents/:id", docHandler.Get)
+		api.DELETE("/documents/:id", docHandler.Delete)
+
+		// Sessions
+		api.POST("/sessions", chatHandler.CreateSession)
+		api.GET("/sessions", chatHandler.ListSessions)
+		api.DELETE("/sessions/:id", chatHandler.DeleteSession)
+
+		// Chat (SSE streaming)
+		api.POST("/chat/:session_id", chatHandler.Chat)
+
+		// Search
+		api.POST("/search", searchHandler.Search)
+	}
+
+	return r
+}

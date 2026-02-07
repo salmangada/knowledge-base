@@ -1,0 +1,39 @@
+import api from './client'
+import type { Document, KnowledgeBase } from '../types'
+
+// Knowledge Bases
+export const createKnowledgeBase = (name: string, description: string) =>
+  api.post<KnowledgeBase>('/knowledge-bases', { name, description })
+
+export const listKnowledgeBases = () =>
+  api.get<KnowledgeBase[]>('/knowledge-bases')
+
+export const getKnowledgeBase = (id: string) =>
+  api.get<KnowledgeBase>(`/knowledge-bases/${id}`)
+
+export const updateKnowledgeBase = (id: string, data: { name?: string; description?: string }) =>
+  api.put<KnowledgeBase>(`/knowledge-bases/${id}`, data)
+
+export const deleteKnowledgeBase = (id: string) =>
+  api.delete(`/knowledge-bases/${id}`)
+
+// Documents
+export const uploadDocument = (kbId: string, file: File) => {
+  const formData = new FormData()
+  formData.append('file', file)
+  return api.post<Document>(`/knowledge-bases/${kbId}/documents`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 120000,
+  })
+}
+
+export const listDocuments = (kbId: string, page = 1, pageSize = 20) =>
+  api.get<{ documents: Document[]; total: number }>(`/knowledge-bases/${kbId}/documents`, {
+    params: { page, page_size: pageSize },
+  })
+
+export const getDocument = (id: string) =>
+  api.get<Document>(`/documents/${id}`)
+
+export const deleteDocument = (id: string) =>
+  api.delete(`/documents/${id}`)
