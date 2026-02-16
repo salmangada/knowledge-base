@@ -1,9 +1,20 @@
 import re
-from typing import List
+import logging
+from typing import List, Tuple
+
+logger = logging.getLogger(__name__)
+
+# Regex to detect a markdown heading line
+_HEADING_RE = re.compile(r"^#{1,6}\s+\S", re.MULTILINE)
 
 
 class TextSplitter:
-    """Recursive character text splitter with configurable chunk size and overlap."""
+    """Structure-aware text splitter that preserves markdown formatting.
+
+    Protects tables, code blocks, math formulas, images/links, and headings
+    from being split across chunks. Headings are always kept with the
+    content that follows them.
+    """
 
     def __init__(
         self,
@@ -13,85 +24,155 @@ class TextSplitter:
     ):
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
-        self.separators = separators or ["\n\n", "\n", ". ", " ", ""]
+        self.separators = separators or ["\n\n", "\n", ". ", " "]
+
+        # Patterns for structures that must not be split
+        self._protected_patterns = [
+            # Markdown headings together with the paragraph that follows
+            # (heading line + optional blank line + following non-empty lines until next blank line or heading)
+            r"(?m)^#{1,6}\s+.+(?:\n(?!#{1,6}\s|\n).*)*",
+            # Markdown tables: header row + separator row + data rows
+            r"(?m)(^\|.*\|[ \t]*\r?\n(?:[ \t]*\r?\n)?^\|\s*:?--+.*\r?\n(?:^\|.*\|\r?\n?)*)",
+            # Fenced code blocks
+            r"```[\s\S]*?```",
+            # Math blocks
+            r"\$\$[\s\S]*?\$\$",
+            # Images and links
+            r"!\[.*?\]\(.*?\)|\[.*?\]\(.*?\)",
+        ]
 
     def split(self, text: str) -> List[str]:
         if not text:
             return []
 
-        # Clean up text
         text = text.strip()
         text = re.sub(r"\n{3,}", "\n\n", text)
 
-        chunks = self._recursive_split(text, self.separators)
+        units = self._split_into_units(text)
+        chunks = self._build_chunks(units)
 
-        # Merge small chunks
-        merged = self._merge_chunks(chunks)
+        return [c for c in chunks if c.strip()]
 
-        return merged
+    def _split_into_units(self, text: str) -> List[str]:
+        """Split text into units, keeping protected structures intact.
 
-    def _recursive_split(self, text: str, separators: List[str]) -> List[str]:
-        if len(text) <= self.chunk_size:
-            return [text] if text.strip() else []
+        Protected structures (tables, code blocks, headings with their content,
+        math, images) are kept as single indivisible units. Everything else is
+        split by separators.
+        """
 
-        # Find the best separator
-        separator = separators[-1]
-        for sep in separators:
-            if sep in text:
-                separator = sep
-                break
+        # Find all protected ranges
+        protected_ranges: List[Tuple[int, int]] = []
+        for pattern in self._protected_patterns:
+            for match in re.finditer(pattern, text):
+                if match.group(0).strip():
+                    protected_ranges.append((match.start(), match.end()))
 
-        splits = text.split(separator) if separator else list(text)
+        # Sort by start position
+        protected_ranges.sort(key=lambda x: x[0])
+
+        # Merge overlapping ranges
+        if protected_ranges:
+            merged = []
+            cur_start, cur_end = protected_ranges[0]
+            for next_start, next_end in protected_ranges[1:]:
+                if next_start <= cur_end:
+                    cur_end = max(cur_end, next_end)
+                else:
+                    merged.append((cur_start, cur_end))
+                    cur_start, cur_end = next_start, next_end
+            merged.append((cur_start, cur_end))
+            protected_ranges = merged
+
+        # Build separator regex that preserves separators as separate units
+        separator_pattern = f"({'|'.join(re.escape(s) for s in self.separators)})"
+
+        units = []
+        last_end = 0
+
+        for start, end in protected_ranges:
+            # Split non-protected text before this range
+            if start > last_end:
+                pre_text = text[last_end:start]
+                segments = re.split(separator_pattern, pre_text)
+                units.extend([s for s in segments if s])
+
+            # Add the protected block as one indivisible unit
+            units.append(text[start:end])
+            last_end = end
+
+        # Handle text after the last protected range
+        if last_end < len(text):
+            post_text = text[last_end:]
+            segments = re.split(separator_pattern, post_text)
+            units.extend([s for s in segments if s])
+
+        return units
+
+    def _build_chunks(self, units: List[str]) -> List[str]:
+        """Build chunks from units, respecting chunk_size and overlap.
+
+        Never starts a new chunk with a separator. If a heading unit would
+        end up at the tail of a chunk, it's pushed to the next chunk so it
+        stays with its content.
+        """
+        if not units:
+            return []
 
         chunks = []
-        current = ""
-        for split in splits:
-            piece = split if not separator else split + separator
-            if len(current) + len(piece) <= self.chunk_size:
-                current += piece
-            else:
-                if current.strip():
-                    chunks.append(current.strip())
-                if len(piece) > self.chunk_size and len(separators) > 1:
-                    sub_chunks = self._recursive_split(
-                        piece, separators[1:]
-                    )
-                    chunks.extend(sub_chunks)
-                    current = ""
-                else:
-                    current = piece
+        current_chunk: List[str] = []
+        current_size = 0
 
-        if current.strip():
-            chunks.append(current.strip())
+        for idx, unit in enumerate(units):
+            unit_size = len(unit)
+
+            # If adding this unit exceeds chunk_size, finalize current chunk
+            if current_size + unit_size > self.chunk_size and current_chunk:
+                # Before finalizing: if the last unit in current_chunk is a heading,
+                # pop it and push it to the next chunk so the heading stays with its content
+                heading_carry = []
+                while current_chunk and _HEADING_RE.match(current_chunk[-1]):
+                    heading_carry.insert(0, current_chunk.pop())
+
+                if current_chunk:
+                    chunk_text = "".join(current_chunk)
+                    chunks.append(chunk_text)
+
+                    # Calculate overlap from complete units at end of chunk
+                    if self.chunk_overlap > 0:
+                        overlap_units = []
+                        overlap_size = 0
+                        for u in reversed(current_chunk):
+                            if overlap_size + len(u) > self.chunk_overlap:
+                                break
+                            overlap_units.insert(0, u)
+                            overlap_size += len(u)
+
+                        # Remove leading separator-only units from overlap
+                        start_idx = 0
+                        for i, u in enumerate(overlap_units):
+                            if all(c in self.separators for c in u):
+                                start_idx = i + 1
+                            else:
+                                break
+
+                        current_chunk = overlap_units[start_idx:] + heading_carry
+                        current_size = sum(len(u) for u in current_chunk)
+                    else:
+                        current_chunk = heading_carry
+                        current_size = sum(len(u) for u in heading_carry)
+                else:
+                    # Only headings were in the chunk, just carry them forward
+                    current_chunk = heading_carry
+                    current_size = sum(len(u) for u in heading_carry)
+
+            current_chunk.append(unit)
+            current_size += unit_size
+
+        # Add the last chunk
+        if current_chunk:
+            chunk_text = "".join(current_chunk)
+            chunks.append(chunk_text)
 
         return chunks
 
-    def _merge_chunks(self, chunks: List[str]) -> List[str]:
-        if not chunks:
-            return []
-
-        merged = []
-        for chunk in chunks:
-            if not chunk.strip():
-                continue
-
-            if (
-                merged
-                and len(merged[-1]) + len(chunk) <= self.chunk_size
-                and len(merged[-1]) < self.chunk_size // 2
-            ):
-                merged[-1] = merged[-1] + "\n" + chunk
-            else:
-                # Add overlap from previous chunk
-                if merged and self.chunk_overlap > 0:
-                    prev = merged[-1]
-                    overlap_text = prev[-self.chunk_overlap :]
-                    # Only add overlap if it starts at a word boundary
-                    space_idx = overlap_text.find(" ")
-                    if space_idx > 0:
-                        overlap_text = overlap_text[space_idx + 1 :]
-                    if overlap_text:
-                        chunk = overlap_text + " " + chunk
-                merged.append(chunk.strip())
-
-        return merged

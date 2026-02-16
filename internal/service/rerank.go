@@ -9,16 +9,17 @@ import (
 	"strings"
 
 	"github.com/salman/knowledge-base/internal/config"
+	"github.com/salman/knowledge-base/internal/service/llm"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
 type RerankService struct {
-	llm    LLMClient
+	llm    llm.Client
 	config *config.Config
 }
 
-func NewRerankService(llm LLMClient, cfg *config.Config) *RerankService {
-	return &RerankService{llm: llm, config: cfg}
+func NewRerankService(l llm.Client, cfg *config.Config) *RerankService {
+	return &RerankService{llm: l, config: cfg}
 }
 
 type RerankResult struct {
@@ -41,9 +42,9 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 	prompt = strings.Replace(prompt, "{{.Query}}", query, 1)
 	prompt = strings.Replace(prompt, "{{range $i, $p := .Passages}}\n[{{$i}}] {{$p}}\n{{end}}", passagesBuilder.String(), 1)
 
-	resp, err := r.llm.Chat(ctx, []ChatMessage{
+	resp, err := r.llm.Chat(ctx, []llm.Message{
 		{Role: "user", Content: prompt},
-	}, ChatOptions{Temperature: 0.0, MaxTokens: 1024})
+	}, llm.Options{Temperature: 0.0, MaxTokens: 1024})
 	if err != nil {
 		log.Printf("Rerank LLM call failed, returning original order: %v", err)
 		return results, nil

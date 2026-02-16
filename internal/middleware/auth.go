@@ -44,6 +44,35 @@ func AuthMiddleware(jwtSecret string) gin.HandlerFunc {
 	}
 }
 
+// OptionalAuthMiddleware sets userID/email from JWT if present,
+// but does not reject requests without a token.
+func OptionalAuthMiddleware(jwtSecret string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		authHeader := c.GetHeader("Authorization")
+		if authHeader == "" {
+			c.Next()
+			return
+		}
+
+		tokenString := strings.TrimPrefix(authHeader, "Bearer ")
+		if tokenString == authHeader {
+			c.Next()
+			return
+		}
+
+		claims := &Claims{}
+		token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
+			return []byte(jwtSecret), nil
+		})
+		if err == nil && token.Valid {
+			c.Set("userID", claims.UserID)
+			c.Set("email", claims.Email)
+		}
+
+		c.Next()
+	}
+}
+
 func GenerateToken(jwtSecret, userID, email string, expiry time.Duration) (string, error) {
 	claims := &Claims{
 		UserID: userID,

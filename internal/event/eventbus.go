@@ -13,6 +13,7 @@ const (
 	EventChatError    EventType = "chat.error"
 	EventReferences   EventType = "references"
 	EventThinking     EventType = "thinking"
+	EventWebSources   EventType = "web_sources"
 )
 
 type Event struct {
@@ -38,6 +39,16 @@ type ReferenceItem struct {
 
 type ErrorData struct {
 	Message string `json:"message"`
+}
+
+type WebSource struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Snippet string `json:"snippet"`
+}
+
+type WebSourceData struct {
+	Sources []WebSource `json:"sources"`
 }
 
 type EventHandler func(ctx context.Context, event Event) error

@@ -12,13 +12,14 @@ import (
 	"github.com/salman/knowledge-base/internal/event"
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
+	"github.com/salman/knowledge-base/internal/service/llm"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
 type ChatService struct {
 	searchSvc   *SearchService
 	rerankSvc   *RerankService
-	llmClients  map[LLMProvider]LLMClient
+	llmClients  map[llm.Provider]llm.Client
 	messageRepo repository.MessageRepository
 	sessionRepo repository.SessionRepository
 	config      *config.Config
@@ -27,7 +28,7 @@ type ChatService struct {
 func NewChatService(
 	searchSvc *SearchService,
 	rerankSvc *RerankService,
-	llmClients map[LLMProvider]LLMClient,
+	llmClients map[llm.Provider]llm.Client,
 	messageRepo repository.MessageRepository,
 	sessionRepo repository.SessionRepository,
 	cfg *config.Config,
@@ -53,7 +54,7 @@ type ChatRequest struct {
 type chatPipelineContext struct {
 	request        *ChatRequest
 	userID         string
-	history        []ChatMessage
+	history        []llm.Message
 	rewrittenQuery string
 	searchResults  []*vectorstore.SearchResult
 	rerankResults  []*vectorstore.SearchResult
@@ -144,9 +145,9 @@ func (s *ChatService) loadHistory(ctx context.Context, pCtx *chatPipelineContext
 		return err
 	}
 
-	pCtx.history = make([]ChatMessage, 0, len(messages))
+	pCtx.history = make([]llm.Message, 0, len(messages))
 	for _, msg := range messages {
-		pCtx.history = append(pCtx.history, ChatMessage{
+		pCtx.history = append(pCtx.history, llm.Message{
 			Role:    string(msg.Role),
 			Content: msg.Content,
 		})
@@ -179,9 +180,9 @@ func (s *ChatService) rewriteQuery(ctx context.Context, pCtx *chatPipelineContex
 	if llmClient == nil {
 		return fmt.Errorf("no LLM client available")
 	}
-	resp, err := llmClient.Chat(ctx, []ChatMessage{
+	resp, err := llmClient.Chat(ctx, []llm.Message{
 		{Role: "user", Content: prompt},
-	}, ChatOptions{Temperature: 0.1, MaxTokens: 256})
+	}, llm.Options{Temperature: 0.1, MaxTokens: 256})
 	if err != nil {
 		return err
 	}
@@ -258,7 +259,7 @@ func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineCont
 		return fmt.Errorf("no LLM client available. Please configure OPENAI_API_KEY or ANTHROPIC_API_KEY")
 	}
 
-	messages := []ChatMessage{
+	messages := []llm.Message{
 		{Role: "system", Content: s.config.Prompts.System},
 	}
 
@@ -267,18 +268,18 @@ func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineCont
 
 	// Add context + question
 	if pCtx.finalContext != "" {
-		messages = append(messages, ChatMessage{
+		messages = append(messages, llm.Message{
 			Role:    "user",
 			Content: pCtx.finalContext,
 		})
 	} else {
-		messages = append(messages, ChatMessage{
+		messages = append(messages, llm.Message{
 			Role:    "user",
 			Content: pCtx.request.Query,
 		})
 	}
 
-	opts := ChatOptions{
+	opts := llm.Options{
 		Model:       pCtx.request.Model,
 		Temperature: 0.7,
 		MaxTokens:   4096,
@@ -330,6 +331,20 @@ func (s *ChatService) saveMessages(ctx context.Context, pCtx *chatPipelineContex
 		return err
 	}
 
+	// Auto-title session on first message
+	if len(pCtx.history) == 0 {
+		title := pCtx.request.Query
+		if len(title) > 60 {
+			title = title[:57] + "..."
+		}
+		if session, err := s.sessionRepo.GetByID(ctx, pCtx.request.SessionID); err == nil {
+			session.Title = title
+			if err := s.sessionRepo.Update(ctx, session); err != nil {
+				log.Printf("Failed to auto-title session: %v", err)
+			}
+		}
+	}
+
 	// Build references JSON for assistant message
 	refsJSON := "[]"
 	if len(pCtx.rerankResults) > 0 {
@@ -358,34 +373,8 @@ func (s *ChatService) saveMessages(ctx context.Context, pCtx *chatPipelineContex
 	return s.messageRepo.Create(ctx, assistantMsg)
 }
 
-func (s *ChatService) getLLMClient(provider string) LLMClient {
-	switch LLMProvider(provider) {
-	case ProviderClaude:
-		if client, ok := s.llmClients[ProviderClaude]; ok {
-			return client
-		}
-	case ProviderOpenAI:
-		if client, ok := s.llmClients[ProviderOpenAI]; ok {
-			return client
-		}
-	case ProviderOllama:
-		if client, ok := s.llmClients[ProviderOllama]; ok {
-			return client
-		}
-	}
-
-	// Default: try OpenAI first, then Claude, then Ollama
-	if client, ok := s.llmClients[ProviderOpenAI]; ok {
-		return client
-	}
-	if client, ok := s.llmClients[ProviderClaude]; ok {
-		return client
-	}
-	if client, ok := s.llmClients[ProviderOllama]; ok {
-		return client
-	}
-
-	return nil
+func (s *ChatService) getLLMClient(provider string) llm.Client {
+	return llm.Resolve(s.llmClients, provider)
 }
 
 // CreateSession creates a new chat session
@@ -404,6 +393,25 @@ func (s *ChatService) CreateSession(ctx context.Context, userID, title, kbID str
 
 func (s *ChatService) ListSessions(ctx context.Context, userID string) ([]*models.Session, error) {
 	return s.sessionRepo.ListByUserID(ctx, userID)
+}
+
+func (s *ChatService) GetMessages(ctx context.Context, sessionID string, limit int) ([]*models.Message, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	return s.messageRepo.GetRecentBySession(ctx, sessionID, limit)
+}
+
+func (s *ChatService) UpdateSession(ctx context.Context, sessionID, title string) (*models.Session, error) {
+	session, err := s.sessionRepo.GetByID(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	session.Title = title
+	if err := s.sessionRepo.Update(ctx, session); err != nil {
+		return nil, err
+	}
+	return session, nil
 }
 
 func (s *ChatService) DeleteSession(ctx context.Context, sessionID string) error {

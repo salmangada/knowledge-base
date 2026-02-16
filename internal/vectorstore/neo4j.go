@@ -14,11 +14,19 @@ func sanitizeLabel(kbID string) string {
 	return "Entity_" + strings.ReplaceAll(kbID, "-", "_")
 }
 
+type EntityRelation struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Relation string `json:"relation"`
+}
+
 type GraphEntity struct {
-	Name        string   `json:"name"`
-	Type        string   `json:"type"`
-	Description string   `json:"description"`
-	ChunkIDs    []string `json:"chunk_ids"`
+	Name        string           `json:"name"`
+	Type        string           `json:"type"`
+	Description string           `json:"description"`
+	DocumentID  string           `json:"document_id"`
+	ChunkIDs    []string         `json:"chunk_ids"`
+	Relations   []EntityRelation `json:"relations,omitempty"`
 }
 
 type GraphRelation struct {
@@ -59,6 +67,7 @@ func (n *Neo4jStore) AddEntities(ctx context.Context, kbID string, entities []*G
 				MERGE (e:%s {name: $name})
 				SET e.type = $type,
 				    e.description = $description,
+				    e.document_id = $document_id,
 				    e.chunk_ids = $chunk_ids
 			`, label)
 
@@ -66,6 +75,7 @@ func (n *Neo4jStore) AddEntities(ctx context.Context, kbID string, entities []*G
 				"name":        entity.Name,
 				"type":        entity.Type,
 				"description": entity.Description,
+				"document_id": entity.DocumentID,
 				"chunk_ids":   entity.ChunkIDs,
 			})
 			if err != nil {
@@ -121,7 +131,7 @@ func (n *Neo4jStore) SearchEntities(ctx context.Context, kbID string, entityName
 			WHERE e.name IN $names
 			OPTIONAL MATCH (e)-[r:RELATES_TO]-(related:%s)
 			RETURN e.name AS name, e.type AS type, e.description AS description,
-			       e.chunk_ids AS chunk_ids,
+			       e.document_id AS document_id, e.chunk_ids AS chunk_ids,
 			       collect(DISTINCT {name: related.name, type: related.type, relation: r.type}) AS relations
 			LIMIT $limit
 		`, label, label)
@@ -140,17 +150,39 @@ func (n *Neo4jStore) SearchEntities(ctx context.Context, kbID string, entityName
 			name, _ := record.Get("name")
 			entityType, _ := record.Get("type")
 			description, _ := record.Get("description")
+			documentID, _ := record.Get("document_id")
 			chunkIDs, _ := record.Get("chunk_ids")
+			relations, _ := record.Get("relations")
 
 			entity := &GraphEntity{
 				Name:        fmt.Sprintf("%v", name),
 				Type:        fmt.Sprintf("%v", entityType),
 				Description: fmt.Sprintf("%v", description),
+				DocumentID:  fmt.Sprintf("%v", documentID),
 			}
 
 			if ids, ok := chunkIDs.([]interface{}); ok {
 				for _, id := range ids {
 					entity.ChunkIDs = append(entity.ChunkIDs, fmt.Sprintf("%v", id))
+				}
+			}
+
+			// Parse relations from the collected map results
+			if rels, ok := relations.([]interface{}); ok {
+				for _, rel := range rels {
+					if relMap, ok := rel.(map[string]interface{}); ok {
+						relName := fmt.Sprintf("%v", relMap["name"])
+						relType := fmt.Sprintf("%v", relMap["type"])
+						relRelation := fmt.Sprintf("%v", relMap["relation"])
+						// Skip empty relations (from OPTIONAL MATCH with no results)
+						if relName != "<nil>" && relName != "" {
+							entity.Relations = append(entity.Relations, EntityRelation{
+								Name:     relName,
+								Type:     relType,
+								Relation: relRelation,
+							})
+						}
+					}
 				}
 			}
 
@@ -165,6 +197,23 @@ func (n *Neo4jStore) SearchEntities(ctx context.Context, kbID string, entityName
 	}
 
 	return result.([]*GraphEntity), nil
+}
+
+func (n *Neo4jStore) DeleteByDocumentID(ctx context.Context, kbID string, docID string) error {
+	session := n.driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeWrite})
+	defer session.Close(ctx)
+
+	label := sanitizeLabel(kbID)
+
+	_, err := session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (interface{}, error) {
+		query := fmt.Sprintf(`MATCH (e:%s {document_id: $doc_id}) DETACH DELETE e`, label)
+		_, err := tx.Run(ctx, query, map[string]interface{}{
+			"doc_id": docID,
+		})
+		return nil, err
+	})
+
+	return err
 }
 
 func (n *Neo4jStore) DeleteByKnowledgeBase(ctx context.Context, kbID string) error {

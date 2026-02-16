@@ -15,6 +15,7 @@ import (
 	"github.com/salman/knowledge-base/internal/config"
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
+	"github.com/salman/knowledge-base/internal/service/llm"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
@@ -26,7 +27,7 @@ type DocumentService struct {
 	embedding *EmbeddingService
 	qdrant    *vectorstore.QdrantStore
 	neo4j     *vectorstore.Neo4jStore
-	llm       LLMClient
+	llm       llm.Client
 	config    *config.Config
 }
 
@@ -38,7 +39,7 @@ func NewDocumentService(
 	embedding *EmbeddingService,
 	qdrant *vectorstore.QdrantStore,
 	neo4j *vectorstore.Neo4jStore,
-	llm LLMClient,
+	l llm.Client,
 	cfg *config.Config,
 ) *DocumentService {
 	return &DocumentService{
@@ -49,7 +50,7 @@ func NewDocumentService(
 		embedding: embedding,
 		qdrant:    qdrant,
 		neo4j:     neo4j,
-		llm:       llm,
+		llm:       l,
 		config:    cfg,
 	}
 }
@@ -199,8 +200,15 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 	}
 
 	// Step 6: (Optional) Extract entities for Neo4j
+	log.Printf("Neo4j entity extraction check: neo4j=%v, enable=%v, llm=%v", s.neo4j != nil, s.config.Neo4j.Enable, s.llm != nil)
 	if s.neo4j != nil && s.config.Neo4j.Enable {
-		s.extractAndStoreEntities(ctx, doc, chunks)
+		if s.llm == nil {
+			log.Printf("Skipping entity extraction: no LLM client configured")
+		} else {
+			s.extractAndStoreEntities(ctx, doc, chunks)
+		}
+	} else {
+		log.Printf("Skipping entity extraction: neo4j_nil=%v, neo4j_enable=%v", s.neo4j == nil, s.config.Neo4j.Enable)
 	}
 
 	// Step 7: Update document status
@@ -233,26 +241,26 @@ func (s *DocumentService) extractAndStoreEntities(ctx context.Context, doc *mode
 
 	prompt := strings.Replace(s.config.Prompts.EntityExtraction, "{{.Text}}", combinedText.String(), 1)
 
-	resp, err := s.llm.Chat(ctx, []ChatMessage{
+	resp, err := s.llm.Chat(ctx, []llm.Message{
 		{Role: "user", Content: prompt},
-	}, ChatOptions{Temperature: 0.1, MaxTokens: 2048})
+	}, llm.Options{Temperature: 0.1, MaxTokens: 2048})
 	if err != nil {
 		log.Printf("Entity extraction failed: %v", err)
 		return
 	}
 
 	// Parse entities from response
-	entities := parseEntities(resp, chunks)
+	entities := parseEntities(resp, doc.ID, chunks)
 	if len(entities) > 0 {
 		if err := s.neo4j.AddEntities(ctx, doc.KnowledgeBaseID, entities); err != nil {
 			log.Printf("Failed to store entities in neo4j: %v", err)
 		} else {
-			log.Printf("Stored %d entities in neo4j", len(entities))
+			log.Printf("Stored %d entities in neo4j for document %s", len(entities), doc.ID)
 		}
 	}
 }
 
-func parseEntities(response string, chunks []*models.Chunk) []*vectorstore.GraphEntity {
+func parseEntities(response string, documentID string, chunks []*models.Chunk) []*vectorstore.GraphEntity {
 	// Try to extract JSON array from response
 	response = strings.TrimSpace(response)
 	start := strings.Index(response, "[")
@@ -284,6 +292,7 @@ func parseEntities(response string, chunks []*models.Chunk) []*vectorstore.Graph
 			Name:        e.Name,
 			Type:        e.Type,
 			Description: e.Description,
+			DocumentID:  documentID,
 			ChunkIDs:    chunkIDs,
 		})
 	}
@@ -305,6 +314,10 @@ func (s *DocumentService) Get(ctx context.Context, id string) (*models.Document,
 	return s.docRepo.GetByID(ctx, id)
 }
 
+func (s *DocumentService) GetChunks(ctx context.Context, docID string) ([]*models.Chunk, error) {
+	return s.chunkRepo.ListByDocumentID(ctx, docID)
+}
+
 func (s *DocumentService) Delete(ctx context.Context, id string) error {
 	doc, err := s.docRepo.GetByID(ctx, id)
 	if err != nil {
@@ -315,6 +328,13 @@ func (s *DocumentService) Delete(ctx context.Context, id string) error {
 	dimension := s.embedding.Dimension()
 	if err := s.qdrant.DeleteByDocumentID(ctx, dimension, id); err != nil {
 		log.Printf("Failed to delete vectors from qdrant: %v", err)
+	}
+
+	// Delete entities from Neo4j
+	if s.neo4j != nil && s.config.Neo4j.Enable {
+		if err := s.neo4j.DeleteByDocumentID(ctx, doc.KnowledgeBaseID, id); err != nil {
+			log.Printf("Failed to delete entities from neo4j: %v", err)
+		}
 	}
 
 	// Delete chunks from DB

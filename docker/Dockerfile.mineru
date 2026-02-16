@@ -1,0 +1,24 @@
+# MinerU API service for PDF parsing with ML-based layout detection
+# Requires NVIDIA GPU with 8GB+ VRAM
+# Only used when started with: docker compose --profile gpu up -d
+
+FROM python:3.11-slim AS base
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    libgl1 \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Install MinerU with all dependencies
+RUN pip install --no-cache-dir "mineru[full]" "uvicorn[standard]" fastapi python-multipart
+
+# Download models on build (avoids first-run delay)
+RUN mineru-models-download
+
+EXPOSE 8000
+
+# Start the MinerU API server
+CMD ["mineru-api", "--host", "0.0.0.0", "--port", "8000"]

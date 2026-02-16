@@ -14,6 +14,7 @@ export const useChatStore = defineStore('chat', () => {
   const currentSession = ref<Session | null>(null)
   const messages = ref<ChatMessage[]>([])
   const streaming = ref(false)
+  const loadingMessages = ref(false)
   const currentReferences = ref<ReferenceItem[]>([])
   let abortController: AbortController | null = null
 
@@ -39,6 +40,37 @@ export const useChatStore = defineStore('chat', () => {
     currentSession.value = session
     messages.value = []
     currentReferences.value = []
+
+    // Load messages from backend
+    loadingMessages.value = true
+    try {
+      const { data } = await chatApi.getSessionMessages(session.id)
+      const msgs = data.messages || []
+      messages.value = msgs.map((m: any) => ({
+        role: m.role,
+        content: m.content,
+        references: m.references ? (typeof m.references === 'string' ? JSON.parse(m.references) : m.references) : undefined,
+      }))
+    } catch (err) {
+      console.error('Failed to load messages:', err)
+    } finally {
+      loadingMessages.value = false
+    }
+  }
+
+  async function renameSession(id: string, title: string) {
+    try {
+      const { data } = await chatApi.updateSession(id, title)
+      const idx = sessions.value.findIndex((s) => s.id === id)
+      if (idx !== -1) {
+        sessions.value[idx] = data
+      }
+      if (currentSession.value?.id === id) {
+        currentSession.value = data
+      }
+    } catch (err) {
+      console.error('Failed to rename session:', err)
+    }
   }
 
   async function deleteSessionById(id: string) {
@@ -53,6 +85,8 @@ export const useChatStore = defineStore('chat', () => {
   function sendMessage(query: string, kbIds: string[], model?: string, provider?: string) {
     if (!currentSession.value || streaming.value) return
 
+    const isFirstMessage = messages.value.length === 0
+
     // Add user message
     messages.value.push({ role: 'user', content: query })
 
@@ -63,8 +97,10 @@ export const useChatStore = defineStore('chat', () => {
     streaming.value = true
     currentReferences.value = []
 
+    const sessionId = currentSession.value.id
+
     abortController = chatApi.streamChat(
-      currentSession.value.id,
+      sessionId,
       { query, knowledge_base_ids: kbIds, model, provider },
       {
         onStream: (content: string) => {
@@ -76,6 +112,10 @@ export const useChatStore = defineStore('chat', () => {
         },
         onComplete: () => {
           streaming.value = false
+          // Refresh session title after first message (auto-titled by backend)
+          if (isFirstMessage) {
+            refreshSessionTitle(sessionId)
+          }
         },
         onError: (error: string) => {
           messages.value[assistantIdx].content += `\n\n**Error:** ${error}`
@@ -83,6 +123,18 @@ export const useChatStore = defineStore('chat', () => {
         },
       }
     )
+  }
+
+  async function refreshSessionTitle(sessionId: string) {
+    try {
+      await fetchSessions()
+      const updated = sessions.value.find((s) => s.id === sessionId)
+      if (updated && currentSession.value?.id === sessionId) {
+        currentSession.value = updated
+      }
+    } catch {
+      // ignore
+    }
   }
 
   function stopStreaming() {
@@ -98,10 +150,12 @@ export const useChatStore = defineStore('chat', () => {
     currentSession,
     messages,
     streaming,
+    loadingMessages,
     currentReferences,
     fetchSessions,
     createSession,
     selectSession,
+    renameSession,
     deleteSessionById,
     sendMessage,
     stopStreaming,

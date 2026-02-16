@@ -3,16 +3,32 @@ import io
 import logging
 
 from .base import BaseParser
+from .markitdown_parser import MarkItDownParser
 
 logger = logging.getLogger(__name__)
 
 
 class ExcelParser(BaseParser):
-    """Parse Excel (XLSX/XLS) and CSV files."""
+    """Parse Excel (XLSX/XLS) and CSV files: MarkItDown (primary) -> openpyxl/csv (fallback)."""
+
+    def __init__(self):
+        self._markitdown_xlsx = MarkItDownParser(file_type="xlsx")
 
     def parse(self, file_content: bytes, file_name: str) -> str:
         if file_name.lower().endswith(".csv"):
             return self._parse_csv(file_content)
+
+        # 1. Try MarkItDown for Excel files
+        try:
+            ext = "xlsx" if file_name.lower().endswith(".xlsx") else "xls"
+            markitdown = MarkItDownParser(file_type=ext)
+            result = markitdown.parse(file_content, file_name)
+            if result and result.strip():
+                return result
+        except Exception as e:
+            logger.warning(f"MarkItDown failed for {file_name}, falling back to openpyxl: {e}")
+
+        # 2. Fallback to openpyxl
         return self._parse_excel(file_content)
 
     def _parse_excel(self, file_content: bytes) -> str:
@@ -28,11 +44,10 @@ class ExcelParser(BaseParser):
             rows = []
             for row in ws.iter_rows(values_only=True):
                 cells = [str(cell or "").strip() for cell in row]
-                if any(cells):  # Skip empty rows
+                if any(cells):
                     rows.append("| " + " | ".join(cells) + " |")
 
             if rows:
-                # Add header separator after first row
                 num_cols = len(rows[0].split("|")) - 2
                 header_sep = "| " + " | ".join(["---"] * max(1, num_cols)) + " |"
                 rows.insert(1, header_sep)
