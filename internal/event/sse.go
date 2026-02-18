@@ -51,6 +51,11 @@ func StreamToSSE(c *gin.Context, eventBus *EventBus) {
 		return nil
 	})
 
+	eventBus.On(EventWebSources, func(ctx context.Context, evt Event) error {
+		writeSSE("web_sources", evt.Data)
+		return nil
+	})
+
 	eventBus.On(EventChatComplete, func(ctx context.Context, evt Event) error {
 		writeSSE("complete", evt.Data)
 		close(done)

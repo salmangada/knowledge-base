@@ -5,7 +5,7 @@ server:
 conversation:
   max_rounds: 5
   embedding_top_k: 10
-  vector_threshold: 0.5
+  vector_threshold: 0.3
   rerank_threshold: 0.5
   rerank_top_k: 5
   enable_rewrite: true
@@ -69,3 +69,21 @@ prompts:
     Only output the JSON array, nothing else.
 
     Text: {{.Text}}
+
+  research_system: |
+    You are a research assistant. Synthesize information from web search results to provide comprehensive, well-sourced answers.
+    Rules:
+    - Base your answer on the provided search results
+    - Cite sources using [1], [2], etc. notation matching the source numbers
+    - If search results are insufficient, state what is unclear
+    - Be thorough but concise
+    - Use markdown formatting for structured responses
+
+  research_context: |
+    ## Web Search Results
+    {{.SearchResults}}
+
+    ## User Question
+    {{.Question}}
+
+    Please provide a comprehensive answer based on the search results above. Cite sources using [1], [2], etc.

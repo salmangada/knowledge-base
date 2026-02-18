@@ -1,1 +1,146 @@
 @import "tailwindcss";
+
+@theme {
+  --color-primary-50: #eff6ff;
+  --color-primary-100: #dbeafe;
+  --color-primary-200: #bfdbfe;
+  --color-primary-300: #93c5fd;
+  --color-primary-400: #60a5fa;
+  --color-primary-500: #3b82f6;
+  --color-primary-600: #2563eb;
+  --color-primary-700: #1d4ed8;
+  --color-primary-800: #1e40af;
+  --color-primary-900: #1e3a8a;
+
+  --color-surface: #ffffff;
+  --color-surface-secondary: #f8fafc;
+  --color-surface-tertiary: #f1f5f9;
+  --color-border: #e2e8f0;
+
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+
+  --shadow-card: 0 1px 3px 0 rgb(0 0 0 / 0.04), 0 1px 2px -1px rgb(0 0 0 / 0.04);
+  --shadow-card-hover: 0 4px 6px -1px rgb(0 0 0 / 0.07), 0 2px 4px -2px rgb(0 0 0 / 0.05);
+  --shadow-elevated: 0 10px 15px -3px rgb(0 0 0 / 0.08), 0 4px 6px -4px rgb(0 0 0 / 0.04);
+}
+
+html {
+  scroll-behavior: smooth;
+  -webkit-font-smoothing: antialiased;
+  overflow-y: scroll;
+}
+
+/* Prevent layout shift on route change */
+main {
+  min-height: calc(100vh - 3.5rem);
+}
+
+/* Markdown code block styling */
+.prose pre {
+  background-color: #1e293b;
+  border-radius: 0.5rem;
+  padding: 1rem;
+  overflow-x: auto;
+}
+
+.prose code:not(pre code) {
+  background-color: #f1f5f9;
+  padding: 0.125rem 0.375rem;
+  border-radius: 0.25rem;
+  font-size: 0.875em;
+  color: #e11d48;
+}
+
+/* Scrollbar */
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+}
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 3px;
+}
+
+/* Vue transitions */
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.15s ease;
+}
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+
+/* Button press effect */
+button, [role="button"], .btn {
+  transition: transform 0.1s ease, box-shadow 0.15s ease, opacity 0.15s ease, background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+button:active:not(:disabled), [role="button"]:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Slide-fade transition for dropdowns, panels, tooltips */
+.slide-fade-enter-active {
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.slide-fade-leave-active {
+  transition: opacity 0.1s ease, transform 0.1s ease;
+}
+.slide-fade-enter-from {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+.slide-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+/* Scale-fade for modals, popovers */
+.pop-enter-active {
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.pop-leave-active {
+  transition: opacity 0.1s ease, transform 0.1s ease;
+}
+.pop-enter-from {
+  opacity: 0;
+  transform: scale(0.95);
+}
+.pop-leave-to {
+  opacity: 0;
+  transform: scale(0.95);
+}
+
+/* Clickable items: subtle lift on hover */
+.hover-lift {
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.hover-lift:hover {
+  transform: translateY(-1px);
+}
+
+/* Chevron rotation for open/close indicators */
+.chevron-rotate {
+  transition: transform 0.2s ease;
+}
+.chevron-rotate.open {
+  transform: rotate(180deg);
+}
+
+/* Page route transition */
+.page-enter-active {
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.page-leave-active {
+  transition: opacity 0.1s ease, transform 0.1s ease;
+}
+.page-enter-from {
+  opacity: 0;
+  transform: translateY(6px);
+}
+.page-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}

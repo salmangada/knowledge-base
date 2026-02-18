@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/salman/knowledge-base/internal/event"
@@ -89,6 +90,41 @@ func (h *ChatHandler) ListSessions(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, sessions)
+}
+
+func (h *ChatHandler) GetMessages(c *gin.Context) {
+	sessionID := c.Param("id")
+	limit := 100
+	if l, err := strconv.Atoi(c.DefaultQuery("limit", "100")); err == nil && l > 0 {
+		limit = l
+	}
+
+	messages, err := h.chatSvc.GetMessages(c.Request.Context(), sessionID, limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"messages": messages})
+}
+
+type updateSessionRequest struct {
+	Title string `json:"title" binding:"required"`
+}
+
+func (h *ChatHandler) UpdateSession(c *gin.Context) {
+	sessionID := c.Param("id")
+	var req updateSessionRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	session, err := h.chatSvc.UpdateSession(c.Request.Context(), sessionID, req.Title)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, session)
 }
 
 func (h *ChatHandler) DeleteSession(c *gin.Context) {

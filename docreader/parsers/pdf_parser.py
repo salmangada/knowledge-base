@@ -1,102 +1,146 @@
 import io
 import logging
+import os
+from typing import Optional
 
 from .base import BaseParser
+from .markitdown_parser import MarkItDownParser
 
 logger = logging.getLogger(__name__)
 
 
-class PDFParser(BaseParser):
-    """Parse PDF files using pdfplumber with OCR fallback."""
+class MinerUPDFParser(BaseParser):
+    """Parse PDFs via MinerU API service (requires GPU)."""
 
     def __init__(self):
-        self._ocr = None
+        self.endpoint = os.environ.get("MINERU_ENDPOINT", "").rstrip("/")
+        self.available = self._ping() if self.endpoint else False
 
-    def _get_ocr(self):
-        if self._ocr is None:
-            try:
-                from paddleocr import PaddleOCR
-
-                self._ocr = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
-                logger.info("PaddleOCR initialized")
-            except ImportError:
-                logger.warning("PaddleOCR not available, OCR fallback disabled")
-        return self._ocr
+    def _ping(self) -> bool:
+        try:
+            import requests
+            resp = requests.get(f"{self.endpoint}/docs", timeout=5, allow_redirects=True)
+            resp.raise_for_status()
+            logger.info(f"MinerU API available at {self.endpoint}")
+            return True
+        except Exception as e:
+            logger.info(f"MinerU API not available: {e}")
+            return False
 
     def parse(self, file_content: bytes, file_name: str) -> str:
-        import pdfplumber
+        if not self.available:
+            raise RuntimeError("MinerU API not available")
 
-        text_parts = []
+        import requests
+        import markdownify
 
-        with pdfplumber.open(io.BytesIO(file_content)) as pdf:
-            for i, page in enumerate(pdf.pages):
-                # Try text extraction first
-                text = page.extract_text()
+        logger.info(f"Parsing {file_name} via MinerU API ({len(file_content)} bytes)")
 
-                if text and text.strip():
-                    text_parts.append(text)
-                else:
-                    # Fallback to OCR for image-heavy pages
-                    ocr_text = self._ocr_page(page)
-                    if ocr_text:
-                        text_parts.append(ocr_text)
+        response = requests.post(
+            url=f"{self.endpoint}/file_parse",
+            data={
+                "return_md": True,
+                "return_images": True,
+                "lang_list": ["en"],
+                "table_enable": True,
+                "formula_enable": True,
+                "parse_method": "auto",
+                "start_page_id": 0,
+                "end_page_id": 99999,
+                "backend": "pipeline",
+                "response_format_zip": False,
+                "return_middle_json": False,
+                "return_model_output": False,
+                "return_content_list": False,
+            },
+            files={"files": file_content},
+            timeout=600,
+        )
+        response.raise_for_status()
 
-                # Also extract tables
-                tables = page.extract_tables()
-                for table in tables:
-                    table_text = self._table_to_text(table)
-                    if table_text:
-                        text_parts.append(table_text)
+        result = response.json()
+        # Handle different response formats
+        if "results" in result:
+            md_content = result["results"]["files"]["md_content"]
+        elif "md_content" in result:
+            md_content = result["md_content"]
+        else:
+            raise ValueError(f"Unexpected MinerU response format: {list(result.keys())}")
 
-        return "\n\n".join(text_parts)
+        # Convert any HTML tables to markdown
+        md_content = markdownify.markdownify(md_content)
 
-    def _ocr_page(self, page) -> str:
-        """Use PaddleOCR to extract text from a page image."""
-        ocr = self._get_ocr()
-        if ocr is None:
-            return ""
+        logger.info(f"MinerU extracted {len(md_content)} chars from {file_name}")
+        return md_content
 
+
+class PyMuPDFParser(BaseParser):
+    """Parse PDFs via pymupdf4llm (CPU-only, no GPU needed).
+
+    Preserves document formatting: headings, tables, bold/italic, lists,
+    multi-column layouts, and reading order.
+    """
+
+    def parse(self, file_content: bytes, file_name: str) -> str:
+        import pymupdf4llm
+        import pymupdf
+
+        logger.info(f"Parsing {file_name} via pymupdf4llm ({len(file_content)} bytes)")
+
+        doc = pymupdf.open(stream=file_content, filetype="pdf")
+        md_text = pymupdf4llm.to_markdown(doc)
+        doc.close()
+
+        # Remove pymupdf4llm suggestion line if present
+        if md_text.startswith("Consider using the pymupdf_layout"):
+            md_text = md_text.split("\n", 1)[-1].lstrip()
+
+        logger.info(f"pymupdf4llm extracted {len(md_text)} chars from {file_name}")
+        return md_text
+
+
+class PDFParser(BaseParser):
+    """PDF parser with fallback chain: MinerU (GPU) -> pymupdf4llm (CPU) -> MarkItDown.
+
+    pymupdf4llm produces proper markdown with headings, bold, italic, links, and
+    structure for PDFs. MarkItDown's PDF output is plain text without formatting,
+    so it's only used as a last resort.
+    """
+
+    def __init__(self):
+        self._mineru: Optional[MinerUPDFParser] = None
+        self._pymupdf = PyMuPDFParser()
+        self._markitdown = MarkItDownParser(file_type="pdf")
+        self._mineru_checked = False
+
+    def _get_mineru(self) -> Optional[MinerUPDFParser]:
+        if not self._mineru_checked:
+            self._mineru_checked = True
+            endpoint = os.environ.get("MINERU_ENDPOINT", "")
+            if endpoint:
+                parser = MinerUPDFParser()
+                if parser.available:
+                    self._mineru = parser
+        return self._mineru
+
+    def parse(self, file_content: bytes, file_name: str) -> str:
+        # 1. Try MinerU first if available (best quality, needs GPU)
+        mineru = self._get_mineru()
+        if mineru:
+            try:
+                result = mineru.parse(file_content, file_name)
+                if result and result.strip():
+                    return result
+            except Exception as e:
+                logger.warning(f"MinerU parsing failed for {file_name}: {e}")
+
+        # 2. Try pymupdf4llm (good markdown with headings/bold/italic/links)
         try:
-            # Convert page to image
-            img = page.to_image(resolution=300)
-            img_bytes = io.BytesIO()
-            img.save(img_bytes, format="PNG")
-            img_bytes.seek(0)
-
-            # Run OCR
-            import numpy as np
-            from PIL import Image
-
-            pil_img = Image.open(img_bytes)
-            img_array = np.array(pil_img)
-            result = ocr.ocr(img_array, cls=True)
-
-            if not result or not result[0]:
-                return ""
-
-            lines = []
-            for line in result[0]:
-                if line[1] and line[1][0]:
-                    lines.append(line[1][0])
-
-            return "\n".join(lines)
-
+            result = self._pymupdf.parse(file_content, file_name)
+            if result and result.strip():
+                return result
         except Exception as e:
-            logger.warning(f"OCR failed for page: {e}")
-            return ""
+            logger.warning(f"pymupdf4llm parsing failed for {file_name}: {e}")
 
-    def _table_to_text(self, table) -> str:
-        """Convert extracted table to markdown format."""
-        if not table:
-            return ""
-
-        rows = []
-        for row in table:
-            cells = [str(cell or "").strip() for cell in row]
-            rows.append("| " + " | ".join(cells) + " |")
-
-        if len(rows) > 1:
-            header_sep = "| " + " | ".join(["---"] * len(table[0])) + " |"
-            rows.insert(1, header_sep)
-
-        return "\n".join(rows)
+        # 3. Fallback to MarkItDown (plain text, last resort for PDFs)
+        return self._markitdown.parse(file_content, file_name)

@@ -1,5 +1,5 @@
 import api from './client'
-import type { Document, KnowledgeBase } from '../types'
+import type { Document, KnowledgeBase, Chunk } from '../types'
 
 // Knowledge Bases
 export const createKnowledgeBase = (name: string, description: string) =>
@@ -34,6 +34,9 @@ export const listDocuments = (kbId: string, page = 1, pageSize = 20) =>
 
 export const getDocument = (id: string) =>
   api.get<Document>(`/documents/${id}`)
+
+export const getDocumentChunks = (id: string) =>
+  api.get<{ chunks: Chunk[] }>(`/documents/${id}/chunks`)
 
 export const deleteDocument = (id: string) =>
   api.delete(`/documents/${id}`)

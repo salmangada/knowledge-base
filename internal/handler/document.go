@@ -65,6 +65,16 @@ func (h *DocumentHandler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, doc)
 }
 
+func (h *DocumentHandler) GetChunks(c *gin.Context) {
+	id := c.Param("id")
+	chunks, err := h.docSvc.GetChunks(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"chunks": chunks})
+}
+
 func (h *DocumentHandler) Delete(c *gin.Context) {
 	id := c.Param("id")
 	if err := h.docSvc.Delete(c.Request.Context(), id); err != nil {

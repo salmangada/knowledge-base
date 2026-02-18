@@ -1,4 +1,4 @@
-.PHONY: run build dev-infra dev-infra-down proto-gen test lint frontend-dev frontend-build docker-up docker-down
+.PHONY: run build dev-infra dev-infra-down dev-infra-gpu proto-gen test lint frontend-dev frontend-build docker-up docker-down
 
 # Go backend
 run:
@@ -23,6 +23,10 @@ dev-infra:
 
 dev-infra-down:
 	docker compose -f docker-compose.dev.yml down
+
+# Development infrastructure with GPU/MinerU support
+dev-infra-gpu:
+	docker compose -f docker-compose.dev.yml --profile gpu up -d
 
 # Full stack
 docker-up:

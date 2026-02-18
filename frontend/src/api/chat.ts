@@ -1,5 +1,5 @@
 import api from './client'
-import type { Session, ChatRequest, SSEEvent } from '../types'
+import type { Session, Message, ChatRequest, SSEEvent } from '../types'
 
 // Sessions
 export const createSession = (title: string, knowledgeBaseId?: string) =>
@@ -8,8 +8,14 @@ export const createSession = (title: string, knowledgeBaseId?: string) =>
 export const listSessions = () =>
   api.get<Session[]>('/sessions')
 
+export const updateSession = (id: string, title: string) =>
+  api.put<Session>(`/sessions/${id}`, { title })
+
 export const deleteSession = (id: string) =>
   api.delete(`/sessions/${id}`)
+
+export const getSessionMessages = (id: string, limit = 100) =>
+  api.get<{ messages: Message[] }>(`/sessions/${id}/messages`, { params: { limit } })
 
 // Chat with SSE streaming
 export const streamChat = (

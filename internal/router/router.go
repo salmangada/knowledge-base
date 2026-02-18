@@ -15,6 +15,7 @@ func NewRouter(
 	chatHandler *handler.ChatHandler,
 	searchHandler *handler.SearchHandler,
 	kbHandler *handler.KnowledgeBaseHandler,
+	researchHandler *handler.ResearchHandler,
 ) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -29,6 +30,15 @@ func NewRouter(
 	// Public auth routes
 	r.POST("/api/v1/auth/register", authHandler.Register)
 	r.POST("/api/v1/auth/login", authHandler.Login)
+
+	// Public research routes (optional auth for user context)
+	if researchHandler != nil {
+		research := r.Group("/api/v1/research")
+		research.Use(middleware.OptionalAuthMiddleware(jwtSecret))
+		{
+			research.POST("/chat", researchHandler.Chat)
+		}
+	}
 
 	// Protected routes
 	api := r.Group("/api/v1")
@@ -51,12 +61,15 @@ func NewRouter(
 
 		// Documents
 		api.GET("/documents/:id", docHandler.Get)
+		api.GET("/documents/:id/chunks", docHandler.GetChunks)
 		api.DELETE("/documents/:id", docHandler.Delete)
 
 		// Sessions
 		api.POST("/sessions", chatHandler.CreateSession)
 		api.GET("/sessions", chatHandler.ListSessions)
+		api.PUT("/sessions/:id", chatHandler.UpdateSession)
 		api.DELETE("/sessions/:id", chatHandler.DeleteSession)
+		api.GET("/sessions/:id/messages", chatHandler.GetMessages)
 
 		// Chat (SSE streaming)
 		api.POST("/chat/:session_id", chatHandler.Chat)

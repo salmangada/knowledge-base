@@ -23,6 +23,7 @@ type Config struct {
 	JWT           JWTConfig
 	Storage       StorageConfig
 	Embedding     EmbeddingConfig
+	Research      ResearchConfig
 }
 
 type ServerConfig struct {
@@ -51,6 +52,15 @@ type PromptsConfig struct {
 	Rewrite          string `mapstructure:"rewrite"`
 	Rerank           string `mapstructure:"rerank"`
 	EntityExtraction string `mapstructure:"entity_extraction"`
+	ResearchSystem   string `mapstructure:"research_system"`
+	ResearchContext  string `mapstructure:"research_context"`
+}
+
+type ResearchConfig struct {
+	SearchProvider string
+	TavilyAPIKey   string
+	SerpAPIKey     string
+	MaxResults     int
 }
 
 type DBConfig struct {
@@ -196,6 +206,13 @@ func Load() (*Config, error) {
 		BaseURL:        getEnv("OLLAMA_BASE_URL", "http://localhost:11434"),
 		EmbeddingModel: getEnv("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text"),
 		ChatModel:      getEnv("OLLAMA_CHAT_MODEL", "llama3.2"),
+	}
+
+	cfg.Research = ResearchConfig{
+		SearchProvider: getEnv("RESEARCH_SEARCH_PROVIDER", "tavily"),
+		TavilyAPIKey:   getEnv("TAVILY_API_KEY", ""),
+		SerpAPIKey:     getEnv("SERPAPI_KEY", ""),
+		MaxResults:     getEnvInt("RESEARCH_MAX_RESULTS", 5),
 	}
 
 	if cfg.Server.Port == 0 {

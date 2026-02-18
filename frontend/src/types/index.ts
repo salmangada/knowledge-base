@@ -52,6 +52,17 @@ export interface ChatRequest {
   provider?: string
 }
 
+export interface Chunk {
+  id: string
+  document_id: string
+  knowledge_base_id: string
+  content: string
+  chunk_index: number
+  token_count: number
+  metadata: string
+  created_at: string
+}
+
 export interface SearchResult {
   id: string
   content: string
@@ -64,7 +75,7 @@ export interface SearchResult {
 }
 
 export interface SSEEvent {
-  type: 'stream' | 'references' | 'thinking' | 'complete' | 'error'
+  type: 'stream' | 'references' | 'thinking' | 'complete' | 'error' | 'web_sources'
   data: any
 }
 

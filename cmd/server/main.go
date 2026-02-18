@@ -18,6 +18,8 @@ import (
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/router"
 	"github.com/salman/knowledge-base/internal/service"
+	"github.com/salman/knowledge-base/internal/service/llm"
+	"github.com/salman/knowledge-base/internal/service/websearch"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
@@ -68,23 +70,23 @@ func main() {
 	}
 
 	// 5. Initialize LLM clients
-	llmClients := make(map[service.LLMProvider]service.LLMClient)
+	llmClients := make(map[llm.Provider]llm.Client)
 
 	if cfg.LLM.OpenAIKey != "" {
-		openaiClient := service.NewOpenAIClient(cfg.LLM.OpenAIKey, cfg.LLM.OpenAIBaseURL)
-		llmClients[service.ProviderOpenAI] = openaiClient
+		openaiClient := llm.NewOpenAIClient(cfg.LLM.OpenAIKey, cfg.LLM.OpenAIBaseURL)
+		llmClients[llm.ProviderOpenAI] = openaiClient
 		log.Println("OpenAI client initialized")
 	}
 
 	if cfg.LLM.AnthropicKey != "" {
-		claudeClient := service.NewClaudeClient(cfg.LLM.AnthropicKey)
-		llmClients[service.ProviderClaude] = claudeClient
+		claudeClient := llm.NewClaudeClient(cfg.LLM.AnthropicKey)
+		llmClients[llm.ProviderClaude] = claudeClient
 		log.Println("Claude client initialized")
 	}
 
 	if cfg.Ollama.Enable {
-		ollamaClient := service.NewOllamaClient(cfg.Ollama.BaseURL, cfg.Ollama.ChatModel)
-		llmClients[service.ProviderOllama] = ollamaClient
+		ollamaClient := llm.NewOllamaClient(cfg.Ollama.BaseURL, cfg.Ollama.ChatModel)
+		llmClients[llm.ProviderOllama] = ollamaClient
 		log.Printf("Ollama client initialized (model: %s)", cfg.Ollama.ChatModel)
 	}
 
@@ -130,12 +132,12 @@ func main() {
 
 	// 8. Initialize services
 	// Get a default LLM client for non-chat uses (entity extraction, reranking)
-	var defaultLLM service.LLMClient
-	if client, ok := llmClients[service.ProviderOpenAI]; ok {
+	var defaultLLM llm.Client
+	if client, ok := llmClients[llm.ProviderOpenAI]; ok {
 		defaultLLM = client
-	} else if client, ok := llmClients[service.ProviderClaude]; ok {
+	} else if client, ok := llmClients[llm.ProviderClaude]; ok {
 		defaultLLM = client
-	} else if client, ok := llmClients[service.ProviderOllama]; ok {
+	} else if client, ok := llmClients[llm.ProviderOllama]; ok {
 		defaultLLM = client
 	}
 
@@ -154,7 +156,20 @@ func main() {
 	searchHandler := handler.NewSearchHandler(searchSvc)
 	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo)
 
-	// 10. Setup router
+	// 10. Initialize research feature (optional - requires search API key)
+	var researchHandler *handler.ResearchHandler
+	if cfg.Research.TavilyAPIKey != "" || cfg.Research.SerpAPIKey != "" {
+		webSearcher, err := websearch.NewSearcher(cfg.Research)
+		if err != nil {
+			log.Printf("Warning: Research feature disabled: %v", err)
+		} else {
+			researchSvc := service.NewResearchService(webSearcher, llmClients, cfg)
+			researchHandler = handler.NewResearchHandler(researchSvc)
+			log.Printf("Research chat enabled (provider: %s)", cfg.Research.SearchProvider)
+		}
+	}
+
+	// 11. Setup router
 	r := router.NewRouter(
 		cfg.JWT.Secret,
 		authHandler,
@@ -162,12 +177,13 @@ func main() {
 		chatHandler,
 		searchHandler,
 		kbHandler,
+		researchHandler,
 	)
 
-	// 11. Create upload directory
+	// 12. Create upload directory
 	os.MkdirAll(cfg.Storage.UploadDir, 0755)
 
-	// 12. Start server with graceful shutdown
+	// 13. Start server with graceful shutdown
 	srv := &http.Server{
 		Addr:    fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
 		Handler: r,
