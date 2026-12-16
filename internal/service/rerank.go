@@ -14,12 +14,12 @@ import (
 )
 
 type RerankService struct {
-	llm    llm.Client
-	config *config.Config
+	llmClients map[llm.Provider]llm.Client
+	config     *config.Config
 }
 
-func NewRerankService(l llm.Client, cfg *config.Config) *RerankService {
-	return &RerankService{llm: l, config: cfg}
+func NewRerankService(clients map[llm.Provider]llm.Client, cfg *config.Config) *RerankService {
+	return &RerankService{llmClients: clients, config: cfg}
 }
 
 type RerankResult struct {
@@ -29,6 +29,12 @@ type RerankResult struct {
 
 func (r *RerankService) Rerank(ctx context.Context, query string, results []*vectorstore.SearchResult) ([]*vectorstore.SearchResult, error) {
 	if len(results) == 0 {
+		return results, nil
+	}
+
+	client := llm.ResolveContext(ctx, r.llmClients, "")
+	if client == nil {
+		log.Println("Rerank skipped: no LLM client available")
 		return results, nil
 	}
 
@@ -42,7 +48,7 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 	prompt = strings.Replace(prompt, "{{.Query}}", query, 1)
 	prompt = strings.Replace(prompt, "{{range $i, $p := .Passages}}\n[{{$i}}] {{$p}}\n{{end}}", passagesBuilder.String(), 1)
 
-	resp, err := r.llm.Chat(ctx, []llm.Message{
+	resp, err := client.Chat(ctx, []llm.Message{
 		{Role: "user", Content: prompt},
 	}, llm.Options{Temperature: 0.0, MaxTokens: 1024})
 	if err != nil {
@@ -57,16 +63,31 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 		return results, nil
 	}
 
-	// Apply rerank scores
+	// Apply composite scoring: 60% rerank + 30% original + 10% source weight
 	threshold := r.config.Conversation.RerankThreshold
 	var reranked []*vectorstore.SearchResult
 
 	for _, rr := range rerankResults {
-		if rr.Index >= 0 && rr.Index < len(results) && rr.Score >= threshold {
+		if rr.Index >= 0 && rr.Index < len(results) {
 			result := results[rr.Index]
-			// Composite score: combine original vector score with rerank score
-			result.Score = (result.Score + rr.Score) / 2
-			reranked = append(reranked, result)
+
+			// Source weight: different match types contribute differently
+			sourceWeight := 1.0
+			switch result.MatchType {
+			case "graph":
+				sourceWeight = 0.9
+			case "keyword":
+				sourceWeight = 0.95
+			case "history":
+				sourceWeight = 0.85
+			}
+
+			// Composite score
+			composite := 0.6*rr.Score + 0.3*result.OriginalScore + 0.1*sourceWeight
+			if composite >= threshold {
+				result.Score = composite
+				reranked = append(reranked, result)
+			}
 		}
 	}
 
@@ -77,10 +98,17 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 			degraded = 0.3
 		}
 		for _, rr := range rerankResults {
-			if rr.Index >= 0 && rr.Index < len(results) && rr.Score >= degraded {
+			if rr.Index >= 0 && rr.Index < len(results) {
 				result := results[rr.Index]
-				result.Score = (result.Score + rr.Score) / 2
-				reranked = append(reranked, result)
+				sourceWeight := 1.0
+				if result.MatchType == "graph" {
+					sourceWeight = 0.9
+				}
+				composite := 0.6*rr.Score + 0.3*result.OriginalScore + 0.1*sourceWeight
+				if composite >= degraded {
+					result.Score = composite
+					reranked = append(reranked, result)
+				}
 			}
 		}
 	}
@@ -89,7 +117,108 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 		return reranked[i].Score > reranked[j].Score
 	})
 
+	// Apply MMR to reduce redundancy
+	topK := r.config.Conversation.RerankTopK
+	if topK <= 0 {
+		topK = 5
+	}
+	reranked = applyMMR(reranked, topK, 0.7)
+
+	log.Printf("Rerank: %d -> %d results (after composite + MMR)", len(results), len(reranked))
 	return reranked, nil
+}
+
+// applyMMR applies Maximal Marginal Relevance to select diverse results.
+// lambda controls relevance vs diversity tradeoff (0.7 = favor relevance).
+func applyMMR(results []*vectorstore.SearchResult, topK int, lambda float64) []*vectorstore.SearchResult {
+	if len(results) <= 1 || len(results) <= topK {
+		return results
+	}
+
+	// Pre-compute token sets for Jaccard similarity
+	tokenSets := make([]map[string]bool, len(results))
+	for i, r := range results {
+		tokenSets[i] = tokenize(r.Content)
+	}
+
+	selected := make([]*vectorstore.SearchResult, 0, topK)
+	selectedIdx := make([]int, 0, topK)
+	used := make(map[int]bool)
+
+	// Always select the highest-scored result first
+	selected = append(selected, results[0])
+	selectedIdx = append(selectedIdx, 0)
+	used[0] = true
+
+	for len(selected) < topK {
+		bestCandidate := -1
+		bestMMR := -1.0
+
+		for i := range results {
+			if used[i] {
+				continue
+			}
+			relevance := results[i].Score
+
+			// Max similarity to any already-selected result
+			maxSim := 0.0
+			for _, si := range selectedIdx {
+				sim := jaccardSimilarity(tokenSets[i], tokenSets[si])
+				if sim > maxSim {
+					maxSim = sim
+				}
+			}
+
+			mmrScore := lambda*relevance - (1-lambda)*maxSim
+			if bestCandidate == -1 || mmrScore > bestMMR {
+				bestCandidate = i
+				bestMMR = mmrScore
+			}
+		}
+
+		if bestCandidate == -1 {
+			break
+		}
+		selected = append(selected, results[bestCandidate])
+		selectedIdx = append(selectedIdx, bestCandidate)
+		used[bestCandidate] = true
+	}
+
+	return selected
+}
+
+// jaccardSimilarity computes Jaccard similarity between two token sets
+func jaccardSimilarity(a, b map[string]bool) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+
+	intersection := 0
+	for token := range a {
+		if b[token] {
+			intersection++
+		}
+	}
+
+	union := len(a) + len(b) - intersection
+	if union == 0 {
+		return 0
+	}
+
+	return float64(intersection) / float64(union)
+}
+
+// tokenize splits content into a set of lowercase word tokens
+func tokenize(content string) map[string]bool {
+	words := strings.Fields(strings.ToLower(content))
+	tokens := make(map[string]bool, len(words))
+	for _, w := range words {
+		w = strings.Trim(w, "?!.,;:'\"()[]{}#*-_~`")
+		if len(w) > 1 {
+			tokens[w] = true
+		}
+	}
+	return tokens
 }
 
 func parseRerankResponse(response string) []RerankResult {

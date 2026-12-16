@@ -4,13 +4,33 @@ import (
 	"context"
 )
 
+type clientsContextKey struct{}
+
+// WithClients attaches a set of provider clients to the context so downstream
+// services can use per-user API keys while falling back to server defaults.
+func WithClients(ctx context.Context, clients map[Provider]Client) context.Context {
+	if len(clients) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, clientsContextKey{}, clients)
+}
+
+// ClientsFromContext returns the per-request clients attached via WithClients.
+func ClientsFromContext(ctx context.Context) map[Provider]Client {
+	if clients, ok := ctx.Value(clientsContextKey{}).(map[Provider]Client); ok {
+		return clients
+	}
+	return nil
+}
+
 // Provider identifies which LLM backend to use.
 type Provider string
 
 const (
-	ProviderOpenAI Provider = "openai"
-	ProviderClaude Provider = "claude"
-	ProviderOllama Provider = "ollama"
+	ProviderOpenAI   Provider = "openai"
+	ProviderClaude   Provider = "claude"
+	ProviderOllama   Provider = "ollama"
+	ProviderDeepSeek Provider = "deepseek"
 )
 
 // Message represents a single message in a conversation.
@@ -41,7 +61,7 @@ type Client interface {
 }
 
 // DefaultFallbackOrder is the order in which providers are tried when no specific provider is requested.
-var DefaultFallbackOrder = []Provider{ProviderOpenAI, ProviderClaude, ProviderOllama}
+var DefaultFallbackOrder = []Provider{ProviderOpenAI, ProviderClaude, ProviderDeepSeek, ProviderOllama}
 
 // Resolve picks a client from the map. If provider is specified and found, it's returned.
 // Otherwise, falls back through DefaultFallbackOrder.
@@ -53,6 +73,36 @@ func Resolve(clients map[Provider]Client, provider string) Client {
 	}
 	for _, p := range DefaultFallbackOrder {
 		if client, ok := clients[p]; ok {
+			return client
+		}
+	}
+	return nil
+}
+
+// ResolveContext resolves a client using per-request overrides first, then the
+// supplied base clients, and finally the default fallback order.
+func ResolveContext(ctx context.Context, base map[Provider]Client, provider string) Client {
+	overrides := ClientsFromContext(ctx)
+
+	if provider != "" {
+		if overrides != nil {
+			if client, ok := overrides[Provider(provider)]; ok {
+				return client
+			}
+		}
+		if client, ok := base[Provider(provider)]; ok {
+			return client
+		}
+		return nil
+	}
+
+	for _, p := range DefaultFallbackOrder {
+		if overrides != nil {
+			if client, ok := overrides[p]; ok {
+				return client
+			}
+		}
+		if client, ok := base[p]; ok {
 			return client
 		}
 	}

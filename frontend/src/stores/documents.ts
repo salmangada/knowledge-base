@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import * as docsApi from '../api/documents'
-import type { KnowledgeBase, Document } from '../types'
+import type { KnowledgeBase, Document, ResumeProfile } from '../types'
 
 export const useDocumentStore = defineStore('documents', () => {
   const knowledgeBases = ref<KnowledgeBase[]>([])
@@ -9,6 +9,7 @@ export const useDocumentStore = defineStore('documents', () => {
   const documents = ref<Document[]>([])
   const totalDocs = ref(0)
   const loading = ref(false)
+  const profiles = ref<ResumeProfile[]>([])
 
   async function fetchKnowledgeBases() {
     try {
@@ -20,8 +21,8 @@ export const useDocumentStore = defineStore('documents', () => {
     }
   }
 
-  async function createKnowledgeBase(name: string, description: string) {
-    const { data } = await docsApi.createKnowledgeBase(name, description)
+  async function createKnowledgeBase(name: string, description: string, type: string = 'general') {
+    const { data } = await docsApi.createKnowledgeBase(name, description, type)
     knowledgeBases.value.unshift(data)
     return data
   }
@@ -37,6 +38,21 @@ export const useDocumentStore = defineStore('documents', () => {
   function selectKB(kb: KnowledgeBase) {
     selectedKB.value = kb
     fetchDocuments(kb.id)
+    if (kb.type === 'resume') {
+      fetchProfiles(kb.id)
+    } else {
+      profiles.value = []
+    }
+  }
+
+  async function fetchProfiles(kbId: string) {
+    try {
+      const { data } = await docsApi.listProfiles(kbId)
+      profiles.value = data || []
+    } catch (err) {
+      console.error('Failed to fetch profiles:', err)
+      profiles.value = []
+    }
   }
 
   async function fetchDocuments(kbId: string, page = 1) {
@@ -73,6 +89,7 @@ export const useDocumentStore = defineStore('documents', () => {
     documents,
     totalDocs,
     loading,
+    profiles,
     fetchKnowledgeBases,
     createKnowledgeBase,
     deleteKnowledgeBase,
@@ -81,5 +98,6 @@ export const useDocumentStore = defineStore('documents', () => {
     uploadDocument,
     removeDocument,
     refreshDocuments,
+    fetchProfiles,
   }
 })

@@ -16,6 +16,8 @@ func NewRouter(
 	searchHandler *handler.SearchHandler,
 	kbHandler *handler.KnowledgeBaseHandler,
 	researchHandler *handler.ResearchHandler,
+	settingsHandler *handler.SettingsHandler,
+	evalHandler *handler.EvalHandler,
 ) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -57,11 +59,13 @@ func NewRouter(
 			kb.DELETE("/:id", kbHandler.Delete)
 			kb.POST("/:id/documents", docHandler.Upload)
 			kb.GET("/:id/documents", docHandler.List)
+			kb.GET("/:id/profiles", kbHandler.ListProfiles)
 		}
 
 		// Documents
 		api.GET("/documents/:id", docHandler.Get)
 		api.GET("/documents/:id/chunks", docHandler.GetChunks)
+		api.GET("/documents/:id/profile", kbHandler.GetDocumentProfile)
 		api.DELETE("/documents/:id", docHandler.Delete)
 
 		// Sessions
@@ -76,6 +80,14 @@ func NewRouter(
 
 		// Search
 		api.POST("/search", searchHandler.Search)
+
+		// Settings
+		api.GET("/settings", settingsHandler.Get)
+		api.PUT("/settings", settingsHandler.Update)
+
+		// Eval
+		api.GET("/eval", evalHandler.Run)
+		api.POST("/eval", evalHandler.Upload)
 	}
 
 	return r

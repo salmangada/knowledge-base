@@ -13,27 +13,31 @@ import (
 )
 
 type ResearchService struct {
-	searcher   websearch.Searcher
-	llmClients map[llm.Provider]llm.Client
-	config     *config.Config
+	searchers       map[string]websearch.Searcher
+	defaultProvider string
+	llmClients      map[llm.Provider]llm.Client
+	config          *config.Config
 }
 
 func NewResearchService(
-	searcher websearch.Searcher,
+	searchers map[string]websearch.Searcher,
+	defaultProvider string,
 	llmClients map[llm.Provider]llm.Client,
 	cfg *config.Config,
 ) *ResearchService {
 	return &ResearchService{
-		searcher:   searcher,
-		llmClients: llmClients,
-		config:     cfg,
+		searchers:       searchers,
+		defaultProvider: defaultProvider,
+		llmClients:      llmClients,
+		config:          cfg,
 	}
 }
 
 type ResearchRequest struct {
-	Query    string `json:"query"`
-	Model    string `json:"model,omitempty"`
-	Provider string `json:"provider,omitempty"`
+	Query          string `json:"query"`
+	Model          string `json:"model,omitempty"`
+	Provider       string `json:"provider,omitempty"`
+	SearchProvider string `json:"search_provider,omitempty"`
 }
 
 type researchPipelineContext struct {
@@ -57,7 +61,11 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 	})
 
 	// Stage 2: Web search
-	results, err := s.searcher.Search(ctx, req.Query, s.config.Research.MaxResults)
+	searcher := s.resolveSearcher(req.SearchProvider)
+	if searcher == nil {
+		return fmt.Errorf("no web search provider available")
+	}
+	results, err := searcher.Search(ctx, req.Query, s.config.Research.MaxResults)
 	if err != nil {
 		log.Printf("Web search failed: %v", err)
 		return fmt.Errorf("web search: %w", err)
@@ -91,6 +99,21 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 	return nil
 }
 
+func (s *ResearchService) resolveSearcher(provider string) websearch.Searcher {
+	if provider != "" {
+		if searcher, ok := s.searchers[provider]; ok {
+			return searcher
+		}
+	}
+	if searcher, ok := s.searchers[s.defaultProvider]; ok {
+		return searcher
+	}
+	for _, searcher := range s.searchers {
+		return searcher
+	}
+	return nil
+}
+
 func (s *ResearchService) formatResearchContext(pCtx *researchPipelineContext) {
 	var builder strings.Builder
 	for i, r := range pCtx.searchResults {
@@ -111,7 +134,7 @@ func (s *ResearchService) formatResearchContext(pCtx *researchPipelineContext) {
 }
 
 func (s *ResearchService) streamGenerate(ctx context.Context, pCtx *researchPipelineContext) error {
-	llmClient := s.getLLMClient(pCtx.request.Provider)
+	llmClient := s.getLLMClient(ctx, pCtx.request.Provider)
 	if llmClient == nil {
 		return fmt.Errorf("no LLM client available")
 	}
@@ -165,6 +188,6 @@ func (s *ResearchService) streamGenerate(ctx context.Context, pCtx *researchPipe
 	return nil
 }
 
-func (s *ResearchService) getLLMClient(provider string) llm.Client {
-	return llm.Resolve(s.llmClients, provider)
+func (s *ResearchService) getLLMClient(ctx context.Context, provider string) llm.Client {
+	return llm.ResolveContext(ctx, s.llmClients, provider)
 }

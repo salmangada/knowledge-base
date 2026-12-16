@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { Document } from '../types'
+import BaseBadge from './ui/BaseBadge.vue'
 
 const props = defineProps<{
   document: Document
@@ -11,18 +12,18 @@ const emit = defineEmits<{
   select: []
 }>()
 
-const statusColor = computed(() => {
+const statusTone = computed<'success' | 'warning' | 'danger' | 'neutral'>(() => {
   switch (props.document.status) {
     case 'ready':
-      return 'bg-green-100 text-green-800'
+      return 'success'
     case 'processing':
-      return 'bg-yellow-100 text-yellow-800'
+      return 'warning'
     case 'pending':
-      return 'bg-gray-100 text-gray-800'
+      return 'neutral'
     case 'failed':
-      return 'bg-red-100 text-red-800'
+      return 'danger'
     default:
-      return 'bg-gray-100 text-gray-800'
+      return 'neutral'
   }
 })
 
@@ -79,15 +80,9 @@ function formatSize(bytes: number): string {
       </div>
     </div>
     <div class="flex items-center space-x-2.5 shrink-0 ml-3">
-      <span
-        :class="[
-          'text-xs px-2 py-0.5 rounded-full font-medium',
-          statusColor,
-          document.status === 'processing' ? 'animate-pulse' : '',
-        ]"
-      >
+      <BaseBadge :tone="statusTone" :class="document.status === 'processing' ? 'animate-pulse' : ''">
         {{ document.status }}
-      </span>
+      </BaseBadge>
       <button
         @click.stop="emit('delete')"
         class="opacity-0 group-hover:opacity-100 p-1 text-gray-400 hover:text-red-500 rounded transition-all"

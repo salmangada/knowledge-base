@@ -27,8 +27,6 @@ services:
       - DB_USER=${DB_USER:-postgres}
       - DB_PASSWORD=${DB_PASSWORD:-postgres123}
       - DB_NAME=${DB_NAME:-knowledge_base}
-      - REDIS_ADDR=redis:6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - QDRANT_HOST=qdrant
       - QDRANT_PORT=6334
       - QDRANT_COLLECTION=${QDRANT_COLLECTION:-kb_embeddings}
@@ -55,8 +53,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_started
       docreader:
         condition: service_started
     restart: unless-stopped
@@ -86,14 +82,6 @@ services:
       retries: 5
     restart: unless-stopped
 
-  redis:
-    image: redis:7-alpine
-    container_name: kb-redis
-    command: redis-server --appendonly yes
-    volumes:
-      - redis-data:/data
-    restart: unless-stopped
-
   qdrant:
     image: qdrant/qdrant:v1.13.2
     container_name: kb-qdrant
@@ -115,7 +103,6 @@ services:
 
 volumes:
   postgres-data:
-  redis-data:
   qdrant-data:
   neo4j-data:
   upload-data:

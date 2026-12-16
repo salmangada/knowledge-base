@@ -14,12 +14,12 @@ type Config struct {
 	KnowledgeBase KnowledgeBaseConfig `mapstructure:"knowledge_base"`
 	Prompts       PromptsConfig       `mapstructure:"prompts"`
 	DB            DBConfig
-	Redis         RedisConfig
 	Qdrant        QdrantConfig
 	Neo4j         Neo4jConfig
 	DocReader     DocReaderConfig
 	LLM           LLMConfig
 	Ollama        OllamaConfig
+	DeepSeek      DeepSeekConfig
 	JWT           JWTConfig
 	Storage       StorageConfig
 	Embedding     EmbeddingConfig
@@ -32,13 +32,15 @@ type ServerConfig struct {
 }
 
 type ConversationConfig struct {
-	MaxRounds       int     `mapstructure:"max_rounds"`
-	EmbeddingTopK   int     `mapstructure:"embedding_top_k"`
-	VectorThreshold float64 `mapstructure:"vector_threshold"`
-	RerankThreshold float64 `mapstructure:"rerank_threshold"`
-	RerankTopK      int     `mapstructure:"rerank_top_k"`
-	EnableRewrite   bool    `mapstructure:"enable_rewrite"`
-	EnableRerank    bool    `mapstructure:"enable_rerank"`
+	MaxRounds            int     `mapstructure:"max_rounds"`
+	EmbeddingTopK        int     `mapstructure:"embedding_top_k"`
+	VectorThreshold      float64 `mapstructure:"vector_threshold"`
+	RerankThreshold      float64 `mapstructure:"rerank_threshold"`
+	RerankTopK           int     `mapstructure:"rerank_top_k"`
+	EnableRewrite        bool    `mapstructure:"enable_rewrite"`
+	EnableRerank         bool    `mapstructure:"enable_rerank"`
+	EnableQueryExpansion bool    `mapstructure:"enable_query_expansion"`
+	KeywordThreshold     float64 `mapstructure:"keyword_threshold"`
 }
 
 type KnowledgeBaseConfig struct {
@@ -47,13 +49,16 @@ type KnowledgeBaseConfig struct {
 }
 
 type PromptsConfig struct {
-	System           string `mapstructure:"system"`
-	ContextTemplate  string `mapstructure:"context_template"`
-	Rewrite          string `mapstructure:"rewrite"`
-	Rerank           string `mapstructure:"rerank"`
-	EntityExtraction string `mapstructure:"entity_extraction"`
-	ResearchSystem   string `mapstructure:"research_system"`
-	ResearchContext  string `mapstructure:"research_context"`
+	System                string `mapstructure:"system"`
+	ContextTemplate       string `mapstructure:"context_template"`
+	Rewrite               string `mapstructure:"rewrite"`
+	Rerank                string `mapstructure:"rerank"`
+	EntityExtraction      string `mapstructure:"entity_extraction"`
+	ResumeExtraction      string `mapstructure:"resume_extraction"`
+	ResumeSystem          string `mapstructure:"resume_system"`
+	ResumeContextTemplate string `mapstructure:"resume_context_template"`
+	ResearchSystem        string `mapstructure:"research_system"`
+	ResearchContext       string `mapstructure:"research_context"`
 }
 
 type ResearchConfig struct {
@@ -69,12 +74,6 @@ type DBConfig struct {
 	User     string
 	Password string
 	Name     string
-}
-
-type RedisConfig struct {
-	Addr     string
-	Password string
-	DB       int
 }
 
 type QdrantConfig struct {
@@ -110,6 +109,12 @@ type OllamaConfig struct {
 	ChatModel      string
 }
 
+type DeepSeekConfig struct {
+	APIKey    string
+	BaseURL   string
+	ChatModel string
+}
+
 type JWTConfig struct {
 	Secret string
 	Expiry time.Duration
@@ -121,10 +126,13 @@ type StorageConfig struct {
 }
 
 type EmbeddingConfig struct {
-	Model             string
-	Dimensions        int
-	BatchSize         int
-	ConcurrencyPool   int
+	Model           string
+	Provider        string
+	Dimensions      int
+	BatchSize       int
+	ConcurrencyPool int
+	BaseURL         string
+	APIKey          string
 }
 
 func Load() (*Config, error) {
@@ -148,12 +156,6 @@ func Load() (*Config, error) {
 		User:     getEnv("DB_USER", "postgres"),
 		Password: getEnv("DB_PASSWORD", "postgres123"),
 		Name:     getEnv("DB_NAME", "knowledge_base"),
-	}
-
-	cfg.Redis = RedisConfig{
-		Addr:     getEnv("REDIS_ADDR", "localhost:6379"),
-		Password: getEnv("REDIS_PASSWORD", ""),
-		DB:       getEnvInt("REDIS_DB", 0),
 	}
 
 	cfg.Qdrant = QdrantConfig{
@@ -196,9 +198,12 @@ func Load() (*Config, error) {
 
 	cfg.Embedding = EmbeddingConfig{
 		Model:           getEnv("EMBEDDING_MODEL", "text-embedding-3-small"),
+		Provider:        getEnv("EMBEDDING_PROVIDER", ""),
 		Dimensions:      getEnvInt("EMBEDDING_DIMENSIONS", 1536),
 		BatchSize:       getEnvInt("BATCH_EMBED_SIZE", 5),
 		ConcurrencyPool: getEnvInt("CONCURRENCY_POOL_SIZE", 5),
+		BaseURL:         getEnv("EMBEDDING_BASE_URL", ""),
+		APIKey:          getEnv("EMBEDDING_API_KEY", ""),
 	}
 
 	cfg.Ollama = OllamaConfig{
@@ -206,6 +211,12 @@ func Load() (*Config, error) {
 		BaseURL:        getEnv("OLLAMA_BASE_URL", "http://localhost:11434"),
 		EmbeddingModel: getEnv("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text"),
 		ChatModel:      getEnv("OLLAMA_CHAT_MODEL", "llama3.2"),
+	}
+
+	cfg.DeepSeek = DeepSeekConfig{
+		APIKey:    getEnv("DEEPSEEK_API_KEY", ""),
+		BaseURL:   getEnv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+		ChatModel: getEnv("DEEPSEEK_CHAT_MODEL", "deepseek-chat"),
 	}
 
 	cfg.Research = ResearchConfig{

@@ -8,6 +8,18 @@ from .markitdown_parser import MarkItDownParser
 
 logger = logging.getLogger(__name__)
 
+_ocr_engine = None
+
+
+def _get_ocr_engine():
+    global _ocr_engine
+    if _ocr_engine is None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _ocr_engine = RapidOCR()
+        logger.info("RapidOCR initialized for scanned PDF fallback")
+    return _ocr_engine
+
 
 class MinerUPDFParser(BaseParser):
     """Parse PDFs via MinerU API service (requires GPU)."""
@@ -88,23 +100,33 @@ class PyMuPDFParser(BaseParser):
         logger.info(f"Parsing {file_name} via pymupdf4llm ({len(file_content)} bytes)")
 
         doc = pymupdf.open(stream=file_content, filetype="pdf")
-        md_text = pymupdf4llm.to_markdown(doc)
-        doc.close()
+        page_texts = []
+        try:
+            for page in doc:
+                md_text = pymupdf4llm.to_markdown(doc, pages=[page.number])
+                # Remove pymupdf4llm suggestion line if present
+                if md_text.startswith("Consider using the pymupdf_layout"):
+                    md_text = md_text.split("\n", 1)[-1].lstrip()
+                if md_text.strip():
+                    page_texts.append(
+                        f"<!-- PAGE {page.number + 1} -->\n\n{md_text.strip()}"
+                    )
+        finally:
+            doc.close()
 
-        # Remove pymupdf4llm suggestion line if present
-        if md_text.startswith("Consider using the pymupdf_layout"):
-            md_text = md_text.split("\n", 1)[-1].lstrip()
-
-        logger.info(f"pymupdf4llm extracted {len(md_text)} chars from {file_name}")
-        return md_text
+        result = "\n\n".join(page_texts)
+        logger.info(f"pymupdf4llm extracted {len(result)} chars from {file_name}")
+        return result
 
 
 class PDFParser(BaseParser):
-    """PDF parser with fallback chain: MinerU (GPU) -> pymupdf4llm (CPU) -> MarkItDown.
+    """PDF parser with fallback chain:
+    MinerU (GPU) -> pymupdf4llm (CPU) -> RapidOCR (scanned) -> MarkItDown.
 
     pymupdf4llm produces proper markdown with headings, bold, italic, links, and
     structure for PDFs. MarkItDown's PDF output is plain text without formatting,
-    so it's only used as a last resort.
+    so it's only used as a last resort. Image-only (scanned) PDFs are rendered
+    to images and OCR'd so they are not silently dropped on CPU-only machines.
     """
 
     def __init__(self):
@@ -137,10 +159,64 @@ class PDFParser(BaseParser):
         # 2. Try pymupdf4llm (good markdown with headings/bold/italic/links)
         try:
             result = self._pymupdf.parse(file_content, file_name)
-            if result and result.strip():
+            if result and len(result.strip()) >= 100:
                 return result
+            elif result and result.strip():
+                logger.info(
+                    f"pymupdf4llm extracted only {len(result.strip())} chars "
+                    f"from {file_name}; trying OCR for a possible scanned PDF"
+                )
         except Exception as e:
             logger.warning(f"pymupdf4llm parsing failed for {file_name}: {e}")
 
-        # 3. Fallback to MarkItDown (plain text, last resort for PDFs)
+        # 3. OCR scanned pages (no GPU required)
+        try:
+            result = self._parse_scanned_pdf(file_content, file_name)
+            if result and result.strip():
+                return result
+        except Exception as e:
+            logger.warning(f"Scanned PDF OCR failed for {file_name}: {e}")
+
+        # 4. Fallback to MarkItDown (plain text, last resort for PDFs)
         return self._markitdown.parse(file_content, file_name)
+
+    def _parse_scanned_pdf(self, file_content: bytes, file_name: str) -> str:
+        import numpy as np
+        import pymupdf
+
+        logger.info(f"OCR parsing {file_name} as a scanned PDF")
+
+        doc = pymupdf.open(stream=file_content, filetype="pdf")
+        page_texts = []
+        try:
+            engine = _get_ocr_engine()
+            for page in doc:
+                try:
+                    pix = page.get_pixmap(dpi=180)
+                    img = np.frombuffer(
+                        pix.samples, dtype=np.uint8
+                    ).reshape(pix.height, pix.width, pix.n)
+                    if pix.n == 4:
+                        img = img[:, :, :3]
+
+                    result, _ = engine(img)
+                    if not result:
+                        continue
+
+                    lines = []
+                    for line in result:
+                        if len(line) >= 2 and line[1]:
+                            score = float(line[2]) if len(line) >= 3 and line[2] is not None else 1.0
+                            if score > 0.5:
+                                lines.append(line[1])
+                    if lines:
+                        page_texts.append(
+                            f"<!-- PAGE {page.number + 1} -->\n\n" + "\n".join(lines)
+                        )
+                except Exception as e:
+                    logger.warning(f"OCR failed for a page of {file_name}: {e}")
+                    continue
+        finally:
+            doc.close()
+
+        return "\n\n".join(page_texts)

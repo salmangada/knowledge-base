@@ -1,26 +1,35 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { useDocumentStore } from '../stores/documents'
 import { getDocumentChunks } from '../api/documents'
 import { marked } from 'marked'
 import FileUpload from '../components/FileUpload.vue'
 import DocumentCard from '../components/DocumentCard.vue'
-import type { Document, Chunk } from '../types'
+import NewKnowledgeBaseModal from '../components/NewKnowledgeBaseModal.vue'
+import BaseButton from '../components/ui/BaseButton.vue'
+import BaseEmptyState from '../components/ui/BaseEmptyState.vue'
+import type { Document, Chunk, ResumeProfile } from '../types'
 
 const store = useDocumentStore()
+const router = useRouter()
 const showCreateKB = ref(false)
-const kbName = ref('')
-const kbDescription = ref('')
 const sidebarOpen = ref(false)
+const expandedProfile = ref<string | null>(null)
 
 // Content drawer state
 const drawerOpen = ref(false)
 const drawerDoc = ref<Document | null>(null)
 const drawerChunks = ref<Chunk[]>([])
 const drawerLoading = ref(false)
+const drawerView = ref<'document' | 'chunks'>('document')
+const refreshing = ref(false)
 
-onMounted(() => {
-  store.fetchKnowledgeBases()
+onMounted(async () => {
+  await store.fetchKnowledgeBases()
+  if (!store.selectedKB && store.knowledgeBases.length > 0) {
+    store.selectKB(store.knowledgeBases[0])
+  }
 })
 
 onUnmounted(() => {
@@ -30,12 +39,21 @@ onUnmounted(() => {
   }
 })
 
-async function createKB() {
-  if (!kbName.value.trim()) return
-  await store.createKnowledgeBase(kbName.value, kbDescription.value)
-  kbName.value = ''
-  kbDescription.value = ''
+async function handleCreated(payload: { name: string; description: string; type: string }) {
+  await store.createKnowledgeBase(payload.name, payload.description, payload.type)
   showCreateKB.value = false
+}
+
+function toggleProfile(profileId: string) {
+  expandedProfile.value = expandedProfile.value === profileId ? null : profileId
+}
+
+function parseJSON(val: any): any[] {
+  if (Array.isArray(val)) return val
+  if (typeof val === 'string') {
+    try { return JSON.parse(val) } catch { return [] }
+  }
+  return []
 }
 
 async function handleUpload(files: File[]) {
@@ -96,6 +114,33 @@ function closeDrawer() {
   drawerOpen.value = false
   drawerDoc.value = null
   drawerChunks.value = []
+  drawerView.value = 'document'
+}
+
+function chunkMeta(chunk: Chunk) {
+  try {
+    return JSON.parse(chunk.metadata || '{}')
+  } catch {
+    return {}
+  }
+}
+
+function startChat() {
+  if (store.selectedKB) {
+    router.push({ path: '/chat', query: { kb: store.selectedKB.id } })
+  }
+}
+
+async function refreshDocs() {
+  refreshing.value = true
+  try {
+    await store.refreshDocuments()
+    if (store.selectedKB?.type === 'resume') {
+      await store.fetchProfiles(store.selectedKB.id)
+    }
+  } finally {
+    refreshing.value = false
+  }
 }
 
 const renderedDocument = computed(() => {
@@ -174,34 +219,6 @@ const renderedDocument = computed(() => {
             </button>
           </div>
 
-          <!-- Create KB form -->
-          <Transition name="pop">
-          <div v-if="showCreateKB" class="mb-3 p-3 bg-white rounded-lg shadow-card border border-border space-y-2">
-            <input
-              v-model="kbName"
-              placeholder="Name"
-              class="w-full px-2.5 py-1.5 border border-border rounded-md text-sm bg-surface-secondary focus:bg-white focus:border-primary-500 outline-none transition-all"
-            />
-            <textarea
-              v-model="kbDescription"
-              placeholder="Description (optional)"
-              class="w-full px-2.5 py-1.5 border border-border rounded-md text-sm bg-surface-secondary focus:bg-white focus:border-primary-500 outline-none transition-all"
-              rows="2"
-            />
-            <div class="flex space-x-2">
-              <button
-                @click="createKB"
-                class="text-xs font-medium bg-primary-600 text-white px-3 py-1.5 rounded-md hover:bg-primary-700 transition-colors"
-              >
-                Create
-              </button>
-              <button @click="showCreateKB = false" class="text-xs text-gray-500 hover:text-gray-700 px-3 py-1.5">
-                Cancel
-              </button>
-            </div>
-          </div>
-          </Transition>
-
           <!-- KB list -->
           <div class="space-y-1">
             <div
@@ -215,7 +232,10 @@ const renderedDocument = computed(() => {
                   : 'text-gray-700 hover:bg-gray-50',
               ]"
             >
-              <div class="font-medium">{{ kb.name }}</div>
+              <div class="flex items-center gap-1.5">
+                <span class="font-medium">{{ kb.name }}</span>
+                <span v-if="kb.type === 'resume'" class="text-[10px] bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded-full font-medium leading-none">Resume</span>
+              </div>
               <div class="text-xs mt-0.5" :class="store.selectedKB?.id === kb.id ? 'text-primary-500' : 'text-gray-400'">
                 {{ kb.doc_count }} documents
               </div>
@@ -240,10 +260,125 @@ const renderedDocument = computed(() => {
       <div class="flex-1 min-w-0">
         <div v-if="store.selectedKB">
           <div class="mb-6">
-            <h2 class="text-lg font-semibold text-gray-900">{{ store.selectedKB.name }}</h2>
-            <p v-if="store.selectedKB.description" class="text-sm text-gray-500 mt-0.5">
-              {{ store.selectedKB.description }}
-            </p>
+            <div class="flex items-start justify-between gap-4">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <h2 class="text-lg font-semibold text-gray-900 truncate">{{ store.selectedKB.name }}</h2>
+                  <span v-if="store.selectedKB.type === 'resume'" class="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full font-medium">Resume</span>
+                </div>
+                <p v-if="store.selectedKB.description" class="text-sm text-gray-500 mt-0.5">
+                  {{ store.selectedKB.description }}
+                </p>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <BaseButton size="sm" variant="secondary" :loading="refreshing" @click="refreshDocs">
+                  <svg
+                    v-if="!refreshing"
+                    class="w-4 h-4"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                  >
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                  </svg>
+                  Refresh
+                </BaseButton>
+                <BaseButton size="sm" @click="startChat">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+                  </svg>
+                  Chat
+                </BaseButton>
+                <BaseButton size="sm" variant="secondary" @click="showCreateKB = true">New KB</BaseButton>
+              </div>
+            </div>
+          </div>
+
+          <!-- Candidate Profiles Panel (resume KBs only) -->
+          <div v-if="store.selectedKB.type === 'resume' && store.profiles.length > 0" class="mb-6">
+            <h3 class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Candidates ({{ store.profiles.length }})</h3>
+            <div class="space-y-2">
+              <div
+                v-for="profile in store.profiles"
+                :key="profile.id"
+                class="bg-white border border-border rounded-lg overflow-hidden"
+              >
+                <!-- Candidate summary row -->
+                <div
+                  @click="toggleProfile(profile.id)"
+                  class="flex items-center justify-between px-4 py-3 cursor-pointer hover:bg-gray-50 transition-colors"
+                >
+                  <div class="min-w-0">
+                    <div class="font-medium text-sm text-gray-900">{{ profile.candidate_name || 'Unknown' }}</div>
+                    <div class="text-xs text-gray-400 mt-0.5">
+                      <span v-if="profile.email">{{ profile.email }}</span>
+                      <span v-if="profile.email && parseJSON(profile.skills).length"> · </span>
+                      <span v-if="parseJSON(profile.skills).length">{{ parseJSON(profile.skills).length }} skills</span>
+                      <span v-if="parseJSON(profile.experience).length"> · {{ parseJSON(profile.experience).length }} roles</span>
+                    </div>
+                  </div>
+                  <svg
+                    :class="['w-4 h-4 text-gray-400 transition-transform', expandedProfile === profile.id && 'rotate-180']"
+                    fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                  >
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                  </svg>
+                </div>
+
+                <!-- Expanded profile detail -->
+                <div v-if="expandedProfile === profile.id" class="px-4 pb-4 border-t border-border bg-gray-50/50">
+                  <p v-if="profile.summary" class="text-sm text-gray-600 mt-3 mb-3">{{ profile.summary }}</p>
+
+                  <!-- Skills -->
+                  <div v-if="parseJSON(profile.skills).length" class="mb-3">
+                    <div class="text-xs font-semibold text-gray-500 uppercase mb-1">Skills</div>
+                    <div class="flex flex-wrap gap-1">
+                      <span
+                        v-for="skill in parseJSON(profile.skills)"
+                        :key="skill"
+                        class="text-xs bg-primary-50 text-primary-700 px-2 py-0.5 rounded-full"
+                      >{{ skill }}</span>
+                    </div>
+                  </div>
+
+                  <!-- Experience -->
+                  <div v-if="parseJSON(profile.experience).length" class="mb-3">
+                    <div class="text-xs font-semibold text-gray-500 uppercase mb-1">Experience</div>
+                    <div class="space-y-1.5">
+                      <div v-for="(exp, i) in parseJSON(profile.experience)" :key="i" class="text-sm">
+                        <span class="font-medium text-gray-900">{{ exp.role }}</span>
+                        <span class="text-gray-500"> at {{ exp.company }}</span>
+                        <span v-if="exp.duration" class="text-gray-400 text-xs ml-1">({{ exp.duration }})</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Education -->
+                  <div v-if="parseJSON(profile.education).length" class="mb-3">
+                    <div class="text-xs font-semibold text-gray-500 uppercase mb-1">Education</div>
+                    <div class="space-y-1.5">
+                      <div v-for="(edu, i) in parseJSON(profile.education)" :key="i" class="text-sm">
+                        <span class="font-medium text-gray-900">{{ edu.degree }}</span>
+                        <span class="text-gray-500"> — {{ edu.institution }}</span>
+                        <span v-if="edu.year" class="text-gray-400 text-xs ml-1">({{ edu.year }})</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Certifications -->
+                  <div v-if="parseJSON(profile.certifications).length">
+                    <div class="text-xs font-semibold text-gray-500 uppercase mb-1">Certifications</div>
+                    <div class="flex flex-wrap gap-1">
+                      <span
+                        v-for="cert in parseJSON(profile.certifications)"
+                        :key="cert"
+                        class="text-xs bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-full"
+                      >{{ cert }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <FileUpload @upload="handleUpload" class="mb-6" />
@@ -256,29 +391,33 @@ const renderedDocument = computed(() => {
               @delete="store.removeDocument(doc.id)"
               @select="openDrawer(doc)"
             />
-            <!-- Empty state -->
-            <div v-if="store.documents.length === 0 && !store.loading" class="text-center py-16">
-              <div class="w-12 h-12 mx-auto mb-4 rounded-full bg-gray-100 flex items-center justify-center">
-                <svg class="w-6 h-6 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <BaseEmptyState
+              v-if="store.documents.length === 0 && !store.loading"
+              title="No documents yet"
+              description="Upload files using the drag & drop area above"
+            >
+              <template #icon>
+                <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 13h6m-3-3v6m5 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                 </svg>
-              </div>
-              <p class="text-sm font-medium text-gray-900">No documents yet</p>
-              <p class="text-sm text-gray-500 mt-1">Upload files using the drag & drop area above</p>
-            </div>
+              </template>
+            </BaseEmptyState>
           </div>
         </div>
 
         <!-- No KB selected -->
-        <div v-else class="flex flex-col items-center justify-center py-24 text-center">
-          <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-primary-100 to-primary-200 flex items-center justify-center mb-4">
-            <svg class="w-8 h-8 text-primary-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <BaseEmptyState
+          v-else
+          title="Select a knowledge base"
+          description="Choose one from the sidebar, or create a new one to get started"
+        >
+          <template #icon>
+            <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />
             </svg>
-          </div>
-          <p class="text-base font-medium text-gray-900">Select a knowledge base</p>
-          <p class="text-sm text-gray-500 mt-1">Choose one from the sidebar or create a new one</p>
-        </div>
+          </template>
+          <BaseButton @click="showCreateKB = true">Create a knowledge base</BaseButton>
+        </BaseEmptyState>
       </div>
     </div>
 
@@ -312,6 +451,26 @@ const renderedDocument = computed(() => {
               <span v-if="drawerDoc?.chunk_count"> &middot; {{ drawerDoc.chunk_count }} chunks</span>
             </p>
           </div>
+          <div class="flex rounded-lg border border-border overflow-hidden shrink-0 mr-2">
+            <button
+              @click="drawerView = 'document'"
+              :class="[
+                'px-2.5 py-1 text-xs font-medium transition-colors',
+                drawerView === 'document' ? 'bg-primary-600 text-white' : 'text-gray-500 hover:bg-surface-secondary',
+              ]"
+            >
+              Document
+            </button>
+            <button
+              @click="drawerView = 'chunks'"
+              :class="[
+                'px-2.5 py-1 text-xs font-medium transition-colors border-l border-border',
+                drawerView === 'chunks' ? 'bg-primary-600 text-white' : 'text-gray-500 hover:bg-surface-secondary',
+              ]"
+            >
+              Chunks
+            </button>
+          </div>
           <button
             @click="closeDrawer"
             class="shrink-0 p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors"
@@ -343,6 +502,26 @@ const renderedDocument = computed(() => {
             <p class="text-sm text-gray-500">No content extracted</p>
           </div>
 
+          <!-- Chunk view with metadata -->
+          <div v-else-if="drawerView === 'chunks'" class="p-4 space-y-3">
+            <div
+              v-for="chunk in drawerChunks"
+              :key="chunk.id"
+              class="bg-surface-secondary border border-border rounded-lg p-3"
+            >
+              <div class="flex items-center gap-2 mb-2">
+                <span class="text-xs font-semibold text-gray-500">#{{ chunk.chunk_index }}</span>
+                <span v-if="chunkMeta(chunk).page" class="text-xs bg-white border border-border text-gray-500 px-1.5 py-0.5 rounded">
+                  Page {{ chunkMeta(chunk).page }}
+                </span>
+                <span v-if="chunkMeta(chunk).section" class="text-xs text-primary-700 truncate">
+                  {{ chunkMeta(chunk).section }}
+                </span>
+              </div>
+              <p class="text-sm text-gray-700 leading-relaxed whitespace-pre-wrap">{{ chunk.content }}</p>
+            </div>
+          </div>
+
           <!-- Document content (rendered as continuous page) -->
           <div v-else class="p-6">
             <div class="prose prose-sm max-w-none text-gray-800" v-html="renderedDocument" />
@@ -350,5 +529,11 @@ const renderedDocument = computed(() => {
         </div>
       </div>
     </aside>
+
+    <NewKnowledgeBaseModal
+      :open="showCreateKB"
+      @close="showCreateKB = false"
+      @created="handleCreated"
+    />
   </div>
 </template>

@@ -19,16 +19,19 @@ type EmbeddingProvider string
 const (
 	EmbeddingProviderOpenAI EmbeddingProvider = "openai"
 	EmbeddingProviderOllama EmbeddingProvider = "ollama"
+	// EmbeddingProviderOpenAICompatible covers any OpenAI-compatible
+	// embeddings endpoint (e.g. DeepSeek or a self-hosted gateway).
+	EmbeddingProviderOpenAICompatible EmbeddingProvider = "openai-compatible"
 )
 
 type EmbeddingService struct {
-	provider   EmbeddingProvider
-	openai     *openai.Client
-	model      string
-	dimension  int
-	batchSize  int
-	pool       *ants.Pool
-	ollamaURL  string
+	provider  EmbeddingProvider
+	openai    *openai.Client
+	model     string
+	dimension int
+	batchSize int
+	pool      *ants.Pool
+	ollamaURL string
 }
 
 type EmbeddingConfig struct {
@@ -40,6 +43,9 @@ type EmbeddingConfig struct {
 	Dimension     int
 	BatchSize     int
 	Pool          *ants.Pool
+	// APIKey and BaseURL are used by the OpenAI-compatible provider.
+	APIKey  string
+	BaseURL string
 }
 
 func NewEmbeddingService(cfg EmbeddingConfig) *EmbeddingService {
@@ -51,10 +57,18 @@ func NewEmbeddingService(cfg EmbeddingConfig) *EmbeddingService {
 		pool:      cfg.Pool,
 	}
 
-	if cfg.Provider == EmbeddingProviderOpenAI {
-		config := openai.DefaultConfig(cfg.OpenAIKey)
-		if cfg.OpenAIBaseURL != "" {
-			config.BaseURL = cfg.OpenAIBaseURL
+	if cfg.Provider == EmbeddingProviderOpenAI || cfg.Provider == EmbeddingProviderOpenAICompatible {
+		apiKey := cfg.OpenAIKey
+		if apiKey == "" {
+			apiKey = cfg.APIKey
+		}
+		baseURL := cfg.OpenAIBaseURL
+		if baseURL == "" {
+			baseURL = cfg.BaseURL
+		}
+		config := openai.DefaultConfig(apiKey)
+		if baseURL != "" {
+			config.BaseURL = baseURL
 		}
 		svc.openai = openai.NewClientWithConfig(config)
 	} else if cfg.Provider == EmbeddingProviderOllama {
@@ -73,6 +87,51 @@ func (e *EmbeddingService) Embed(ctx context.Context, text string) ([]float32, e
 		return e.embedOllama(ctx, text)
 	}
 	return e.embedOpenAI(ctx, text)
+}
+
+// DetectOllamaEmbeddingDimension asks Ollama for the vector length of the
+// configured embedding model so Qdrant collections are always created with
+// the correct size (nomic-embed-text is 768, but other models differ).
+func DetectOllamaEmbeddingDimension(ctx context.Context, baseURL, model string) (int, error) {
+	if baseURL == "" {
+		baseURL = "http://localhost:11434"
+	}
+	if model == "" {
+		model = "nomic-embed-text"
+	}
+
+	reqBody := ollamaEmbedRequest{Model: model, Prompt: "dimension probe"}
+	jsonData, err := json.Marshal(reqBody)
+	if err != nil {
+		return 0, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/api/embeddings", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return 0, fmt.Errorf("ollama returned status %d: %s", resp.StatusCode, string(body))
+	}
+
+	var result ollamaEmbedResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return 0, err
+	}
+	if len(result.Embedding) == 0 {
+		return 0, fmt.Errorf("ollama returned an empty embedding")
+	}
+
+	return len(result.Embedding), nil
 }
 
 func (e *EmbeddingService) embedOpenAI(ctx context.Context, text string) ([]float32, error) {

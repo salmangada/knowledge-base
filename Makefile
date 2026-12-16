@@ -17,9 +17,9 @@ lint:
 proto-gen:
 	protoc --go_out=. --go-grpc_out=. proto/docreader.proto
 
-# Development infrastructure (postgres, redis, qdrant, neo4j, docreader)
+# Development infrastructure (postgres, qdrant, docreader; neo4j/gpu optional)
 dev-infra:
-	docker compose -f docker-compose.dev.yml up -d
+	docker compose -f docker-compose.dev.yml up -d --build
 
 dev-infra-down:
 	docker compose -f docker-compose.dev.yml down

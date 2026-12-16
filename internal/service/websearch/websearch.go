@@ -36,3 +36,16 @@ func NewSearcher(cfg config.ResearchConfig) (Searcher, error) {
 		return nil, fmt.Errorf("unsupported search provider: %s", cfg.SearchProvider)
 	}
 }
+
+// AvailableSearchers returns every provider that has a configured API key,
+// keyed by provider name. It is used to support per-request provider selection.
+func AvailableSearchers(cfg config.ResearchConfig) map[string]Searcher {
+	searchers := map[string]Searcher{}
+	if cfg.TavilyAPIKey != "" {
+		searchers["tavily"] = NewTavilySearcher(cfg.TavilyAPIKey)
+	}
+	if cfg.SerpAPIKey != "" {
+		searchers["serpapi"] = NewSerpAPISearcher(cfg.SerpAPIKey)
+	}
+	return searchers
+}

@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, nextTick, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useChatStore } from '../stores/chat'
 import { useDocumentStore } from '../stores/documents'
 import ChatMessage from '../components/ChatMessage.vue'
 import KBSelector from '../components/KBSelector.vue'
+import BaseEmptyState from '../components/ui/BaseEmptyState.vue'
+import BaseSpinner from '../components/ui/BaseSpinner.vue'
 
 const chatStore = useChatStore()
 const docStore = useDocumentStore()
+const route = useRoute()
 
 const query = ref('')
 const selectedKBs = ref<string[]>([])
@@ -15,7 +19,6 @@ const selectedProvider = ref('')
 const messagesContainer = ref<HTMLElement | null>(null)
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
 const sidebarOpen = ref(false)
-const settingsOpen = ref(false)
 
 // Rename state
 const renamingSessionId = ref<string | null>(null)
@@ -25,16 +28,18 @@ const providers = [
   { value: '', label: 'Auto' },
   { value: 'openai', label: 'OpenAI' },
   { value: 'claude', label: 'Claude' },
+  { value: 'deepseek', label: 'DeepSeek' },
   { value: 'ollama', label: 'Ollama' },
 ]
 
-const currentProviderLabel = () => {
-  return providers.find((p) => p.value === selectedProvider.value)?.label || 'Auto'
-}
 
 onMounted(async () => {
   await Promise.all([chatStore.fetchSessions(), docStore.fetchKnowledgeBases()])
-  if (docStore.knowledgeBases && docStore.knowledgeBases.length > 0) {
+  const kbParam = typeof route.query.kb === 'string' ? route.query.kb : ''
+  const targetKB = docStore.knowledgeBases.find((kb: any) => kb.id === kbParam)
+  if (targetKB) {
+    selectedKBs.value = [targetKB.id]
+  } else if (docStore.knowledgeBases && docStore.knowledgeBases.length > 0) {
     selectedKBs.value = docStore.knowledgeBases.map((kb: any) => kb.id)
   }
 })
@@ -228,11 +233,11 @@ function handleRenameKeydown(e: KeyboardEvent) {
     <div class="flex-1 flex flex-col min-w-0 relative">
       <!-- Messages area (full height, padding at bottom for floating input) -->
       <div ref="messagesContainer" class="flex-1 overflow-y-auto scrollbar-thin">
-        <!-- Top bar: KB selector + settings toggle -->
+        <!-- Top bar: KB selector + provider + model -->
         <div class="sticky top-0 z-10 bg-white/80 backdrop-blur-lg border-b border-border px-4 py-2 flex items-center gap-3 text-sm">
           <button
             @click="sidebarOpen = true"
-            class="lg:hidden p-1.5 rounded-md text-gray-500 hover:text-gray-700 hover:bg-gray-100"
+            class="lg:hidden p-1.5 rounded-md text-gray-500 hover:text-gray-700 hover:bg-gray-100 shrink-0"
           >
             <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h8m-8 6h16" />
@@ -240,87 +245,31 @@ function handleRenameKeydown(e: KeyboardEvent) {
           </button>
 
           <KBSelector v-model="selectedKBs" :knowledge-bases="docStore.knowledgeBases" />
-
-          <div class="ml-auto flex items-center gap-2">
-            <!-- Model/Provider toggle button -->
-            <button
-              @click="settingsOpen = !settingsOpen"
-              :class="[
-                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors',
-                settingsOpen
-                  ? 'bg-primary-50 text-primary-700'
-                  : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100',
-              ]"
-            >
-              <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.066 2.573c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.573 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.066-2.573c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-              </svg>
-              <span class="hidden sm:inline">{{ currentProviderLabel() }}</span>
-              <span v-if="selectedModel" class="hidden sm:inline text-gray-400">/ {{ selectedModel }}</span>
-            </button>
-          </div>
         </div>
-
-        <!-- Settings panel (collapsible) -->
-        <Transition name="slide-fade">
-        <div v-if="settingsOpen" class="border-b border-border bg-surface-secondary px-4 py-3">
-          <div class="max-w-3xl mx-auto flex flex-wrap items-center gap-3">
-            <div class="flex items-center gap-2">
-              <label class="text-xs font-medium text-gray-500 uppercase tracking-wider">Provider</label>
-              <div class="flex rounded-lg border border-border bg-white overflow-hidden">
-                <button
-                  v-for="p in providers"
-                  :key="p.value"
-                  @click="selectedProvider = p.value"
-                  :class="[
-                    'px-3 py-1.5 text-xs font-medium transition-colors',
-                    selectedProvider === p.value
-                      ? 'bg-primary-600 text-white'
-                      : 'text-gray-600 hover:bg-gray-50',
-                  ]"
-                >
-                  {{ p.label }}
-                </button>
-              </div>
-            </div>
-            <div class="flex items-center gap-2">
-              <label class="text-xs font-medium text-gray-500 uppercase tracking-wider">Model</label>
-              <input
-                v-model="selectedModel"
-                placeholder="auto"
-                class="border border-border rounded-lg px-3 py-1.5 text-xs w-36 bg-white hover:border-gray-300 outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/20 transition-colors"
-              />
-            </div>
-          </div>
-        </div>
-        </Transition>
 
         <div class="max-w-3xl mx-auto px-4 py-6 pb-48 space-y-4">
           <!-- Loading messages -->
-          <div v-if="chatStore.loadingMessages" class="flex flex-col items-center justify-center pt-20">
-            <svg class="animate-spin h-6 w-6 text-primary-600 mb-3" fill="none" viewBox="0 0 24 24">
-              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
-              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-            </svg>
+          <div v-if="chatStore.loadingMessages" class="flex flex-col items-center justify-center pt-20 gap-3">
+            <BaseSpinner size="lg" />
             <p class="text-sm text-gray-500">Loading messages...</p>
           </div>
 
           <!-- Empty state -->
-          <div v-else-if="chatStore.messages.length === 0" class="flex flex-col items-center justify-center pt-20">
-            <div class="w-14 h-14 rounded-2xl bg-gradient-to-br from-primary-100 to-primary-200 flex items-center justify-center mb-4">
-              <svg class="w-7 h-7 text-primary-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <BaseEmptyState
+            v-else-if="chatStore.messages.length === 0"
+            :title="selectedKBs.length === 0 ? 'No knowledge base selected' : 'Start a conversation'"
+            :description="
+              selectedKBs.length === 0
+                ? 'Select a knowledge base above to begin'
+                : `${selectedKBs.length} knowledge base${selectedKBs.length === 1 ? '' : 's'} selected — ask a question below`
+            "
+          >
+            <template #icon>
+              <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
               </svg>
-            </div>
-            <p class="text-base font-medium text-gray-900">Start a conversation</p>
-            <p v-if="selectedKBs.length === 0" class="text-sm mt-1 text-amber-600">
-              No knowledge base selected
-            </p>
-            <p v-else class="text-sm mt-1 text-gray-500">
-              {{ selectedKBs.length }} knowledge base(s) selected
-            </p>
-          </div>
+            </template>
+          </BaseEmptyState>
 
           <ChatMessage
             v-for="(msg, idx) in chatStore.messages"
@@ -359,6 +308,31 @@ function handleRenameKeydown(e: KeyboardEvent) {
         <!-- Input -->
         <div class="bg-gradient-to-t from-white via-white to-white/80 px-4 sm:px-6 pb-4 pt-2">
           <div class="max-w-3xl mx-auto">
+            <!-- Model & provider controls -->
+            <div class="flex items-center gap-2 mb-2">
+              <span class="text-xs text-gray-400 shrink-0">Provider</span>
+              <div class="flex rounded-lg border border-border bg-white overflow-hidden">
+                <button
+                  v-for="p in providers"
+                  :key="p.value"
+                  @click="selectedProvider = p.value"
+                  :class="[
+                    'px-2.5 py-1 text-xs font-medium transition-colors',
+                    selectedProvider === p.value
+                      ? 'bg-primary-600 text-white'
+                      : 'text-gray-500 hover:bg-surface-secondary',
+                  ]"
+                >
+                  {{ p.label }}
+                </button>
+              </div>
+              <input
+                v-model="selectedModel"
+                placeholder="model (auto)"
+                class="border border-border rounded-lg px-2.5 py-1 text-xs w-32 bg-white hover:border-gray-300 outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/20 transition-colors"
+              />
+            </div>
+
             <div class="relative flex items-end border border-border rounded-2xl bg-white shadow-card focus-within:border-primary-500 focus-within:ring-2 focus-within:ring-primary-500/20 focus-within:shadow-card-hover transition-all">
               <textarea
                 ref="textareaRef"

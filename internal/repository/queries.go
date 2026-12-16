@@ -16,8 +16,8 @@ const (
 // KnowledgeBase queries
 const (
 	KBInsert = `
-		INSERT INTO knowledge_bases (id, user_id, name, description, doc_count, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`
+		INSERT INTO knowledge_bases (id, user_id, name, description, type, doc_count, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`
 
 	KBSelectByID = `
 		SELECT * FROM knowledge_bases WHERE id = $1 AND deleted_at IS NULL`
@@ -27,8 +27,8 @@ const (
 
 	KBUpdate = `
 		UPDATE knowledge_bases
-		SET name = $1, description = $2, doc_count = $3, updated_at = $4
-		WHERE id = $5 AND deleted_at IS NULL`
+		SET name = $1, description = $2, type = $3, doc_count = $4, updated_at = $5
+		WHERE id = $6 AND deleted_at IS NULL`
 
 	KBSoftDelete = `
 		UPDATE knowledge_bases SET deleted_at = $1 WHERE id = $2`
@@ -63,22 +63,38 @@ const (
 )
 
 // Chunk queries
+const chunkSelectColumns = "id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, created_at"
+
 const (
 	ChunkInsert = `
 		INSERT INTO chunks (id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, created_at)
 		VALUES (:id, :document_id, :knowledge_base_id, :content, :chunk_index, :token_count, :metadata, :created_at)`
 
 	ChunkSelectByID = `
-		SELECT * FROM chunks WHERE id = $1`
+		SELECT ` + chunkSelectColumns + ` FROM chunks WHERE id = $1`
 
 	ChunkSelectByDocID = `
-		SELECT * FROM chunks WHERE document_id = $1 ORDER BY chunk_index ASC`
+		SELECT ` + chunkSelectColumns + ` FROM chunks WHERE document_id = $1 ORDER BY chunk_index ASC`
 
 	ChunkSelectByIDs = `
-		SELECT * FROM chunks WHERE id IN (?)`
+		SELECT ` + chunkSelectColumns + ` FROM chunks WHERE id IN (?)`
 
 	ChunkDeleteByDocID = `
 		DELETE FROM chunks WHERE document_id = $1`
+
+	ChunkSelectNeighbors = `
+		SELECT ` + chunkSelectColumns + ` FROM chunks WHERE document_id = $1
+		AND chunk_index BETWEEN $2 AND $3
+		ORDER BY chunk_index ASC`
+
+	ChunkFullTextSearch = `
+		SELECT id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, created_at,
+			ts_rank(search_vector, plainto_tsquery('english', $1)) AS rank
+		FROM chunks
+		WHERE search_vector @@ plainto_tsquery('english', $1)
+			AND knowledge_base_id = ANY($2)
+		ORDER BY rank DESC
+		LIMIT $3`
 )
 
 // Session queries
@@ -113,4 +129,28 @@ const (
 
 	MessageDeleteBySessionID = `
 		DELETE FROM messages WHERE session_id = $1`
+)
+
+// ResumeProfile queries
+const (
+	ResumeProfileInsert = `
+		INSERT INTO resume_profiles (id, document_id, knowledge_base_id, candidate_name, email, phone, summary, skills, experience, education, certifications, raw_extracted, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`
+
+	ResumeProfileSelectByDocID = `
+		SELECT * FROM resume_profiles WHERE document_id = $1`
+
+	ResumeProfileSelectByKBID = `
+		SELECT * FROM resume_profiles WHERE knowledge_base_id = $1 ORDER BY candidate_name ASC`
+
+	ResumeProfileSearchByName = `
+		SELECT * FROM resume_profiles
+		WHERE knowledge_base_id = ANY($1)
+		AND candidate_name ILIKE '%' || $2 || '%'`
+
+	ResumeProfileDelete = `
+		DELETE FROM resume_profiles WHERE id = $1`
+
+	ResumeProfileDeleteByDocID = `
+		DELETE FROM resume_profiles WHERE document_id = $1`
 )
