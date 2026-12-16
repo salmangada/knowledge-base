@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { SearchResult } from '../types'
+import BaseBadge from './ui/BaseBadge.vue'
 
 defineProps<{
   result: SearchResult
@@ -9,17 +10,12 @@ defineProps<{
 <template>
   <div class="bg-white border border-border rounded-xl p-4 hover:shadow-card-hover hover:border-gray-300 transition-all">
     <div class="flex items-center justify-between mb-2.5">
-      <span
-        :class="[
-          'text-xs font-medium px-2 py-0.5 rounded-full inline-flex items-center space-x-1',
-          result.match_type === 'vector' ? 'bg-primary-50 text-primary-700' : 'bg-purple-50 text-purple-700',
-        ]"
-      >
+      <BaseBadge :tone="result.match_type === 'vector' ? 'primary' : 'neutral'" class="inline-flex items-center space-x-1">
         <svg v-if="result.match_type === 'vector'" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
         </svg>
         <span>{{ result.match_type }}</span>
-      </span>
+      </BaseBadge>
       <div class="flex items-center space-x-2">
         <div class="w-16 h-1.5 rounded-full bg-gray-100 overflow-hidden">
           <div

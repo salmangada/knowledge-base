@@ -3,60 +3,117 @@ package service
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	pb "github.com/salman/knowledge-base/proto/docreader"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 type DocReaderClient struct {
+	addr   string
+	mu     sync.Mutex
 	client pb.DocReaderClient
 	conn   *grpc.ClientConn
 }
 
-func NewDocReaderClient(addr string) (*DocReaderClient, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// NewDocReaderClient returns a lazily-connected client. The connection is
+// established on first use so the application can start before DocReader is
+// ready and still recover once it comes up.
+func NewDocReaderClient(addr string) *DocReaderClient {
+	return &DocReaderClient{addr: addr}
+}
+
+func (c *DocReaderClient) connect(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.client != nil {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	conn, err := grpc.DialContext(ctx, addr,
+	conn, err := grpc.DialContext(ctx, c.addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(100*1024*1024)), // 100MB
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(100*1024*1024)),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to docreader at %s: %w", addr, err)
+		return fmt.Errorf("failed to connect to docreader at %s: %w", c.addr, err)
 	}
 
-	return &DocReaderClient{
-		client: pb.NewDocReaderClient(conn),
-		conn:   conn,
-	}, nil
+	c.conn = conn
+	c.client = pb.NewDocReaderClient(conn)
+	return nil
+}
+
+func (c *DocReaderClient) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+	c.conn = nil
+	c.client = nil
 }
 
 func (c *DocReaderClient) Parse(ctx context.Context, fileContent []byte, fileName, fileType string, chunkSize, chunkOverlap int) ([]*pb.DocChunk, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	resp, err := c.client.ParseDocument(ctx, &pb.ParseRequest{
-		FileContent:  fileContent,
-		FileName:     fileName,
-		FileType:     fileType,
-		ChunkSize:    int32(chunkSize),
-		ChunkOverlap: int32(chunkOverlap),
-	})
-	if err != nil {
+	const maxAttempts = 3
+	var lastErr error
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if c.client == nil {
+			if err := c.connect(ctx); err != nil {
+				lastErr = err
+				if attempt < maxAttempts {
+					time.Sleep(time.Duration(attempt) * time.Second)
+				}
+				continue
+			}
+		}
+
+		resp, err := c.client.ParseDocument(ctx, &pb.ParseRequest{
+			FileContent:  fileContent,
+			FileName:     fileName,
+			FileType:     fileType,
+			ChunkSize:    int32(chunkSize),
+			ChunkOverlap: int32(chunkOverlap),
+		})
+		if err == nil {
+			if resp.Error != "" {
+				return nil, fmt.Errorf("docreader error: %s", resp.Error)
+			}
+			return resp.Chunks, nil
+		}
+
+		lastErr = err
+		code := status.Code(err)
+		if code == codes.Unavailable || code == codes.DeadlineExceeded {
+			c.reset()
+			if attempt < maxAttempts {
+				time.Sleep(time.Duration(attempt) * time.Second)
+				continue
+			}
+		}
 		return nil, fmt.Errorf("docreader parse failed: %w", err)
 	}
 
-	if resp.Error != "" {
-		return nil, fmt.Errorf("docreader error: %s", resp.Error)
-	}
-
-	return resp.Chunks, nil
+	return nil, fmt.Errorf("docreader parse failed after %d attempts: %w", maxAttempts, lastErr)
 }
 
 func (c *DocReaderClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if c.conn != nil {
 		return c.conn.Close()
 	}

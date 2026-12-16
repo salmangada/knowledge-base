@@ -14,6 +14,7 @@ type KnowledgeBaseRepository interface {
 	Create(ctx context.Context, kb *models.KnowledgeBase) error
 	GetByID(ctx context.Context, id string) (*models.KnowledgeBase, error)
 	ListByUserID(ctx context.Context, userID string) ([]*models.KnowledgeBase, error)
+	ListAllIDs(ctx context.Context) ([]string, error)
 	Update(ctx context.Context, kb *models.KnowledgeBase) error
 	Delete(ctx context.Context, id string) error
 	IncrementDocCount(ctx context.Context, id string, delta int) error
@@ -31,7 +32,10 @@ func (r *knowledgeBaseRepository) Create(ctx context.Context, kb *models.Knowled
 	now := time.Now()
 	kb.CreatedAt = now
 	kb.UpdatedAt = now
-	_, err := r.db.ExecContext(ctx, KBInsert, kb.ID, kb.UserID, kb.Name, kb.Description, kb.DocCount, kb.CreatedAt, kb.UpdatedAt)
+	if kb.Type == "" {
+		kb.Type = "general"
+	}
+	_, err := r.db.ExecContext(ctx, KBInsert, kb.ID, kb.UserID, kb.Name, kb.Description, kb.Type, kb.DocCount, kb.CreatedAt, kb.UpdatedAt)
 	return err
 }
 
@@ -53,9 +57,16 @@ func (r *knowledgeBaseRepository) ListByUserID(ctx context.Context, userID strin
 	return kbs, err
 }
 
+func (r *knowledgeBaseRepository) ListAllIDs(ctx context.Context) ([]string, error) {
+	var ids []string
+	err := r.db.SelectContext(ctx, &ids,
+		`SELECT id FROM knowledge_bases WHERE deleted_at IS NULL ORDER BY created_at ASC`)
+	return ids, err
+}
+
 func (r *knowledgeBaseRepository) Update(ctx context.Context, kb *models.KnowledgeBase) error {
 	kb.UpdatedAt = time.Now()
-	_, err := r.db.ExecContext(ctx, KBUpdate, kb.Name, kb.Description, kb.DocCount, kb.UpdatedAt, kb.ID)
+	_, err := r.db.ExecContext(ctx, KBUpdate, kb.Name, kb.Description, kb.Type, kb.DocCount, kb.UpdatedAt, kb.ID)
 	return err
 }
 

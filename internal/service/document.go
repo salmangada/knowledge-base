@@ -20,21 +20,23 @@ import (
 )
 
 type DocumentService struct {
-	docRepo   repository.DocumentRepository
-	chunkRepo repository.ChunkRepository
-	kbRepo    repository.KnowledgeBaseRepository
-	docReader *DocReaderClient
-	embedding *EmbeddingService
-	qdrant    *vectorstore.QdrantStore
-	neo4j     *vectorstore.Neo4jStore
-	llm       llm.Client
-	config    *config.Config
+	docRepo           repository.DocumentRepository
+	chunkRepo         repository.ChunkRepository
+	kbRepo            repository.KnowledgeBaseRepository
+	resumeProfileRepo repository.ResumeProfileRepository
+	docReader         *DocReaderClient
+	embedding         *EmbeddingService
+	qdrant            *vectorstore.QdrantStore
+	neo4j             *vectorstore.Neo4jStore
+	llm               llm.Client
+	config            *config.Config
 }
 
 func NewDocumentService(
 	docRepo repository.DocumentRepository,
 	chunkRepo repository.ChunkRepository,
 	kbRepo repository.KnowledgeBaseRepository,
+	resumeProfileRepo repository.ResumeProfileRepository,
 	docReader *DocReaderClient,
 	embedding *EmbeddingService,
 	qdrant *vectorstore.QdrantStore,
@@ -43,15 +45,16 @@ func NewDocumentService(
 	cfg *config.Config,
 ) *DocumentService {
 	return &DocumentService{
-		docRepo:   docRepo,
-		chunkRepo: chunkRepo,
-		kbRepo:    kbRepo,
-		docReader: docReader,
-		embedding: embedding,
-		qdrant:    qdrant,
-		neo4j:     neo4j,
-		llm:       l,
-		config:    cfg,
+		docRepo:           docRepo,
+		chunkRepo:         chunkRepo,
+		kbRepo:            kbRepo,
+		resumeProfileRepo: resumeProfileRepo,
+		docReader:         docReader,
+		embedding:         embedding,
+		qdrant:            qdrant,
+		neo4j:             neo4j,
+		llm:               l,
+		config:            cfg,
 	}
 }
 
@@ -123,6 +126,11 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 	chunkSize := s.config.KnowledgeBase.ChunkSize
 	chunkOverlap := s.config.KnowledgeBase.ChunkOverlap
 
+	if s.docReader == nil {
+		s.failDocument(ctx, doc.ID, "document parser is not available")
+		return
+	}
+
 	parsedChunks, err := s.docReader.Parse(ctx, fileContent, doc.FileName, doc.FileType, chunkSize, chunkOverlap)
 	if err != nil {
 		s.failDocument(ctx, doc.ID, fmt.Sprintf("document parsing failed: %v", err))
@@ -139,6 +147,10 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 	chunkContents := make([]string, 0, len(parsedChunks))
 
 	for i, pc := range parsedChunks {
+		metadata := pc.Metadata
+		if metadata == "" {
+			metadata = "{}"
+		}
 		chunk := &models.Chunk{
 			ID:              uuid.New().String(),
 			DocumentID:      doc.ID,
@@ -146,10 +158,10 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 			Content:         pc.Content,
 			ChunkIndex:      i,
 			TokenCount:      len(strings.Fields(pc.Content)),
-			Metadata:        "{}",
+			Metadata:        metadata,
 		}
 		chunks = append(chunks, chunk)
-		chunkContents = append(chunkContents, pc.Content)
+		chunkContents = append(chunkContents, buildEmbeddingText(doc.Title, pc.Content, metadata))
 	}
 
 	if err := s.chunkRepo.BatchCreate(ctx, chunks); err != nil {
@@ -183,6 +195,7 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 				KnowledgeBaseID: doc.KnowledgeBaseID,
 				ChunkID:         chunk.ID,
 				ChunkIndex:      chunk.ChunkIndex,
+				Metadata:        chunk.Metadata,
 			})
 		}
 	}
@@ -211,6 +224,15 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 		log.Printf("Skipping entity extraction: neo4j_nil=%v, neo4j_enable=%v", s.neo4j == nil, s.config.Neo4j.Enable)
 	}
 
+	// Step 6.5: Type-specific processing
+	kb, err := s.kbRepo.GetByID(ctx, doc.KnowledgeBaseID)
+	if err == nil {
+		switch kb.Type {
+		case "resume":
+			s.processResumeDocument(ctx, doc, chunks)
+		}
+	}
+
 	// Step 7: Update document status
 	if err := s.docRepo.UpdateChunkCount(ctx, doc.ID, len(chunks)); err != nil {
 		log.Printf("Failed to update chunk count: %v", err)
@@ -223,6 +245,266 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 	}
 
 	log.Printf("Document processed successfully: %s (%d chunks)", doc.FileName, len(chunks))
+}
+
+// processResumeDocument extracts structured resume data and creates resume-specific Neo4j entities.
+func (s *DocumentService) processResumeDocument(ctx context.Context, doc *models.Document, chunks []*models.Chunk) {
+	if s.llm == nil || s.resumeProfileRepo == nil {
+		log.Printf("Skipping resume processing: llm=%v, profileRepo=%v", s.llm != nil, s.resumeProfileRepo != nil)
+		return
+	}
+
+	log.Printf("Processing resume document: %s", doc.FileName)
+
+	// Combine all chunk contents (resumes are typically short)
+	var combinedText strings.Builder
+	for _, chunk := range chunks {
+		combinedText.WriteString(chunk.Content)
+		combinedText.WriteString("\n\n")
+	}
+
+	// Extract structured resume data via LLM
+	prompt := strings.Replace(s.config.Prompts.ResumeExtraction, "{{.Text}}", combinedText.String(), 1)
+	resp, err := s.llm.Chat(ctx, []llm.Message{
+		{Role: "user", Content: prompt},
+	}, llm.Options{Temperature: 0.1, MaxTokens: 4096})
+	if err != nil {
+		log.Printf("Resume extraction failed: %v", err)
+		return
+	}
+
+	// Parse the structured response
+	profile := parseResumeProfile(resp, doc.ID, doc.KnowledgeBaseID)
+	if profile == nil {
+		log.Printf("Failed to parse resume profile from LLM response")
+		return
+	}
+
+	// Store in resume_profiles table
+	if err := s.resumeProfileRepo.Create(ctx, profile); err != nil {
+		log.Printf("Failed to store resume profile: %v", err)
+		return
+	}
+	log.Printf("Stored resume profile for candidate: %s (doc: %s)", profile.CandidateName, doc.ID)
+
+	// Create resume-specific Neo4j entities with typed relationships
+	if s.neo4j != nil && s.config.Neo4j.Enable {
+		s.extractResumeEntities(ctx, doc, profile)
+	}
+}
+
+// resumeExtracted is the expected JSON structure from the LLM resume extraction
+type resumeExtracted struct {
+	CandidateName string   `json:"candidate_name"`
+	Email         string   `json:"email"`
+	Phone         string   `json:"phone"`
+	Summary       string   `json:"summary"`
+	Skills        []string `json:"skills"`
+	Experience    []struct {
+		Company     string `json:"company"`
+		Role        string `json:"role"`
+		Duration    string `json:"duration"`
+		Description string `json:"description"`
+	} `json:"experience"`
+	Education []struct {
+		Institution string `json:"institution"`
+		Degree      string `json:"degree"`
+		Year        string `json:"year"`
+	} `json:"education"`
+	Certifications []string `json:"certifications"`
+}
+
+func parseResumeProfile(response string, documentID, kbID string) *models.ResumeProfile {
+	response = strings.TrimSpace(response)
+
+	// Remove markdown code blocks if present
+	response = strings.TrimPrefix(response, "```json")
+	response = strings.TrimPrefix(response, "```")
+	response = strings.TrimSuffix(response, "```")
+	response = strings.TrimSpace(response)
+
+	// Find JSON object
+	start := strings.Index(response, "{")
+	end := strings.LastIndex(response, "}")
+	if start == -1 || end == -1 || end <= start {
+		log.Printf("Resume extraction response has no JSON object")
+		return nil
+	}
+	jsonStr := response[start : end+1]
+
+	var extracted resumeExtracted
+	if err := json.Unmarshal([]byte(jsonStr), &extracted); err != nil {
+		log.Printf("Failed to parse resume JSON: %v", err)
+		return nil
+	}
+
+	if extracted.CandidateName == "" {
+		log.Printf("Resume extraction returned empty candidate name")
+		return nil
+	}
+
+	// Marshal structured fields to JSON strings for DB storage
+	skillsJSON, _ := json.Marshal(extracted.Skills)
+	expJSON, _ := json.Marshal(extracted.Experience)
+	eduJSON, _ := json.Marshal(extracted.Education)
+	certJSON, _ := json.Marshal(extracted.Certifications)
+	rawJSON, _ := json.Marshal(extracted)
+
+	return &models.ResumeProfile{
+		ID:              uuid.New().String(),
+		DocumentID:      documentID,
+		KnowledgeBaseID: kbID,
+		CandidateName:   extracted.CandidateName,
+		Email:           extracted.Email,
+		Phone:           extracted.Phone,
+		Summary:         extracted.Summary,
+		Skills:          string(skillsJSON),
+		Experience:      string(expJSON),
+		Education:       string(eduJSON),
+		Certifications:  string(certJSON),
+		RawExtracted:    string(rawJSON),
+	}
+}
+
+// extractResumeEntities creates typed Neo4j entities from structured resume data
+func (s *DocumentService) extractResumeEntities(ctx context.Context, doc *models.Document, profile *models.ResumeProfile) {
+	log.Printf("Creating resume Neo4j entities for: %s", profile.CandidateName)
+
+	// Create the candidate entity
+	entities := []*vectorstore.GraphEntity{
+		{
+			Name:        profile.CandidateName,
+			Type:        "candidate",
+			Description: profile.Summary,
+			DocumentID:  doc.ID,
+		},
+	}
+
+	// Parse skills and create skill entities
+	var skills []string
+	json.Unmarshal([]byte(profile.Skills), &skills)
+	for _, skill := range skills {
+		entities = append(entities, &vectorstore.GraphEntity{
+			Name:       skill,
+			Type:       "skill",
+			DocumentID: doc.ID,
+		})
+	}
+
+	// Parse experience and create company entities
+	var experience []struct {
+		Company     string `json:"company"`
+		Role        string `json:"role"`
+		Duration    string `json:"duration"`
+		Description string `json:"description"`
+	}
+	json.Unmarshal([]byte(profile.Experience), &experience)
+	for _, exp := range experience {
+		if exp.Company != "" {
+			entities = append(entities, &vectorstore.GraphEntity{
+				Name:        exp.Company,
+				Type:        "company",
+				Description: fmt.Sprintf("%s (%s)", exp.Role, exp.Duration),
+				DocumentID:  doc.ID,
+			})
+		}
+	}
+
+	// Parse education and create institution entities
+	var education []struct {
+		Institution string `json:"institution"`
+		Degree      string `json:"degree"`
+		Year        string `json:"year"`
+	}
+	json.Unmarshal([]byte(profile.Education), &education)
+	for _, edu := range education {
+		if edu.Institution != "" {
+			entities = append(entities, &vectorstore.GraphEntity{
+				Name:        edu.Institution,
+				Type:        "institution",
+				Description: fmt.Sprintf("%s (%s)", edu.Degree, edu.Year),
+				DocumentID:  doc.ID,
+			})
+		}
+	}
+
+	// Store all entities
+	if err := s.neo4j.AddEntities(ctx, doc.KnowledgeBaseID, entities); err != nil {
+		log.Printf("Failed to store resume entities in Neo4j: %v", err)
+		return
+	}
+
+	// Create typed relationships
+	var relations []*vectorstore.GraphRelation
+
+	for _, skill := range skills {
+		relations = append(relations, &vectorstore.GraphRelation{
+			SourceName: profile.CandidateName,
+			TargetName: skill,
+			Relation:   "HAS_SKILL",
+		})
+	}
+
+	for _, exp := range experience {
+		if exp.Company != "" {
+			relations = append(relations, &vectorstore.GraphRelation{
+				SourceName:  profile.CandidateName,
+				TargetName:  exp.Company,
+				Relation:    "WORKED_AT",
+				Description: fmt.Sprintf("%s (%s)", exp.Role, exp.Duration),
+			})
+		}
+	}
+
+	for _, edu := range education {
+		if edu.Institution != "" {
+			relations = append(relations, &vectorstore.GraphRelation{
+				SourceName:  profile.CandidateName,
+				TargetName:  edu.Institution,
+				Relation:    "STUDIED_AT",
+				Description: fmt.Sprintf("%s (%s)", edu.Degree, edu.Year),
+			})
+		}
+	}
+
+	// Parse certifications
+	var certifications []string
+	json.Unmarshal([]byte(profile.Certifications), &certifications)
+	for _, cert := range certifications {
+		entities = append(entities, &vectorstore.GraphEntity{
+			Name:       cert,
+			Type:       "certification",
+			DocumentID: doc.ID,
+		})
+		relations = append(relations, &vectorstore.GraphRelation{
+			SourceName: profile.CandidateName,
+			TargetName: cert,
+			Relation:   "HAS_CERTIFICATION",
+		})
+	}
+
+	// Store certification entities (they were appended but not yet stored)
+	if len(certifications) > 0 {
+		certEntities := make([]*vectorstore.GraphEntity, 0, len(certifications))
+		for _, cert := range certifications {
+			certEntities = append(certEntities, &vectorstore.GraphEntity{
+				Name:       cert,
+				Type:       "certification",
+				DocumentID: doc.ID,
+			})
+		}
+		if err := s.neo4j.AddEntities(ctx, doc.KnowledgeBaseID, certEntities); err != nil {
+			log.Printf("Failed to store certification entities: %v", err)
+		}
+	}
+
+	if len(relations) > 0 {
+		if err := s.neo4j.AddTypedRelations(ctx, doc.KnowledgeBaseID, relations); err != nil {
+			log.Printf("Failed to store resume relations in Neo4j: %v", err)
+		} else {
+			log.Printf("Stored %d typed relations for candidate %s", len(relations), profile.CandidateName)
+		}
+	}
 }
 
 func (s *DocumentService) extractAndStoreEntities(ctx context.Context, doc *models.Document, chunks []*models.Chunk) {
@@ -337,6 +619,13 @@ func (s *DocumentService) Delete(ctx context.Context, id string) error {
 		}
 	}
 
+	// Delete resume profile if exists
+	if s.resumeProfileRepo != nil {
+		if err := s.resumeProfileRepo.DeleteByDocumentID(ctx, id); err != nil {
+			log.Printf("Failed to delete resume profile: %v", err)
+		}
+	}
+
 	// Delete chunks from DB
 	if err := s.chunkRepo.DeleteByDocumentID(ctx, id); err != nil {
 		log.Printf("Failed to delete chunks: %v", err)
@@ -382,4 +671,31 @@ func detectFileType(filename string) string {
 	default:
 		return "unknown"
 	}
+}
+
+// buildEmbeddingText enriches a chunk with document and section context before
+// embedding, while the original chunk text is preserved for storage/display.
+func buildEmbeddingText(title, content, metadata string) string {
+	var b strings.Builder
+	b.WriteString("Document: ")
+	b.WriteString(title)
+	b.WriteString("\n")
+	if section := sectionFromMetadata(metadata); section != "" {
+		b.WriteString("Section: ")
+		b.WriteString(section)
+		b.WriteString("\n")
+	}
+	b.WriteString(content)
+	return b.String()
+}
+
+func sectionFromMetadata(metadata string) string {
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(metadata), &parsed); err != nil {
+		return ""
+	}
+	if section, ok := parsed["section"].(string); ok {
+		return section
+	}
+	return ""
 }

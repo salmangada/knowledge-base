@@ -4,32 +4,40 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/salman/knowledge-base/internal/config"
+	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
 type SearchService struct {
-	embedding *EmbeddingService
-	qdrant    *vectorstore.QdrantStore
-	neo4j     *vectorstore.Neo4jStore
-	config    *config.Config
+	embedding         *EmbeddingService
+	qdrant            *vectorstore.QdrantStore
+	neo4j             *vectorstore.Neo4jStore
+	chunkRepo         repository.ChunkRepository
+	resumeProfileRepo repository.ResumeProfileRepository
+	config            *config.Config
 }
 
 func NewSearchService(
 	embedding *EmbeddingService,
 	qdrant *vectorstore.QdrantStore,
 	neo4j *vectorstore.Neo4jStore,
+	chunkRepo repository.ChunkRepository,
+	resumeProfileRepo repository.ResumeProfileRepository,
 	cfg *config.Config,
 ) *SearchService {
 	return &SearchService{
-		embedding: embedding,
-		qdrant:    qdrant,
-		neo4j:     neo4j,
-		config:    cfg,
+		embedding:         embedding,
+		qdrant:            qdrant,
+		neo4j:             neo4j,
+		chunkRepo:         chunkRepo,
+		resumeProfileRepo: resumeProfileRepo,
+		config:            cfg,
 	}
 }
 
@@ -52,7 +60,9 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 		return nil, err
 	}
 
-	var allResults []*vectorstore.SearchResult
+	var vectorResults []*vectorstore.SearchResult
+	var keywordResults []*vectorstore.SearchResult
+	var graphResults []*vectorstore.SearchResult
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
@@ -60,44 +70,70 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	threshold := s.config.Conversation.VectorThreshold
 	log.Printf("HybridSearch: dimension=%d, threshold=%f", dimension, threshold)
 
-	// Step 2: Search Qdrant for each KB in parallel
+	// Step 1.5: Resolve candidate document IDs (for resume-type KBs)
+	candidateDocIDs := s.resolveCandidateDocIDs(ctx, query, kbIDs)
+	if len(candidateDocIDs) > 0 {
+		log.Printf("HybridSearch: resolved candidate doc IDs: %v", candidateDocIDs)
+	}
+
+	// Step 2: Search Qdrant (vector) + PostgreSQL (keyword) + Neo4j (graph) in parallel
 	for _, kbID := range kbIDs {
 		wg.Add(1)
 		go func(kb string) {
 			defer wg.Done()
-			results, err := s.qdrant.Search(ctx, dimension, queryVector, topK, threshold, kb)
+			var results []*vectorstore.SearchResult
+			var err error
+			if len(candidateDocIDs) > 0 {
+				results, err = s.qdrant.Search(ctx, dimension, queryVector, topK, threshold, kb, candidateDocIDs...)
+			} else {
+				results, err = s.qdrant.Search(ctx, dimension, queryVector, topK, threshold, kb)
+			}
 			if err != nil {
 				log.Printf("Qdrant search error for KB %s: %v", kb, err)
 				return
 			}
 			log.Printf("Qdrant returned %d results for KB %s", len(results), kb)
 			mu.Lock()
-			allResults = append(allResults, results...)
+			vectorResults = append(vectorResults, results...)
 			mu.Unlock()
 		}(kbID)
 	}
 
-	// Step 3: Search Neo4j if enabled (entity-based search)
+	// Step 3: Keyword search via PostgreSQL full-text
+	if s.chunkRepo != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			keywordResults = s.keywordSearch(ctx, query, kbIDs, topK)
+			if len(keywordResults) > 0 {
+				log.Printf("Keyword search returned %d results", len(keywordResults))
+			}
+		}()
+	}
+
+	// Step 4: Search Neo4j if enabled (entity-based search)
 	if s.neo4j != nil && s.config.Neo4j.Enable {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			graphResults := s.searchGraph(ctx, query, kbIDs)
-			mu.Lock()
-			allResults = append(allResults, graphResults...)
-			mu.Unlock()
+			graphResults = s.searchGraph(ctx, query, kbIDs)
 		}()
 	}
 
 	wg.Wait()
 
-	// Deduplicate by chunk ID
-	allResults = deduplicateResults(allResults)
+	// Step 5: Query expansion if vector recall is low
+	if s.config.Conversation.EnableQueryExpansion && len(vectorResults) < max(1, topK/2) {
+		log.Printf("Low recall (%d < %d), expanding query", len(vectorResults), topK/2)
+		expansionResults := s.expandAndSearch(ctx, query, kbIDs, topK, dimension, threshold)
+		if len(expansionResults) > 0 {
+			log.Printf("Query expansion added %d results", len(expansionResults))
+			vectorResults = append(vectorResults, expansionResults...)
+		}
+	}
 
-	// Sort by score descending
-	sort.Slice(allResults, func(i, j int) bool {
-		return allResults[i].Score > allResults[j].Score
-	})
+	// Step 6: Reciprocal Rank Fusion across vector, keyword, and graph sources.
+	allResults := fuseRRF(vectorResults, keywordResults, graphResults)
 
 	// Limit to topK
 	if len(allResults) > topK {
@@ -105,6 +141,145 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	}
 
 	return allResults, nil
+}
+
+// fuseRRF combines multiple ranked result lists with Reciprocal Rank Fusion.
+// It ignores the raw score magnitudes (which are not comparable across sources)
+// and only uses each result's rank within its source list.
+func fuseRRF(sources ...[]*vectorstore.SearchResult) []*vectorstore.SearchResult {
+	const k = 60
+
+	type entry struct {
+		result *vectorstore.SearchResult
+		score  float64
+	}
+	fused := map[string]*entry{}
+
+	for _, source := range sources {
+		ranked := append([]*vectorstore.SearchResult(nil), source...)
+		sort.SliceStable(ranked, func(i, j int) bool {
+			return ranked[i].Score > ranked[j].Score
+		})
+		for rank, r := range ranked {
+			key := r.ChunkID
+			if key == "" {
+				key = r.Content
+			}
+			e := fused[key]
+			if e == nil {
+				e = &entry{result: r}
+				fused[key] = e
+			}
+			e.score += 1.0 / (k + float64(rank+1))
+		}
+	}
+
+	results := make([]*vectorstore.SearchResult, 0, len(fused))
+	for _, e := range fused {
+		r := e.result
+		r.Score = e.score
+		r.OriginalScore = e.score
+		results = append(results, r)
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].Score > results[j].Score
+	})
+
+	return results
+}
+
+// keywordSearch performs PostgreSQL full-text search and converts results to SearchResult
+func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs []string, topK int) []*vectorstore.SearchResult {
+	ftResults, err := s.chunkRepo.FullTextSearch(ctx, query, kbIDs, topK)
+	if err != nil {
+		log.Printf("Keyword search error: %v", err)
+		return nil
+	}
+	if len(ftResults) == 0 {
+		return nil
+	}
+
+	// Find max rank for normalization
+	maxRank := ftResults[0].Rank
+	for _, r := range ftResults {
+		if r.Rank > maxRank {
+			maxRank = r.Rank
+		}
+	}
+	if maxRank <= 0 {
+		maxRank = 1
+	}
+
+	results := make([]*vectorstore.SearchResult, 0, len(ftResults))
+	for _, r := range ftResults {
+		// Normalize ts_rank to 0-1 range, then scale it down so keyword
+		// matches don't automatically outrank cosine similarity results.
+		normalizedScore := 0.85 * (r.Rank / maxRank)
+		results = append(results, &vectorstore.SearchResult{
+			ID:              r.ID,
+			Content:         r.Content,
+			Score:           normalizedScore,
+			OriginalScore:   normalizedScore,
+			DocumentID:      r.DocumentID,
+			KnowledgeBaseID: r.KnowledgeBaseID,
+			ChunkID:         r.ID,
+			ChunkIndex:      r.ChunkIndex,
+			MatchType:       "keyword",
+		})
+	}
+	return results
+}
+
+// expandAndSearch generates query variants and re-searches with relaxed threshold
+func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs []string, topK int, dimension int, threshold float64) []*vectorstore.SearchResult {
+	expansions := expandQueries(query)
+	if len(expansions) == 0 {
+		return nil
+	}
+
+	relaxedThreshold := threshold * 0.7
+	if relaxedThreshold < 0.1 {
+		relaxedThreshold = 0.1
+	}
+
+	var allResults []*vectorstore.SearchResult
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for _, expQuery := range expansions {
+		wg.Add(1)
+		go func(q string) {
+			defer wg.Done()
+
+			// Embed the expanded query
+			vec, err := s.embedding.Embed(ctx, q)
+			if err != nil {
+				log.Printf("Expansion embed error for %q: %v", q, err)
+				return
+			}
+
+			// Search each KB
+			for _, kbID := range kbIDs {
+				results, err := s.qdrant.Search(ctx, dimension, vec, topK, relaxedThreshold, kbID)
+				if err != nil {
+					log.Printf("Expansion search error for KB %s: %v", kbID, err)
+					continue
+				}
+				if len(results) > 0 {
+					for _, r := range results {
+						r.OriginalScore = r.Score
+					}
+					mu.Lock()
+					allResults = append(allResults, results...)
+					mu.Unlock()
+				}
+			}
+		}(expQuery)
+	}
+
+	wg.Wait()
+	return allResults
 }
 
 func (s *SearchService) searchGraph(ctx context.Context, query string, kbIDs []string) []*vectorstore.SearchResult {
@@ -148,6 +323,123 @@ func (s *SearchService) searchGraph(ctx context.Context, query string, kbIDs []s
 	return results
 }
 
+// --- Query Expansion (No LLM) ---
+
+// Common English stopwords
+var stopwords = map[string]bool{
+	"a": true, "an": true, "the": true, "is": true, "are": true, "was": true, "were": true,
+	"be": true, "been": true, "being": true, "have": true, "has": true, "had": true,
+	"do": true, "does": true, "did": true, "will": true, "would": true, "could": true,
+	"should": true, "may": true, "might": true, "must": true, "can": true,
+	"to": true, "of": true, "in": true, "for": true, "on": true, "with": true, "at": true,
+	"by": true, "from": true, "as": true, "into": true, "through": true, "about": true,
+	"what": true, "how": true, "why": true, "when": true, "where": true, "which": true,
+	"who": true, "whom": true, "whose": true, "that": true, "this": true, "these": true,
+	"those": true, "it": true, "its": true, "and": true, "or": true, "but": true,
+	"not": true, "no": true, "if": true, "then": true, "so": true,
+}
+
+var questionWordPattern = regexp.MustCompile(`(?i)^(what\s+is|what\s+are|how\s+to|how\s+does|how\s+do|how\s+can|why\s+does|why\s+do|why\s+is|where\s+is|where\s+are|when\s+did|when\s+does|who\s+is|who\s+are|tell\s+me\s+about|explain|describe|list)\s+`)
+
+// expandQueries generates query variants locally without LLM
+func expandQueries(query string) []string {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil
+	}
+
+	seen := map[string]bool{strings.ToLower(query): true}
+	var expansions []string
+
+	addIfNew := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || len(s) < 3 {
+			return
+		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		expansions = append(expansions, s)
+	}
+
+	// 1. Remove stopwords → keyword-only variant
+	keywords := extractKeywords(query)
+	if len(keywords) >= 2 {
+		addIfNew(strings.Join(keywords, " "))
+	}
+
+	// 2. Remove leading question words
+	cleaned := questionWordPattern.ReplaceAllString(query, "")
+	if cleaned != query {
+		addIfNew(cleaned)
+	}
+
+	// 3. Extract quoted phrases
+	for _, phrase := range extractPhrases(query) {
+		addIfNew(phrase)
+	}
+
+	// 4. Split by delimiters and use longer segments
+	for _, seg := range splitByDelimiters(query) {
+		if len(seg) > 5 {
+			addIfNew(seg)
+		}
+	}
+
+	// Limit to 5 expansions
+	if len(expansions) > 5 {
+		expansions = expansions[:5]
+	}
+
+	if len(expansions) > 0 {
+		log.Printf("Query expansion: %q -> %v", query, expansions)
+	}
+
+	return expansions
+}
+
+func extractKeywords(text string) []string {
+	words := strings.Fields(text)
+	var keywords []string
+	for _, w := range words {
+		w = strings.Trim(w, "?!.,;:'\"()[]")
+		lower := strings.ToLower(w)
+		if !stopwords[lower] && len(w) > 1 {
+			keywords = append(keywords, w)
+		}
+	}
+	return keywords
+}
+
+var quotedPhrasePattern = regexp.MustCompile(`["'"'` + "`" + `]([^"'"'` + "`" + `]+)["'"'` + "`" + `]`)
+
+func extractPhrases(text string) []string {
+	matches := quotedPhrasePattern.FindAllStringSubmatch(text, -1)
+	var phrases []string
+	for _, m := range matches {
+		if len(m) > 1 && len(m[1]) > 2 {
+			phrases = append(phrases, m[1])
+		}
+	}
+	return phrases
+}
+
+var delimiterPattern = regexp.MustCompile(`[,;、。！？!?\s]+`)
+
+func splitByDelimiters(text string) []string {
+	parts := delimiterPattern.Split(text, -1)
+	var result []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			result = append(result, p)
+		}
+	}
+	return result
+}
+
 func extractQueryTerms(query string) []string {
 	// Simple word extraction; in production, you'd use the LLM for entity extraction
 	words := strings.Fields(query)
@@ -159,6 +451,59 @@ func extractQueryTerms(query string) []string {
 		}
 	}
 	return terms
+}
+
+// resolveCandidateDocIDs checks if the query mentions any candidate names
+// from resume profiles and returns their document IDs for scoped search.
+func (s *SearchService) resolveCandidateDocIDs(ctx context.Context, query string, kbIDs []string) []string {
+	if s.resumeProfileRepo == nil || len(kbIDs) == 0 {
+		return nil
+	}
+
+	queryLower := strings.ToLower(query)
+
+	// Fetch all candidate profiles for the given KBs
+	var allDocIDs []string
+	for _, kbID := range kbIDs {
+		profiles, err := s.resumeProfileRepo.ListByKnowledgeBaseID(ctx, kbID)
+		if err != nil || len(profiles) == 0 {
+			continue
+		}
+
+		for _, p := range profiles {
+			if p.CandidateName == "" {
+				continue
+			}
+			// Check if candidate name appears in query (case-insensitive)
+			candidateLower := strings.ToLower(p.CandidateName)
+
+			// Check full name match
+			if strings.Contains(queryLower, candidateLower) {
+				allDocIDs = append(allDocIDs, p.DocumentID)
+				continue
+			}
+
+			// Check last name match (for "tell me about Smith")
+			parts := strings.Fields(candidateLower)
+			if len(parts) > 1 {
+				lastName := parts[len(parts)-1]
+				if len(lastName) > 2 && strings.Contains(queryLower, lastName) {
+					allDocIDs = append(allDocIDs, p.DocumentID)
+					continue
+				}
+			}
+
+			// Check first name match (for "what are John's skills")
+			if len(parts) > 0 {
+				firstName := parts[0]
+				if len(firstName) > 2 && strings.Contains(queryLower, firstName) {
+					allDocIDs = append(allDocIDs, p.DocumentID)
+				}
+			}
+		}
+	}
+
+	return allDocIDs
 }
 
 func deduplicateResults(results []*vectorstore.SearchResult) []*vectorstore.SearchResult {

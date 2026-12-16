@@ -30,6 +30,18 @@ const routes = [
     component: () => import('../views/SearchView.vue'),
     meta: { requiresAuth: true },
   },
+  {
+    path: '/eval',
+    name: 'eval',
+    component: () => import('../views/EvalView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
+    path: '/settings',
+    name: 'settings',
+    component: () => import('../views/SettingsView.vue'),
+    meta: { requiresAuth: true },
+  },
 ]
 
 const router = createRouter({

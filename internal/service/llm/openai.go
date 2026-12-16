@@ -9,18 +9,24 @@ import (
 )
 
 type OpenAIClient struct {
-	client  *openai.Client
-	baseURL string
+	client       *openai.Client
+	baseURL      string
+	defaultModel string
 }
 
 func NewOpenAIClient(apiKey, baseURL string) *OpenAIClient {
+	return NewOpenAIClientWithModel(apiKey, baseURL, "gpt-4o-mini")
+}
+
+func NewOpenAIClientWithModel(apiKey, baseURL, defaultModel string) *OpenAIClient {
 	config := openai.DefaultConfig(apiKey)
 	if baseURL != "" {
 		config.BaseURL = baseURL
 	}
 	return &OpenAIClient{
-		client:  openai.NewClientWithConfig(config),
-		baseURL: baseURL,
+		client:       openai.NewClientWithConfig(config),
+		baseURL:      baseURL,
+		defaultModel: defaultModel,
 	}
 }
 
@@ -31,7 +37,10 @@ func (c *OpenAIClient) Provider() Provider {
 func (c *OpenAIClient) Chat(ctx context.Context, messages []Message, opts Options) (string, error) {
 	model := opts.Model
 	if model == "" {
-		model = "gpt-4o-mini"
+		model = c.defaultModel
+		if model == "" {
+			model = "gpt-4o-mini"
+		}
 	}
 
 	msgs := make([]openai.ChatCompletionMessage, 0, len(messages))
@@ -68,7 +77,10 @@ func (c *OpenAIClient) Chat(ctx context.Context, messages []Message, opts Option
 func (c *OpenAIClient) ChatStream(ctx context.Context, messages []Message, opts Options) (<-chan StreamChunk, error) {
 	model := opts.Model
 	if model == "" {
-		model = "gpt-4o-mini"
+		model = c.defaultModel
+		if model == "" {
+			model = "gpt-4o-mini"
+		}
 	}
 
 	msgs := make([]openai.ChatCompletionMessage, 0, len(messages))

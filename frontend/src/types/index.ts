@@ -10,9 +10,25 @@ export interface KnowledgeBase {
   user_id: string
   name: string
   description: string
+  type: string
   doc_count: number
   created_at: string
   updated_at: string
+}
+
+export interface ResumeProfile {
+  id: string
+  document_id: string
+  knowledge_base_id: string
+  candidate_name: string
+  email: string
+  phone: string
+  summary: string
+  skills: string[]
+  experience: { company: string; role: string; duration: string; description: string }[]
+  education: { institution: string; degree: string; year: string }[]
+  certifications: string[]
+  created_at: string
 }
 
 export interface Document {

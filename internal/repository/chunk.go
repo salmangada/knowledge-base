@@ -7,8 +7,14 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/lib/pq"
 	"github.com/salman/knowledge-base/internal/models"
 )
+
+type FullTextResult struct {
+	models.Chunk
+	Rank float64 `db:"rank"`
+}
 
 type ChunkRepository interface {
 	BatchCreate(ctx context.Context, chunks []*models.Chunk) error
@@ -16,6 +22,8 @@ type ChunkRepository interface {
 	ListByDocumentID(ctx context.Context, docID string) ([]*models.Chunk, error)
 	ListByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error)
 	DeleteByDocumentID(ctx context.Context, docID string) error
+	GetNeighborsByDocAndIndex(ctx context.Context, docID string, chunkIndex int, radius int) ([]*models.Chunk, error)
+	FullTextSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]FullTextResult, error)
 }
 
 type chunkRepository struct {
@@ -77,4 +85,25 @@ func (r *chunkRepository) ListByIDs(ctx context.Context, ids []string) ([]*model
 func (r *chunkRepository) DeleteByDocumentID(ctx context.Context, docID string) error {
 	_, err := r.db.ExecContext(ctx, ChunkDeleteByDocID, docID)
 	return err
+}
+
+func (r *chunkRepository) GetNeighborsByDocAndIndex(ctx context.Context, docID string, chunkIndex int, radius int) ([]*models.Chunk, error) {
+	var chunks []*models.Chunk
+	low := chunkIndex - radius
+	if low < 0 {
+		low = 0
+	}
+	high := chunkIndex + radius
+	err := r.db.SelectContext(ctx, &chunks, ChunkSelectNeighbors, docID, low, high)
+	return chunks, err
+}
+
+func (r *chunkRepository) FullTextSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]FullTextResult, error) {
+	if len(kbIDs) == 0 || query == "" {
+		return nil, nil
+	}
+
+	var results []FullTextResult
+	err := r.db.SelectContext(ctx, &results, ChunkFullTextSearch, query, pq.Array(kbIDs), topK)
+	return results, err
 }

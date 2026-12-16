@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
@@ -12,6 +13,17 @@ import (
 // sanitizeLabel replaces hyphens with underscores for valid Neo4j labels
 func sanitizeLabel(kbID string) string {
 	return "Entity_" + strings.ReplaceAll(kbID, "-", "_")
+}
+
+var validRelType = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// sanitizeRelationType ensures a relation type is a valid Neo4j relationship name
+func sanitizeRelationType(relType string) string {
+	r := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(relType), " ", "_"))
+	if !validRelType.MatchString(r) {
+		return "RELATES_TO"
+	}
+	return r
 }
 
 type EntityRelation struct {
@@ -119,6 +131,39 @@ func (n *Neo4jStore) AddRelations(ctx context.Context, kbID string, relations []
 	return err
 }
 
+// AddTypedRelations creates relationships using the actual relation name as the Neo4j relationship type
+// (e.g., HAS_SKILL, WORKED_AT) instead of the generic RELATES_TO used by AddRelations.
+func (n *Neo4jStore) AddTypedRelations(ctx context.Context, kbID string, relations []*GraphRelation) error {
+	session := n.driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeWrite})
+	defer session.Close(ctx)
+
+	label := sanitizeLabel(kbID)
+
+	_, err := session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (interface{}, error) {
+		for _, rel := range relations {
+			relType := sanitizeRelationType(rel.Relation)
+			query := fmt.Sprintf(`
+				MATCH (a:%s {name: $source})
+				MATCH (b:%s {name: $target})
+				MERGE (a)-[r:%s]->(b)
+				SET r.description = $description
+			`, label, label, relType)
+
+			_, err := tx.Run(ctx, query, map[string]interface{}{
+				"source":      rel.SourceName,
+				"target":      rel.TargetName,
+				"description": rel.Description,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	})
+
+	return err
+}
+
 func (n *Neo4jStore) SearchEntities(ctx context.Context, kbID string, entityNames []string, limit int) ([]*GraphEntity, error) {
 	session := n.driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeRead})
 	defer session.Close(ctx)
@@ -126,13 +171,14 @@ func (n *Neo4jStore) SearchEntities(ctx context.Context, kbID string, entityName
 	label := sanitizeLabel(kbID)
 
 	result, err := session.ExecuteRead(ctx, func(tx neo4j.ManagedTransaction) (interface{}, error) {
+		// Match any relationship type (RELATES_TO, HAS_SKILL, WORKED_AT, etc.)
 		query := fmt.Sprintf(`
 			MATCH (e:%s)
 			WHERE e.name IN $names
-			OPTIONAL MATCH (e)-[r:RELATES_TO]-(related:%s)
+			OPTIONAL MATCH (e)-[r]-(related:%s)
 			RETURN e.name AS name, e.type AS type, e.description AS description,
 			       e.document_id AS document_id, e.chunk_ids AS chunk_ids,
-			       collect(DISTINCT {name: related.name, type: related.type, relation: r.type}) AS relations
+			       collect(DISTINCT {name: related.name, type: related.type, relation: type(r)}) AS relations
 			LIMIT $limit
 		`, label, label)
 

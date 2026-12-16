@@ -10,11 +10,12 @@ import (
 )
 
 type ChatHandler struct {
-	chatSvc *service.ChatService
+	chatSvc     *service.ChatService
+	settingsSvc *service.SettingsService
 }
 
-func NewChatHandler(chatSvc *service.ChatService) *ChatHandler {
-	return &ChatHandler{chatSvc: chatSvc}
+func NewChatHandler(chatSvc *service.ChatService, settingsSvc *service.SettingsService) *ChatHandler {
+	return &ChatHandler{chatSvc: chatSvc, settingsSvc: settingsSvc}
 }
 
 type chatRequest struct {
@@ -33,6 +34,15 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 
 	userID := c.GetString("userID")
 	sessionID := c.Param("session_id")
+	ctx := c.Request.Context()
+	if h.settingsSvc != nil {
+		var err error
+		ctx, err = h.settingsSvc.WithClients(ctx, userID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+	}
 
 	chatReq := &service.ChatRequest{
 		SessionID:        sessionID,
@@ -46,8 +56,8 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 
 	// Start chat pipeline in background
 	go func() {
-		if err := h.chatSvc.StreamChat(c.Request.Context(), chatReq, userID, eventBus); err != nil {
-			eventBus.Emit(c.Request.Context(), event.Event{
+		if err := h.chatSvc.StreamChat(ctx, chatReq, userID, eventBus); err != nil {
+			eventBus.Emit(ctx, event.Event{
 				Type: event.EventChatError,
 				Data: event.ErrorData{Message: err.Error()},
 			})

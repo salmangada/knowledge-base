@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -47,11 +48,7 @@ func main() {
 	defer pool.Release()
 
 	// 4. Initialize external service clients
-	docReaderClient, err := service.NewDocReaderClient(cfg.DocReader.Addr)
-	if err != nil {
-		log.Printf("Warning: DocReader not available at %s: %v", cfg.DocReader.Addr, err)
-		log.Println("Document parsing will not work until DocReader is running")
-	}
+	docReaderClient := service.NewDocReaderClient(cfg.DocReader.Addr)
 
 	qdrantStore, err := vectorstore.NewQdrantStore(cfg.Qdrant.Host, cfg.Qdrant.Port, cfg.Qdrant.Collection)
 	if err != nil {
@@ -84,6 +81,12 @@ func main() {
 		log.Println("Claude client initialized")
 	}
 
+	if cfg.DeepSeek.APIKey != "" {
+		deepSeekClient := llm.NewDeepSeekClient(cfg.DeepSeek.APIKey, cfg.DeepSeek.BaseURL, cfg.DeepSeek.ChatModel)
+		llmClients[llm.ProviderDeepSeek] = deepSeekClient
+		log.Printf("DeepSeek client initialized (model: %s)", cfg.DeepSeek.ChatModel)
+	}
+
 	if cfg.Ollama.Enable {
 		ollamaClient := llm.NewOllamaClient(cfg.Ollama.BaseURL, cfg.Ollama.ChatModel)
 		llmClients[llm.ProviderOllama] = ollamaClient
@@ -95,31 +98,7 @@ func main() {
 	}
 
 	// 6. Initialize embedding service
-	var embeddingCfg service.EmbeddingConfig
-	if cfg.Ollama.Enable && cfg.LLM.OpenAIKey == "" {
-		// Use Ollama for embeddings if enabled and no OpenAI key
-		embeddingCfg = service.EmbeddingConfig{
-			Provider:      service.EmbeddingProviderOllama,
-			OllamaBaseURL: cfg.Ollama.BaseURL,
-			Model:         cfg.Ollama.EmbeddingModel,
-			Dimension:     cfg.Embedding.Dimensions,
-			BatchSize:     cfg.Embedding.BatchSize,
-			Pool:          pool,
-		}
-		log.Printf("Using Ollama for embeddings (model: %s)", cfg.Ollama.EmbeddingModel)
-	} else {
-		// Use OpenAI for embeddings (default)
-		embeddingCfg = service.EmbeddingConfig{
-			Provider:      service.EmbeddingProviderOpenAI,
-			OpenAIKey:     cfg.LLM.OpenAIKey,
-			OpenAIBaseURL: cfg.LLM.OpenAIBaseURL,
-			Model:         cfg.Embedding.Model,
-			Dimension:     cfg.Embedding.Dimensions,
-			BatchSize:     cfg.Embedding.BatchSize,
-			Pool:          pool,
-		}
-		log.Println("Using OpenAI for embeddings")
-	}
+	embeddingCfg := buildEmbeddingConfig(cfg, pool)
 	embeddingSvc := service.NewEmbeddingService(embeddingCfg)
 
 	// 7. Initialize repositories
@@ -129,6 +108,8 @@ func main() {
 	sessionRepo := repository.NewSessionRepository(db)
 	messageRepo := repository.NewMessageRepository(db)
 	kbRepo := repository.NewKnowledgeBaseRepository(db)
+	resumeProfileRepo := repository.NewResumeProfileRepository(db)
+	userSettingsRepo := repository.NewUserSettingsRepository(db)
 
 	// 8. Initialize services
 	// Get a default LLM client for non-chat uses (entity extraction, reranking)
@@ -137,14 +118,17 @@ func main() {
 		defaultLLM = client
 	} else if client, ok := llmClients[llm.ProviderClaude]; ok {
 		defaultLLM = client
+	} else if client, ok := llmClients[llm.ProviderDeepSeek]; ok {
+		defaultLLM = client
 	} else if client, ok := llmClients[llm.ProviderOllama]; ok {
 		defaultLLM = client
 	}
 
-	searchSvc := service.NewSearchService(embeddingSvc, qdrantStore, neo4jStore, cfg)
-	rerankSvc := service.NewRerankService(defaultLLM, cfg)
-	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, docReaderClient, embeddingSvc, qdrantStore, neo4jStore, defaultLLM, cfg)
-	chatSvc := service.NewChatService(searchSvc, rerankSvc, llmClients, messageRepo, sessionRepo, cfg)
+	searchSvc := service.NewSearchService(embeddingSvc, qdrantStore, neo4jStore, chunkRepo, resumeProfileRepo, cfg)
+	rerankSvc := service.NewRerankService(llmClients, cfg)
+	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, resumeProfileRepo, docReaderClient, embeddingSvc, qdrantStore, neo4jStore, defaultLLM, cfg)
+	chatSvc := service.NewChatService(searchSvc, rerankSvc, llmClients, messageRepo, sessionRepo, chunkRepo, kbRepo, resumeProfileRepo, cfg)
+	settingsSvc := service.NewSettingsService(userSettingsRepo, cfg)
 
 	// 9. Initialize handlers
 	authHandler := handler.NewAuthHandler(userRepo, handler.AuthConfig{
@@ -152,19 +136,21 @@ func main() {
 		JWTExpiry: cfg.JWT.Expiry.String(),
 	})
 	docHandler := handler.NewDocumentHandler(docSvc)
-	chatHandler := handler.NewChatHandler(chatSvc)
+	chatHandler := handler.NewChatHandler(chatSvc, settingsSvc)
 	searchHandler := handler.NewSearchHandler(searchSvc)
-	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo)
+	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo, resumeProfileRepo)
+	settingsHandler := handler.NewSettingsHandler(settingsSvc)
+	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo)
 
 	// 10. Initialize research feature (optional - requires search API key)
 	var researchHandler *handler.ResearchHandler
 	if cfg.Research.TavilyAPIKey != "" || cfg.Research.SerpAPIKey != "" {
-		webSearcher, err := websearch.NewSearcher(cfg.Research)
-		if err != nil {
-			log.Printf("Warning: Research feature disabled: %v", err)
+		searchers := websearch.AvailableSearchers(cfg.Research)
+		if len(searchers) == 0 {
+			log.Println("Warning: Research feature disabled: no web search API key configured")
 		} else {
-			researchSvc := service.NewResearchService(webSearcher, llmClients, cfg)
-			researchHandler = handler.NewResearchHandler(researchSvc)
+			researchSvc := service.NewResearchService(searchers, cfg.Research.SearchProvider, llmClients, cfg)
+			researchHandler = handler.NewResearchHandler(researchSvc, settingsSvc)
 			log.Printf("Research chat enabled (provider: %s)", cfg.Research.SearchProvider)
 		}
 	}
@@ -178,6 +164,8 @@ func main() {
 		searchHandler,
 		kbHandler,
 		researchHandler,
+		settingsHandler,
+		evalHandler,
 	)
 
 	// 12. Create upload directory
@@ -215,4 +203,67 @@ func main() {
 	}
 
 	log.Println("Server exited gracefully")
+}
+
+func buildEmbeddingConfig(cfg *config.Config, pool *ants.Pool) service.EmbeddingConfig {
+	provider := strings.ToLower(strings.TrimSpace(cfg.Embedding.Provider))
+
+	// "auto" (or empty) keeps the previous behaviour: Ollama when it is
+	// enabled and no OpenAI key is configured, otherwise OpenAI.
+	if provider == "" || provider == "auto" {
+		if cfg.Ollama.Enable && cfg.LLM.OpenAIKey == "" {
+			provider = "ollama"
+		} else {
+			provider = "openai"
+		}
+	}
+
+	embeddingCfg := service.EmbeddingConfig{
+		Model:     cfg.Embedding.Model,
+		Dimension: cfg.Embedding.Dimensions,
+		BatchSize: cfg.Embedding.BatchSize,
+		Pool:      pool,
+	}
+
+	switch provider {
+	case "ollama":
+		embeddingCfg.Provider = service.EmbeddingProviderOllama
+		embeddingCfg.OllamaBaseURL = cfg.Ollama.BaseURL
+		embeddingCfg.Model = cfg.Ollama.EmbeddingModel
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		dimension, err := service.DetectOllamaEmbeddingDimension(ctx, cfg.Ollama.BaseURL, cfg.Ollama.EmbeddingModel)
+		cancel()
+		if err == nil && dimension > 0 {
+			embeddingCfg.Dimension = dimension
+			log.Printf("Using Ollama for embeddings (model: %s, dimension: %d)", cfg.Ollama.EmbeddingModel, dimension)
+		} else {
+			fallback := cfg.Embedding.Dimensions
+			if fallback == 1536 {
+				fallback = 768
+			}
+			embeddingCfg.Dimension = fallback
+			log.Printf("Warning: could not detect Ollama embedding dimension (%v); using %d", err, fallback)
+		}
+	case "deepseek":
+		embeddingCfg.Provider = service.EmbeddingProviderOpenAICompatible
+		embeddingCfg.BaseURL = "https://api.deepseek.com/v1"
+		embeddingCfg.APIKey = cfg.DeepSeek.APIKey
+		if embeddingCfg.APIKey == "" {
+			embeddingCfg.APIKey = cfg.Embedding.APIKey
+		}
+		log.Printf("Using DeepSeek-compatible embeddings endpoint (model: %s)", cfg.Embedding.Model)
+	case "openai-compatible":
+		embeddingCfg.Provider = service.EmbeddingProviderOpenAICompatible
+		embeddingCfg.BaseURL = cfg.Embedding.BaseURL
+		embeddingCfg.APIKey = cfg.Embedding.APIKey
+		log.Printf("Using OpenAI-compatible embeddings endpoint (model: %s)", cfg.Embedding.Model)
+	default:
+		embeddingCfg.Provider = service.EmbeddingProviderOpenAI
+		embeddingCfg.OpenAIKey = cfg.LLM.OpenAIKey
+		embeddingCfg.OpenAIBaseURL = cfg.LLM.OpenAIBaseURL
+		log.Printf("Using OpenAI for embeddings (model: %s)", cfg.Embedding.Model)
+	}
+
+	return embeddingCfg
 }

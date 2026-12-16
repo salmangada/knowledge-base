@@ -4,6 +4,7 @@ export interface ResearchRequest {
   query: string
   model?: string
   provider?: string
+  search_provider?: string
 }
 
 export interface WebSource {

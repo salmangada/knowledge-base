@@ -3,6 +3,7 @@ import { ref, nextTick, watch, onUnmounted } from 'vue'
 import { streamResearch } from '../api/research'
 import type { WebSource } from '../api/research'
 import ChatMessage from '../components/ChatMessage.vue'
+import BaseEmptyState from '../components/ui/BaseEmptyState.vue'
 
 interface ResearchMessage {
   role: 'user' | 'assistant'
@@ -16,22 +17,25 @@ const webSources = ref<WebSource[]>([])
 const query = ref('')
 const selectedModel = ref('')
 const selectedProvider = ref('')
+const searchProvider = ref('')
 const messagesContainer = ref<HTMLElement | null>(null)
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
 const sourcesOpen = ref(true)
-const settingsOpen = ref(false)
 let abortController: AbortController | null = null
 
 const providers = [
   { value: '', label: 'Auto' },
   { value: 'openai', label: 'OpenAI' },
   { value: 'claude', label: 'Claude' },
+  { value: 'deepseek', label: 'DeepSeek' },
   { value: 'ollama', label: 'Ollama' },
 ]
 
-const currentProviderLabel = () => {
-  return providers.find((p) => p.value === selectedProvider.value)?.label || 'Auto'
-}
+const searchProviders = [
+  { value: '', label: 'Auto' },
+  { value: 'tavily', label: 'Tavily' },
+  { value: 'serpapi', label: 'SerpAPI' },
+]
 
 onUnmounted(() => {
   if (abortController) {
@@ -73,6 +77,7 @@ function sendMessage() {
       query: q,
       model: selectedModel.value || undefined,
       provider: selectedProvider.value || undefined,
+      search_provider: searchProvider.value || undefined,
     },
     {
       onStream: (content: string) => {
@@ -189,82 +194,61 @@ watch(query, () => {
       <!-- Messages area (scrollable, with bottom padding for floating input) -->
       <div ref="messagesContainer" class="flex-1 overflow-y-auto scrollbar-thin">
         <!-- Top bar -->
-        <div class="sticky top-0 z-10 bg-white/80 backdrop-blur-lg border-b border-border px-4 py-2 flex items-center justify-between text-sm">
-          <div class="flex items-center gap-3">
-            <!-- Mobile sources toggle -->
-            <button
-              v-if="webSources.length > 0"
-              @click="sourcesOpen = !sourcesOpen"
-              class="lg:hidden flex items-center space-x-1 text-xs font-medium text-primary-600 bg-primary-50 px-2.5 py-1 rounded-md"
-            >
-              <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
-              </svg>
-              <span>{{ webSources.length }} sources</span>
-            </button>
-
-            <h2 class="text-sm font-semibold text-gray-800">Research</h2>
-
-            <!-- Settings toggle -->
-            <button
-              @click="settingsOpen = !settingsOpen"
-              :class="[
-                'hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors',
-                settingsOpen
-                  ? 'bg-primary-50 text-primary-700'
-                  : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100',
-              ]"
-            >
-              <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.066 2.573c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.573 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.066-2.573c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-              </svg>
-              <span>{{ currentProviderLabel() }}</span>
-              <span v-if="selectedModel" class="text-gray-400">/ {{ selectedModel }}</span>
-            </button>
-          </div>
+        <div class="sticky top-0 z-10 bg-white/80 backdrop-blur-lg border-b border-border px-4 py-2 flex items-center gap-3 text-sm">
+          <!-- Mobile sources toggle -->
           <button
-            v-if="messages.length > 0"
-            @click="clearMessages"
-            class="text-xs text-gray-400 hover:text-red-500 transition-colors"
+            v-if="webSources.length > 0"
+            @click="sourcesOpen = !sourcesOpen"
+            class="lg:hidden flex items-center space-x-1 text-xs font-medium text-primary-600 bg-primary-50 px-2.5 py-1 rounded-md shrink-0"
           >
-            Clear
+            <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
+            </svg>
+            <span>{{ webSources.length }} sources</span>
           </button>
-        </div>
 
-        <!-- Settings panel (collapsible) -->
-        <Transition name="slide-fade">
-        <div v-if="settingsOpen" class="border-b border-border bg-surface-secondary px-4 py-3">
-          <div class="max-w-3xl mx-auto flex flex-wrap items-center gap-3">
-            <div class="flex items-center gap-2">
-              <label class="text-xs font-medium text-gray-500 uppercase tracking-wider">Provider</label>
-              <div class="flex rounded-lg border border-border bg-white overflow-hidden">
-                <button
-                  v-for="p in providers"
-                  :key="p.value"
-                  @click="selectedProvider = p.value"
-                  :class="[
-                    'px-3 py-1.5 text-xs font-medium transition-colors',
-                    selectedProvider === p.value
-                      ? 'bg-primary-600 text-white'
-                      : 'text-gray-600 hover:bg-gray-50',
-                  ]"
-                >
-                  {{ p.label }}
-                </button>
-              </div>
+          <h2 class="text-sm font-semibold text-gray-800 shrink-0">Research</h2>
+
+          <div class="ml-auto flex items-center gap-2 shrink-0">
+            <!-- Provider selector -->
+            <div class="hidden sm:flex rounded-lg border border-border bg-white overflow-hidden">
+              <button
+                v-for="p in providers"
+                :key="p.value"
+                @click="selectedProvider = p.value"
+                :class="[
+                  'px-2.5 py-1 text-[11px] font-medium transition-colors',
+                  selectedProvider === p.value
+                    ? 'bg-primary-600 text-white'
+                    : 'text-gray-500 hover:bg-gray-50',
+                ]"
+              >
+                {{ p.label }}
+              </button>
             </div>
-            <div class="flex items-center gap-2">
-              <label class="text-xs font-medium text-gray-500 uppercase tracking-wider">Model</label>
-              <input
-                v-model="selectedModel"
-                placeholder="auto"
-                class="border border-border rounded-lg px-3 py-1.5 text-xs w-36 bg-white hover:border-gray-300 outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/20 transition-colors"
-              />
-            </div>
+            <!-- Mobile provider dropdown -->
+            <select
+              v-model="selectedProvider"
+              class="sm:hidden text-xs border border-border rounded-lg px-2 py-1 bg-white text-gray-600 outline-none"
+            >
+              <option v-for="p in providers" :key="p.value" :value="p.value">{{ p.label }}</option>
+            </select>
+            <!-- Model input -->
+            <input
+              v-model="selectedModel"
+              placeholder="model (auto)"
+              class="border border-border rounded-lg px-2.5 py-1 text-[11px] w-28 sm:w-32 bg-white hover:border-gray-300 outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/20 transition-colors"
+            />
+            <!-- Clear button -->
+            <button
+              v-if="messages.length > 0"
+              @click="clearMessages"
+              class="text-xs text-gray-400 hover:text-red-500 transition-colors shrink-0"
+            >
+              Clear
+            </button>
           </div>
         </div>
-        </Transition>
 
         <!-- Thinking indicator -->
         <Transition name="slide-fade">
@@ -307,15 +291,17 @@ watch(query, () => {
         <!-- Messages -->
         <div class="max-w-3xl mx-auto px-4 py-6 pb-48 space-y-4">
           <!-- Empty state -->
-          <div v-if="messages.length === 0" class="flex flex-col items-center justify-center pt-20">
-            <div class="w-14 h-14 rounded-2xl bg-gradient-to-br from-emerald-100 to-emerald-200 flex items-center justify-center mb-4">
-              <svg class="w-7 h-7 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <BaseEmptyState
+            v-if="messages.length === 0"
+            title="Research anything on the web"
+            description="Ask a question and get cited answers from web search"
+          >
+            <template #icon>
+              <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
               </svg>
-            </div>
-            <p class="text-base font-medium text-gray-900">Research anything on the web</p>
-            <p class="text-sm text-gray-500 mt-1">Ask a question and get answers from web search</p>
-          </div>
+            </template>
+          </BaseEmptyState>
 
           <ChatMessage
             v-for="(msg, idx) in messages"
@@ -330,6 +316,25 @@ watch(query, () => {
       <div class="absolute bottom-0 left-0 right-0 z-20">
         <div class="bg-gradient-to-t from-white via-white to-white/80 px-4 sm:px-6 pb-4 pt-2">
           <div class="max-w-3xl mx-auto">
+            <div class="flex items-center gap-2 mb-2">
+              <span class="text-xs text-gray-400 shrink-0">Search via</span>
+              <div class="flex rounded-lg border border-border bg-white overflow-hidden">
+                <button
+                  v-for="p in searchProviders"
+                  :key="p.value"
+                  @click="searchProvider = p.value"
+                  :class="[
+                    'px-2.5 py-1 text-xs font-medium transition-colors',
+                    searchProvider === p.value
+                      ? 'bg-primary-600 text-white'
+                      : 'text-gray-500 hover:bg-surface-secondary',
+                  ]"
+                >
+                  {{ p.label }}
+                </button>
+              </div>
+            </div>
+
             <div class="relative flex items-end border border-border rounded-2xl bg-white shadow-card focus-within:border-primary-500 focus-within:ring-2 focus-within:ring-primary-500/20 focus-within:shadow-card-hover transition-all">
               <textarea
                 ref="textareaRef"

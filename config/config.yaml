@@ -10,6 +10,8 @@ conversation:
   rerank_top_k: 5
   enable_rewrite: true
   enable_rerank: true
+  enable_query_expansion: true
+  keyword_threshold: 0.1
 
 knowledge_base:
   chunk_size: 512
@@ -69,6 +71,46 @@ prompts:
     Only output the JSON array, nothing else.
 
     Text: {{.Text}}
+
+  resume_extraction: |
+    Extract structured information from this resume. Return ONLY a JSON object with these exact fields:
+    - "candidate_name": full name of the candidate
+    - "email": email address (empty string if not found)
+    - "phone": phone number (empty string if not found)
+    - "summary": 1-2 sentence professional summary
+    - "skills": array of skill strings (programming languages, tools, frameworks, soft skills)
+    - "experience": array of objects with "company", "role", "duration", "description"
+    - "education": array of objects with "institution", "degree", "year"
+    - "certifications": array of certification strings
+
+    Return ONLY the JSON object, no other text.
+
+    Resume text:
+    {{.Text}}
+
+  resume_system: |
+    You are a professional resume analysis assistant. You help users find and compare candidate information from uploaded resumes.
+
+    Critical Rules:
+    - NEVER mix information between different candidates
+    - Always clearly attribute information to the specific candidate it belongs to
+    - When answering about a candidate, use their name explicitly
+    - If asked about multiple candidates, present information separately for each
+    - If a question is ambiguous about which candidate, ask for clarification
+    - Format skills, experience, and education clearly using markdown
+    - When comparing candidates, use a structured table format
+
+  resume_context_template: |
+    ## Candidate Profile
+    {{.Profile}}
+
+    ## Retrieved Resume Content
+    {{.Context}}
+
+    ## User Question
+    {{.Question}}
+
+    Answer based on the resume content above. Never mix information between candidates.
 
   research_system: |
     You are a research assistant. Synthesize information from web search results to provide comprehensive, well-sourced answers.

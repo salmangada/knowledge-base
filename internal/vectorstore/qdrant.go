@@ -18,17 +18,20 @@ type VectorPoint struct {
 	KnowledgeBaseID string
 	ChunkID         string
 	ChunkIndex      int
+	Metadata        string
 }
 
 type SearchResult struct {
 	ID              string  `json:"id"`
 	Content         string  `json:"content"`
 	Score           float64 `json:"score"`
+	OriginalScore   float64 `json:"original_score"`
 	DocumentID      string  `json:"document_id"`
 	KnowledgeBaseID string  `json:"knowledge_base_id"`
 	ChunkID         string  `json:"chunk_id"`
 	ChunkIndex      int     `json:"chunk_index"`
 	MatchType       string  `json:"match_type"`
+	Metadata        string  `json:"metadata,omitempty"`
 }
 
 type QdrantStore struct {
@@ -98,10 +101,13 @@ func (q *QdrantStore) Upsert(ctx context.Context, dimension int, points []*Vecto
 	for _, p := range points {
 		payload := map[string]*pb.Value{
 			"content":           {Kind: &pb.Value_StringValue{StringValue: p.Content}},
-			"document_id":      {Kind: &pb.Value_StringValue{StringValue: p.DocumentID}},
+			"document_id":       {Kind: &pb.Value_StringValue{StringValue: p.DocumentID}},
 			"knowledge_base_id": {Kind: &pb.Value_StringValue{StringValue: p.KnowledgeBaseID}},
-			"chunk_id":         {Kind: &pb.Value_StringValue{StringValue: p.ChunkID}},
-			"chunk_index":      {Kind: &pb.Value_IntegerValue{IntegerValue: int64(p.ChunkIndex)}},
+			"chunk_id":          {Kind: &pb.Value_StringValue{StringValue: p.ChunkID}},
+			"chunk_index":       {Kind: &pb.Value_IntegerValue{IntegerValue: int64(p.ChunkIndex)}},
+		}
+		if p.Metadata != "" {
+			payload["metadata"] = &pb.Value{Kind: &pb.Value_StringValue{StringValue: p.Metadata}}
 		}
 
 		pbPoints = append(pbPoints, &pb.PointStruct{
@@ -130,25 +136,62 @@ func (q *QdrantStore) Upsert(ctx context.Context, dimension int, points []*Vecto
 	return nil
 }
 
-func (q *QdrantStore) Search(ctx context.Context, dimension int, queryVector []float32, topK int, threshold float64, kbID string) ([]*SearchResult, error) {
+func (q *QdrantStore) Search(ctx context.Context, dimension int, queryVector []float32, topK int, threshold float64, kbID string, docIDs ...string) ([]*SearchResult, error) {
 	name := fmt.Sprintf("%s_%d", q.collectionName, dimension)
 
-	var filter *pb.Filter
+	var mustConditions []*pb.Condition
 	if kbID != "" {
-		filter = &pb.Filter{
-			Must: []*pb.Condition{
-				{
-					ConditionOneOf: &pb.Condition_Field{
-						Field: &pb.FieldCondition{
-							Key: "knowledge_base_id",
-							Match: &pb.Match{
-								MatchValue: &pb.Match_Keyword{Keyword: kbID},
-							},
-						},
+		mustConditions = append(mustConditions, &pb.Condition{
+			ConditionOneOf: &pb.Condition_Field{
+				Field: &pb.FieldCondition{
+					Key: "knowledge_base_id",
+					Match: &pb.Match{
+						MatchValue: &pb.Match_Keyword{Keyword: kbID},
 					},
 				},
 			},
+		})
+	}
+
+	// Add document ID filter if specified (for candidate-scoped search)
+	if len(docIDs) == 1 {
+		mustConditions = append(mustConditions, &pb.Condition{
+			ConditionOneOf: &pb.Condition_Field{
+				Field: &pb.FieldCondition{
+					Key: "document_id",
+					Match: &pb.Match{
+						MatchValue: &pb.Match_Keyword{Keyword: docIDs[0]},
+					},
+				},
+			},
+		})
+	} else if len(docIDs) > 1 {
+		// Multiple doc IDs: use Should clause (OR logic)
+		shouldConditions := make([]*pb.Condition, 0, len(docIDs))
+		for _, docID := range docIDs {
+			shouldConditions = append(shouldConditions, &pb.Condition{
+				ConditionOneOf: &pb.Condition_Field{
+					Field: &pb.FieldCondition{
+						Key: "document_id",
+						Match: &pb.Match{
+							MatchValue: &pb.Match_Keyword{Keyword: docID},
+						},
+					},
+				},
+			})
 		}
+		mustConditions = append(mustConditions, &pb.Condition{
+			ConditionOneOf: &pb.Condition_Filter{
+				Filter: &pb.Filter{
+					Should: shouldConditions,
+				},
+			},
+		})
+	}
+
+	var filter *pb.Filter
+	if len(mustConditions) > 0 {
+		filter = &pb.Filter{Must: mustConditions}
 	}
 
 	limit := uint64(topK)
@@ -194,6 +237,9 @@ func (q *QdrantStore) Search(ctx context.Context, dimension int, queryVector []f
 			}
 			if v, ok := p["chunk_index"]; ok {
 				result.ChunkIndex = int(v.GetIntegerValue())
+			}
+			if v, ok := p["metadata"]; ok {
+				result.Metadata = v.GetStringValue()
 			}
 		}
 
