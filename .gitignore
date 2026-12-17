@@ -39,3 +39,6 @@ tmp/
 # Python
 __pycache__/
 *.py[cod]
+
+# Stray protoc output (run `make proto-gen`, which uses paths=source_relative)
+/github.com/

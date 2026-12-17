@@ -15,7 +15,10 @@ lint:
 
 # Proto generation
 proto-gen:
-	protoc --go_out=. --go-grpc_out=. proto/docreader.proto
+	protoc --proto_path=proto \
+		--go_out=proto/docreader --go_opt=paths=source_relative \
+		--go-grpc_out=proto/docreader --go-grpc_opt=paths=source_relative \
+		docreader.proto
 
 # Development infrastructure (postgres, qdrant, docreader; neo4j/gpu optional)
 dev-infra:
