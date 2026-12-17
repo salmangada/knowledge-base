@@ -144,7 +144,6 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 
 	// Step 3: Create chunk records
 	chunks := make([]*models.Chunk, 0, len(parsedChunks))
-	chunkContents := make([]string, 0, len(parsedChunks))
 
 	for i, pc := range parsedChunks {
 		metadata := pc.Metadata
@@ -161,7 +160,24 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 			Metadata:        metadata,
 		}
 		chunks = append(chunks, chunk)
-		chunkContents = append(chunkContents, buildEmbeddingText(doc.Title, pc.Content, metadata))
+	}
+
+	// Link chunks in document order so context expansion can walk neighbors.
+	for i := range chunks {
+		if i > 0 {
+			chunks[i].PrevChunkID = chunks[i-1].ID
+		}
+		if i < len(chunks)-1 {
+			chunks[i].NextChunkID = chunks[i+1].ID
+		}
+	}
+
+	// Enrich each chunk with LLM-generated questions (HyDE at index time).
+	s.enrichChunksWithQuestions(ctx, doc, chunks)
+
+	chunkContents := make([]string, 0, len(chunks))
+	for _, chunk := range chunks {
+		chunkContents = append(chunkContents, buildEmbeddingText(doc.Title, chunk.Content, chunk.Metadata))
 	}
 
 	if err := s.chunkRepo.BatchCreate(ctx, chunks); err != nil {
@@ -685,6 +701,14 @@ func buildEmbeddingText(title, content, metadata string) string {
 		b.WriteString(section)
 		b.WriteString("\n")
 	}
+	if questions := questionsFromMetadata(metadata); len(questions) > 0 {
+		b.WriteString("Questions:\n")
+		for _, q := range questions {
+			b.WriteString("- ")
+			b.WriteString(q)
+			b.WriteString("\n")
+		}
+	}
 	b.WriteString(content)
 	return b.String()
 }
@@ -698,4 +722,111 @@ func sectionFromMetadata(metadata string) string {
 		return section
 	}
 	return ""
+}
+
+func questionsFromMetadata(metadata string) []string {
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(metadata), &parsed); err != nil {
+		return nil
+	}
+	raw, ok := parsed["questions"]
+	if !ok {
+		return nil
+	}
+	list, ok := raw.([]interface{})
+	if !ok {
+		return nil
+	}
+	questions := make([]string, 0, len(list))
+	for _, item := range list {
+		if q, ok := item.(string); ok && q != "" {
+			questions = append(questions, q)
+		}
+	}
+	return questions
+}
+
+// enrichChunksWithQuestions generates likely user questions for each chunk and
+// stores them in the chunk metadata. These questions are embedded and used to
+// enrich rerank passages, narrowing the gap between query wording and content.
+func (s *DocumentService) enrichChunksWithQuestions(ctx context.Context, doc *models.Document, chunks []*models.Chunk) {
+	if s.llm == nil || len(chunks) == 0 {
+		return
+	}
+
+	const batchSize = 10
+	for start := 0; start < len(chunks); start += batchSize {
+		end := start + batchSize
+		if end > len(chunks) {
+			end = len(chunks)
+		}
+		batch := chunks[start:end]
+
+		var prompt strings.Builder
+		prompt.WriteString("For each chunk below, generate 1-3 short questions a user might ask that the chunk answers.\n")
+		prompt.WriteString("Return ONLY a JSON object with this exact shape: {\"chunks\":[{\"index\":0,\"questions\":[\"...\"]}]}.\n\n")
+		for i, c := range batch {
+			fmt.Fprintf(&prompt, "[%d] %s\n\n", i, truncate(c.Content, 400))
+		}
+
+		resp, err := s.llm.Chat(ctx, []llm.Message{
+			{Role: "user", Content: prompt.String()},
+		}, llm.Options{Temperature: 0.2, MaxTokens: 1024})
+		if err != nil {
+			log.Printf("Question generation failed for %s: %v", doc.FileName, err)
+			continue
+		}
+
+		questionMap := parseGeneratedQuestions(resp)
+		for i, chunk := range batch {
+			if questions, ok := questionMap[i]; ok && len(questions) > 0 {
+				chunk.Metadata = mergeChunkMetadata(chunk.Metadata, "questions", questions)
+			}
+		}
+	}
+}
+
+func parseGeneratedQuestions(response string) map[int][]string {
+	response = strings.TrimSpace(response)
+	response = strings.TrimPrefix(response, "```json")
+	response = strings.TrimPrefix(response, "```")
+	response = strings.TrimSuffix(response, "```")
+	response = strings.TrimSpace(response)
+
+	start := strings.Index(response, "{")
+	end := strings.LastIndex(response, "}")
+	if start == -1 || end <= start {
+		return nil
+	}
+
+	var parsed struct {
+		Chunks []struct {
+			Index     int      `json:"index"`
+			Questions []string `json:"questions"`
+		} `json:"chunks"`
+	}
+	if err := json.Unmarshal([]byte(response[start:end+1]), &parsed); err != nil {
+		return nil
+	}
+
+	result := make(map[int][]string, len(parsed.Chunks))
+	for _, c := range parsed.Chunks {
+		if len(c.Questions) > 0 {
+			result[c.Index] = c.Questions
+		}
+	}
+	return result
+}
+
+func mergeChunkMetadata(metadata, key string, value interface{}) string {
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(metadata), &parsed); err != nil || parsed == nil {
+		parsed = map[string]interface{}{}
+	}
+	parsed[key] = value
+	out, err := json.Marshal(parsed)
+	if err != nil {
+		return metadata
+	}
+	return string(out)
 }

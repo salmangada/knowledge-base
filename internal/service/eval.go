@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"math"
 	"strings"
 	"sync"
 	"unicode"
@@ -18,6 +19,8 @@ type EvalMetrics struct {
 	HitAt5       int     `json:"hit_at_5"`
 	MRR          float64 `json:"mrr"`
 	PrecisionAt5 float64 `json:"precision_at_5"`
+	NDCGAt5      float64 `json:"ndcg_at_5"`
+	MAP          float64 `json:"map"`
 }
 
 type EvalQueryResult struct {
@@ -65,8 +68,12 @@ func RunEval(
 		evaluated   bool
 		relFirst    int
 		relAt5      int
+		relNDCG     float64
+		relAP       float64
 		rerankFirst int
 		rerankAt5   int
+		rerankNDCG  float64
+		rerankAP    float64
 	}
 
 	const maxConcurrent = 4
@@ -96,7 +103,11 @@ func RunEval(
 				return
 			}
 
-			results, err := searchSvc.HybridSearch(ctx, q.Query, kbIDs, topK)
+			candidateTopK := topK * 4
+			if candidateTopK > 40 {
+				candidateTopK = 40
+			}
+			results, err := searchSvc.HybridSearch(ctx, q.Query, kbIDs, candidateTopK)
 			if err != nil {
 				o.result.Error = err.Error()
 				outcomes[idx] = o
@@ -110,14 +121,22 @@ func RunEval(
 				}
 			}
 
-			o.relFirst, o.relAt5 = evaluateResults(results, q.Evidence)
+			retrievalSlice := results
+			if len(retrievalSlice) > topK {
+				retrievalSlice = retrievalSlice[:topK]
+			}
+			o.relFirst, o.relAt5, o.relNDCG, o.relAP = evaluateResults(retrievalSlice, q.Evidence)
 			o.result.FirstRelevantRank = o.relFirst
 			o.result.Relevant = o.relFirst > 0
 
 			if rerankSvc != nil && len(results) > 0 {
 				reranked, rerankErr := rerankSvc.Rerank(ctx, q.Query, results)
 				if rerankErr == nil && len(reranked) > 0 {
-					o.rerankFirst, o.rerankAt5 = evaluateResults(reranked, q.Evidence)
+					rerankedSlice := reranked
+					if len(rerankedSlice) > topK {
+						rerankedSlice = rerankedSlice[:topK]
+					}
+					o.rerankFirst, o.rerankAt5, o.rerankNDCG, o.rerankAP = evaluateResults(rerankedSlice, q.Evidence)
 					o.result.RerankedFirstRelevantRank = o.rerankFirst
 				}
 			}
@@ -139,11 +158,11 @@ func RunEval(
 		}
 
 		retrieval.Evaluated++
-		accumulate(&retrieval, o.relFirst, o.relAt5)
+		accumulate(&retrieval, o.relFirst, o.relAt5, o.relNDCG, o.relAP)
 
 		if rerankSvc != nil {
 			reranked.Evaluated++
-			accumulate(&reranked, o.rerankFirst, o.rerankAt5)
+			accumulate(&reranked, o.rerankFirst, o.rerankAt5, o.rerankNDCG, o.rerankAP)
 		}
 	}
 
@@ -157,9 +176,13 @@ func RunEval(
 	return report, nil
 }
 
-func evaluateResults(results []*vectorstore.SearchResult, evidence []string) (firstRank int, relevantAt5 int) {
+func evaluateResults(results []*vectorstore.SearchResult, evidence []string) (firstRank, relevantAt5 int, nDCG5, ap float64) {
+	rel := make([]int, len(results))
+	totalRelevant := 0
 	for i, r := range results {
 		if isRelevant(r.Content, evidence) {
+			rel[i] = 1
+			totalRelevant++
 			if firstRank == 0 {
 				firstRank = i + 1
 			}
@@ -168,10 +191,37 @@ func evaluateResults(results []*vectorstore.SearchResult, evidence []string) (fi
 			}
 		}
 	}
-	return firstRank, relevantAt5
+
+	var dcg float64
+	for i := 0; i < 5 && i < len(rel); i++ {
+		if rel[i] == 1 {
+			dcg += 1.0 / math.Log2(float64(i+2))
+		}
+	}
+	var idcg float64
+	for i := 0; i < 5 && i < totalRelevant; i++ {
+		idcg += 1.0 / math.Log2(float64(i+2))
+	}
+	if idcg > 0 {
+		nDCG5 = dcg / idcg
+	}
+
+	if totalRelevant > 0 {
+		seen := 0
+		var sumPrecision float64
+		for i := 0; i < len(rel); i++ {
+			if rel[i] == 1 {
+				seen++
+				sumPrecision += float64(seen) / float64(i+1)
+			}
+		}
+		ap = sumPrecision / float64(totalRelevant)
+	}
+
+	return firstRank, relevantAt5, nDCG5, ap
 }
 
-func accumulate(m *EvalMetrics, firstRank, relevantAt5 int) {
+func accumulate(m *EvalMetrics, firstRank, relevantAt5 int, nDCG, ap float64) {
 	if firstRank > 0 {
 		m.MRR += 1.0 / float64(firstRank)
 		if firstRank <= 1 {
@@ -185,12 +235,16 @@ func accumulate(m *EvalMetrics, firstRank, relevantAt5 int) {
 		}
 	}
 	m.PrecisionAt5 += float64(relevantAt5) / 5.0
+	m.NDCGAt5 += nDCG
+	m.MAP += ap
 }
 
 func finalize(m *EvalMetrics) {
 	if m.Evaluated > 0 {
 		m.MRR = m.MRR / float64(m.Evaluated)
 		m.PrecisionAt5 = m.PrecisionAt5 / float64(m.Evaluated)
+		m.NDCGAt5 = m.NDCGAt5 / float64(m.Evaluated)
+		m.MAP = m.MAP / float64(m.Evaluated)
 	}
 }
 

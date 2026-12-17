@@ -25,7 +25,7 @@ func NewCrossEncoderClient(url string) *CrossEncoderClient {
 	}
 	return &CrossEncoderClient{
 		url:    url,
-		client: &http.Client{Timeout: 30 * time.Second},
+		client: &http.Client{Timeout: 120 * time.Second},
 	}
 }
 

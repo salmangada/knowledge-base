@@ -17,6 +17,8 @@ export interface EvalMetrics {
   hit_at_5: number
   mrr: number
   precision_at_5: number
+  ndcg_at_5: number
+  map: number
 }
 
 export interface EvalReport {
@@ -43,3 +45,20 @@ export const runUploadedEval = (dataset: EvalDataset, kbIds: string[] = []) =>
     params: kbIds.length ? { kb_ids: kbIds.join(',') } : undefined,
     timeout: 300000,
   })
+
+export interface EvalJob {
+  id: string
+  kb_ids: string
+  status: 'pending' | 'processing' | 'completed' | 'failed'
+  report?: EvalReport
+  error?: string
+  created_at: string
+  updated_at: string
+}
+
+export const createEvalJob = (kbIds: string[] = [], dataset?: EvalDataset) =>
+  api.post<EvalJob>('/eval/jobs', { kb_ids: kbIds, dataset })
+
+export const listEvalJobs = () => api.get<{ jobs: EvalJob[] }>('/eval/jobs')
+
+export const getEvalJob = (id: string) => api.get<EvalJob>(`/eval/jobs/${id}`)

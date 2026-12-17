@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -33,10 +35,17 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 		return results, nil
 	}
 
+	// Remove near-duplicate candidates so rerank slots are not wasted on
+	// chunks that say the same thing.
+	results = dedupeResultsForRerank(results)
+	if len(results) == 0 {
+		return results, nil
+	}
+
 	// Build truncated passages used by both reranking strategies.
 	documents := make([]string, len(results))
 	for i, sr := range results {
-		documents[i] = truncate(sr.Content, 500)
+		documents[i] = enrichedPassage(sr)
 	}
 
 	// Stage 1: cross-encoder reranking when the local service is available.
@@ -110,7 +119,8 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 			}
 
 			// Composite score
-			composite := 0.6*rr.Score + 0.3*result.OriginalScore + 0.1*sourceWeight
+			composite := (0.6*rr.Score + 0.3*result.OriginalScore + 0.1*sourceWeight) * positionPrior(result)
+			composite = clamp01(composite)
 			// Cross-encoders return calibrated 0..1 scores, so keep every
 			// candidate and let MMR choose the top-K. The absolute threshold
 			// is only meaningful for the LLM fallback.
@@ -134,7 +144,8 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 				if result.MatchType == "graph" {
 					sourceWeight = 0.9
 				}
-				composite := 0.6*rr.Score + 0.3*result.OriginalScore + 0.1*sourceWeight
+				composite := (0.6*rr.Score + 0.3*result.OriginalScore + 0.1*sourceWeight) * positionPrior(result)
+				composite = clamp01(composite)
 				if composite >= degraded {
 					result.Score = composite
 					reranked = append(reranked, result)
@@ -343,4 +354,90 @@ func truncate(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "..."
+}
+
+// enrichedPassage combines the chunk text with its section and generated
+// questions so the reranker has richer context than the raw content alone.
+func enrichedPassage(sr *vectorstore.SearchResult) string {
+	var b strings.Builder
+	if section := sectionFromMetadata(sr.Metadata); section != "" {
+		b.WriteString("Section: ")
+		b.WriteString(section)
+		b.WriteString("\n")
+	}
+	b.WriteString(sr.Content)
+	if questions := questionsFromMetadata(sr.Metadata); len(questions) > 0 {
+		b.WriteString("\nQuestions:\n")
+		for _, q := range questions {
+			b.WriteString("- ")
+			b.WriteString(q)
+			b.WriteString("\n")
+		}
+	}
+	return truncate(b.String(), 700)
+}
+
+// positionPrior adds a small bonus to chunks that appear earlier in the
+// document, mirroring the intuition that lead paragraphs are often more
+// answer-like. The effect is bounded to ±0.05.
+func positionPrior(sr *vectorstore.SearchResult) float64 {
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(sr.Metadata), &parsed); err != nil {
+		return 1.0
+	}
+
+	start := 0
+	end := 0
+	if v, ok := parsed["start"].(float64); ok {
+		start = int(v)
+	}
+	if v, ok := parsed["end"].(float64); ok {
+		end = int(v)
+	}
+	if end <= start {
+		return 1.0
+	}
+
+	prior := 1.0 - float64(start)/float64(end+1)
+	if prior > 0.05 {
+		prior = 0.05
+	} else if prior < -0.05 {
+		prior = -0.05
+	}
+	return 1.0 + prior
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+// dedupeResultsForRerank drops chunks whose normalized content is identical to
+// an earlier chunk, preserving order.
+func dedupeResultsForRerank(results []*vectorstore.SearchResult) []*vectorstore.SearchResult {
+	seen := make(map[string]bool, len(results))
+	out := make([]*vectorstore.SearchResult, 0, len(results))
+	for _, r := range results {
+		sig := contentSignature(r.Content)
+		if sig == "" || seen[sig] {
+			continue
+		}
+		seen[sig] = true
+		out = append(out, r)
+	}
+	return out
+}
+
+func contentSignature(content string) string {
+	normalized := strings.Join(strings.Fields(strings.ToLower(content)), " ")
+	if normalized == "" {
+		return ""
+	}
+	sum := md5.Sum([]byte(normalized))
+	return hex.EncodeToString(sum[:])
 }

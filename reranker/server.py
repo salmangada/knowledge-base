@@ -1,4 +1,5 @@
 import os
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -9,7 +10,6 @@ MODEL_NAME = os.environ.get(
 )
 MAX_LENGTH = int(os.environ.get("RERANKER_MAX_LENGTH", "512"))
 
-app = FastAPI(title="Cross-Encoder Reranker")
 _model = None
 
 
@@ -18,6 +18,16 @@ def get_model() -> CrossEncoder:
     if _model is None:
         _model = CrossEncoder(MODEL_NAME, max_length=MAX_LENGTH)
     return _model
+
+
+@asynccontextmanager
+async def lifespan(app):
+    # Warm up the model at startup so the first request is fast.
+    get_model()
+    yield
+
+
+app = FastAPI(title="Cross-Encoder Reranker", lifespan=lifespan)
 
 
 class RerankRequest(BaseModel):

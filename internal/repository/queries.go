@@ -63,12 +63,12 @@ const (
 )
 
 // Chunk queries
-const chunkSelectColumns = "id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, created_at"
+const chunkSelectColumns = "id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, prev_chunk_id, next_chunk_id, created_at"
 
 const (
 	ChunkInsert = `
-		INSERT INTO chunks (id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, created_at)
-		VALUES (:id, :document_id, :knowledge_base_id, :content, :chunk_index, :token_count, :metadata, :created_at)`
+		INSERT INTO chunks (id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, prev_chunk_id, next_chunk_id, created_at)
+		VALUES (:id, :document_id, :knowledge_base_id, :content, :chunk_index, :token_count, :metadata, :prev_chunk_id, :next_chunk_id, :created_at)`
 
 	ChunkSelectByID = `
 		SELECT ` + chunkSelectColumns + ` FROM chunks WHERE id = $1`
@@ -89,9 +89,9 @@ const (
 
 	ChunkFullTextSearch = `
 		SELECT id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, created_at,
-			ts_rank(search_vector, plainto_tsquery('english', $1)) AS rank
+			ts_rank(search_vector, websearch_to_tsquery('english', $1)) AS rank
 		FROM chunks
-		WHERE search_vector @@ plainto_tsquery('english', $1)
+		WHERE search_vector @@ websearch_to_tsquery('english', $1)
 			AND knowledge_base_id = ANY($2)
 		ORDER BY rank DESC
 		LIMIT $3`

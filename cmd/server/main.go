@@ -110,6 +110,7 @@ func main() {
 	kbRepo := repository.NewKnowledgeBaseRepository(db)
 	resumeProfileRepo := repository.NewResumeProfileRepository(db)
 	userSettingsRepo := repository.NewUserSettingsRepository(db)
+	evalJobRepo := repository.NewEvalJobRepository(db)
 
 	// 8. Initialize services
 	// Get a default LLM client for non-chat uses (entity extraction, reranking)
@@ -146,7 +147,7 @@ func main() {
 	searchHandler := handler.NewSearchHandler(searchSvc)
 	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo, resumeProfileRepo)
 	settingsHandler := handler.NewSettingsHandler(settingsSvc)
-	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo, rerankSvc)
+	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo, rerankSvc, evalJobRepo)
 
 	// 10. Initialize research feature (optional - requires search API key)
 	var researchHandler *handler.ResearchHandler

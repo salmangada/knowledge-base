@@ -4,7 +4,7 @@ server:
 
 conversation:
   max_rounds: 5
-  embedding_top_k: 10
+  embedding_top_k: 20
   vector_threshold: 0.3
   rerank_threshold: 0.5
   rerank_top_k: 5
