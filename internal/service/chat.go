@@ -315,46 +315,72 @@ func (s *ChatService) mergeAndExpandChunks(ctx context.Context, pCtx *chatPipeli
 		maxLen = 850 // Maximum merged content length
 	)
 
-	// Step 1: Expand short chunks with neighbors
+	// Step 1: Expand short chunks by walking prev/next chunk links.
 	for _, result := range pCtx.rerankResults {
-		if len(result.Content) >= minLen || result.DocumentID == "" {
+		if len(result.Content) >= minLen || result.DocumentID == "" || result.ChunkID == "" {
 			continue
 		}
 
-		neighbors, err := s.chunkRepo.GetNeighborsByDocAndIndex(ctx, result.DocumentID, result.ChunkIndex, 2)
+		base, err := s.chunkRepo.GetByID(ctx, result.ChunkID)
 		if err != nil {
-			log.Printf("Failed to fetch neighbors for chunk %s: %v", result.ChunkID, err)
 			continue
 		}
 
-		// Build merged content from neighbors
-		var merged strings.Builder
-		for _, n := range neighbors {
-			if n.ChunkIndex < result.ChunkIndex {
-				// Previous chunk - prepend
-				if merged.Len() == 0 {
-					merged.WriteString(n.Content)
-					merged.WriteString("\n")
-				}
+		var prevIDs []string
+		cursor := base.PrevChunkID
+		for i := 0; i < 2 && cursor != ""; i++ {
+			prevIDs = append(prevIDs, cursor)
+			prev, err := s.chunkRepo.GetByID(ctx, cursor)
+			if err != nil {
+				break
 			}
+			cursor = prev.PrevChunkID
 		}
-		merged.WriteString(result.Content)
-		for _, n := range neighbors {
-			if n.ChunkIndex > result.ChunkIndex {
-				// Next chunk - append
-				merged.WriteString("\n")
-				merged.WriteString(n.Content)
+
+		var ids []string
+		for i := len(prevIDs) - 1; i >= 0; i-- {
+			ids = append(ids, prevIDs[i])
+		}
+		ids = append(ids, base.ID)
+
+		cursor = base.NextChunkID
+		for i := 0; i < 2 && cursor != ""; i++ {
+			ids = append(ids, cursor)
+			next, err := s.chunkRepo.GetByID(ctx, cursor)
+			if err != nil {
+				break
+			}
+			cursor = next.NextChunkID
+		}
+
+		if len(ids) <= 1 {
+			continue
+		}
+		chunks, err := s.chunkRepo.ListByIDs(ctx, ids)
+		if err != nil {
+			continue
+		}
+		byID := make(map[string]*models.Chunk, len(chunks))
+		for _, c := range chunks {
+			byID[c.ID] = c
+		}
+
+		var merged string
+		for _, id := range ids {
+			c, ok := byID[id]
+			if !ok || c.Content == "" {
+				continue
+			}
+			merged = concatNoOverlap(merged, c.Content)
+			if len(merged) > maxLen {
+				merged = merged[:maxLen]
+				break
 			}
 		}
 
-		mergedStr := merged.String()
-		if len(mergedStr) > maxLen {
-			mergedStr = mergedStr[:maxLen]
-		}
-
-		if len(mergedStr) > len(result.Content) {
-			log.Printf("Expanded chunk %s: %d -> %d chars", result.ChunkID, len(result.Content), len(mergedStr))
-			result.Content = mergedStr
+		if merged != "" && len(merged) > len(result.Content) {
+			log.Printf("Expanded chunk %s: %d -> %d chars", result.ChunkID, len(result.Content), len(merged))
+			result.Content = merged
 		}
 	}
 
@@ -658,6 +684,27 @@ func (s *ChatService) UpdateSession(ctx context.Context, sessionID, title string
 		return nil, err
 	}
 	return session, nil
+}
+
+// concatNoOverlap joins two strings, removing an overlapping suffix/prefix so
+// expanded neighbor chunks read as continuous text.
+func concatNoOverlap(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	minLen := len(a)
+	if len(b) < minLen {
+		minLen = len(b)
+	}
+	for k := minLen; k > 0; k-- {
+		if a[len(a)-k:] == b[:k] {
+			return a + b[k:]
+		}
+	}
+	return a + "\n" + b
 }
 
 func (s *ChatService) DeleteSession(ctx context.Context, sessionID string) error {

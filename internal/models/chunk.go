@@ -10,5 +10,7 @@ type Chunk struct {
 	ChunkIndex      int       `db:"chunk_index" json:"chunk_index"`
 	TokenCount      int       `db:"token_count" json:"token_count"`
 	Metadata        string    `db:"metadata" json:"metadata"`
+	PrevChunkID     string    `db:"prev_chunk_id" json:"prev_chunk_id,omitempty"`
+	NextChunkID     string    `db:"next_chunk_id" json:"next_chunk_id,omitempty"`
 	CreatedAt       time.Time `db:"created_at" json:"created_at"`
 }

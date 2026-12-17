@@ -200,27 +200,15 @@ func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs [
 		return nil
 	}
 
-	// Find max rank for normalization
-	maxRank := ftResults[0].Rank
-	for _, r := range ftResults {
-		if r.Rank > maxRank {
-			maxRank = r.Rank
-		}
-	}
-	if maxRank <= 0 {
-		maxRank = 1
-	}
+	normalized := normalizeKeywordScores(ftResults)
 
 	results := make([]*vectorstore.SearchResult, 0, len(ftResults))
-	for _, r := range ftResults {
-		// Normalize ts_rank to 0-1 range, then scale it down so keyword
-		// matches don't automatically outrank cosine similarity results.
-		normalizedScore := 0.85 * (r.Rank / maxRank)
+	for i, r := range ftResults {
 		results = append(results, &vectorstore.SearchResult{
 			ID:              r.ID,
 			Content:         r.Content,
-			Score:           normalizedScore,
-			OriginalScore:   normalizedScore,
+			Score:           normalized[i],
+			OriginalScore:   normalized[i],
 			DocumentID:      r.DocumentID,
 			KnowledgeBaseID: r.KnowledgeBaseID,
 			ChunkID:         r.ID,
@@ -229,6 +217,61 @@ func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs [
 		})
 	}
 	return results
+}
+
+// normalizeKeywordScores normalizes full-text ranks to 0..1 using robust
+// percentile bounds (5th/95th) instead of a single max value, so a few
+// outlier scores do not squash the rest of the distribution.
+func normalizeKeywordScores(results []repository.FullTextResult) []float64 {
+	out := make([]float64, len(results))
+	if len(results) == 0 {
+		return out
+	}
+	if len(results) == 1 {
+		out[0] = 1.0
+		return out
+	}
+
+	minS := results[0].Rank
+	maxS := minS
+	ranks := make([]float64, len(results))
+	for i, r := range results {
+		ranks[i] = r.Rank
+		if r.Rank < minS {
+			minS = r.Rank
+		}
+		if r.Rank > maxS {
+			maxS = r.Rank
+		}
+	}
+
+	normalizeMin := minS
+	normalizeMax := maxS
+	if len(ranks) >= 10 {
+		sorted := append([]float64(nil), ranks...)
+		sort.Float64s(sorted)
+		normalizeMin = sorted[len(sorted)*5/100]
+		normalizeMax = sorted[len(sorted)*95/100]
+	}
+
+	span := normalizeMax - normalizeMin
+	if span <= 0 {
+		for i := range out {
+			out[i] = 1.0
+		}
+		return out
+	}
+
+	for i, rank := range ranks {
+		v := rank
+		if v < normalizeMin {
+			v = normalizeMin
+		} else if v > normalizeMax {
+			v = normalizeMax
+		}
+		out[i] = (v - normalizeMin) / span
+	}
+	return out
 }
 
 // expandAndSearch generates query variants and re-searches with relaxed threshold

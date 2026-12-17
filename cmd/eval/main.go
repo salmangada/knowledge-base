@@ -14,6 +14,7 @@ import (
 	"github.com/salman/knowledge-base/internal/evaldata"
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/service"
+	"github.com/salman/knowledge-base/internal/service/llm"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
@@ -71,6 +72,12 @@ func main() {
 	resumeProfileRepo := repository.NewResumeProfileRepository(db)
 	searchSvc := service.NewSearchService(embeddingSvc, qdrant, nil, chunkRepo, resumeProfileRepo, cfg)
 
+	crossEncoder := service.NewCrossEncoderClient(cfg.Reranker.URL)
+	var rerankSvc *service.RerankService
+	if crossEncoder != nil {
+		rerankSvc = service.NewRerankService(map[llm.Provider]llm.Client{}, crossEncoder, cfg)
+	}
+
 	dataset, err := evaldata.Load()
 	if err != nil {
 		log.Fatalf("dataset: %v", err)
@@ -78,7 +85,7 @@ func main() {
 
 	fallbackKBIDs, _ := kbRepo.ListAllIDs(context.Background())
 
-	report, err := service.RunEval(context.Background(), searchSvc, dataset, 5, fallbackKBIDs)
+	report, err := service.RunEval(context.Background(), searchSvc, rerankSvc, dataset, 5, fallbackKBIDs)
 	if err != nil {
 		log.Fatalf("eval: %v", err)
 	}

@@ -1,0 +1,64 @@
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/jmoiron/sqlx"
+	"github.com/salman/knowledge-base/internal/models"
+)
+
+type EvalJobRepository interface {
+	Create(ctx context.Context, job *models.EvalJob) error
+	GetByID(ctx context.Context, id string) (*models.EvalJob, error)
+	ListByUserID(ctx context.Context, userID string) ([]*models.EvalJob, error)
+	Update(ctx context.Context, job *models.EvalJob) error
+}
+
+type evalJobRepository struct {
+	db *sqlx.DB
+}
+
+func NewEvalJobRepository(db *sqlx.DB) EvalJobRepository {
+	return &evalJobRepository{db: db}
+}
+
+func (r *evalJobRepository) Create(ctx context.Context, job *models.EvalJob) error {
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO eval_jobs (id, user_id, kb_ids, dataset, status, report, error, created_at, updated_at)
+		VALUES ($1, $2, $3, $4::jsonb, $5, NULL, '', NOW(), NOW())`,
+		job.ID, job.UserID, job.KBIDs, job.Dataset, job.Status)
+	return err
+}
+
+func (r *evalJobRepository) GetByID(ctx context.Context, id string) (*models.EvalJob, error) {
+	var job models.EvalJob
+	err := r.db.GetContext(ctx, &job,
+		`SELECT id, user_id, kb_ids, dataset, status, COALESCE(report::text, '') AS report, error, created_at, updated_at
+		   FROM eval_jobs WHERE id = $1`, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &job, nil
+}
+
+func (r *evalJobRepository) ListByUserID(ctx context.Context, userID string) ([]*models.EvalJob, error) {
+	var jobs []*models.EvalJob
+	err := r.db.SelectContext(ctx, &jobs,
+		`SELECT id, user_id, kb_ids, dataset, status, COALESCE(report::text, '') AS report, error, created_at, updated_at
+		   FROM eval_jobs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, userID)
+	return jobs, err
+}
+
+func (r *evalJobRepository) Update(ctx context.Context, job *models.EvalJob) error {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE eval_jobs
+		   SET status = $1, report = NULLIF($2, '')::jsonb, error = $3, updated_at = NOW()
+		 WHERE id = $4`,
+		job.Status, job.Report, job.Error, job.ID)
+	return err
+}

@@ -36,8 +36,8 @@ _PAGE_RE = re.compile(r"<!-- PAGE (\d+) -->")
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
 
 
-def _metadata_for(raw_text: str, start: int) -> str:
-    """Derive page and section provenance for a chunk starting at `start`."""
+def _metadata_for(raw_text: str, start: int, end: int) -> str:
+    """Derive page, section, and offset provenance for a chunk."""
     page = None
     for match in _PAGE_RE.finditer(raw_text[:start]):
         page = int(match.group(1))
@@ -51,6 +51,8 @@ def _metadata_for(raw_text: str, start: int) -> str:
         metadata["page"] = page
     if section:
         metadata["section"] = section
+    metadata["start"] = start
+    metadata["end"] = end
     return json.dumps(metadata, ensure_ascii=False) if metadata else "{}"
 
 
@@ -103,7 +105,7 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
                         seq=i,
                         start=start,
                         end=end,
-                        metadata=_metadata_for(raw_text, start),
+                        metadata=_metadata_for(raw_text, start, end),
                     )
                 )
 

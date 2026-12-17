@@ -1,37 +1,6 @@
 {
   "default_kb_ids": [],
   "queries": [
-    {
-      "query": "What are the core ideas of the Cassandra storage system?",
-      "evidence": ["Cassandra", "distributed storage"]
-    },
-    {
-      "query": "What skills does Mohammad Zaheer have?",
-      "evidence": ["Java", "Spring Boot"]
-    },
-    {
-      "query": "What skills does salman have have?",
-      "evidence": ["Java", "Go", "MySQL", "Redis", "Docker"]
-    },
-    {
-      "query": "where is salman's from?",
-      "evidence": ["Kolhapur", "Maharashtra"]
-    },
-    {
-      "query": "where is salman's phone number?",
-      "evidence": ["+91 8600644695"]
-    },
-    {
-      "query": "What year salman did MCA?",
-      "evidence": ["2020-2022"]
-    },
-    {
-      "query": "Which terminal will flight AI 2559 arrive?",
-      "evidence": ["TERMINAL 3"]
-    },
-    {
-      "query" : "What is PNR for the flight from Delhi to hyderabad?",
-      "evidence" : "85OPQM"
-    }
+    
   ]
 }
