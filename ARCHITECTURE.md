@@ -1,720 +1,562 @@
-# AI Knowledge Base - Architecture Deep Dive
+# AI Knowledge Base — Architecture Deep Dive
 
-This document explains the complete data flow, storage mechanisms, and AI pipeline of the Knowledge Base system.
+This document explains the complete data flow, storage, and AI pipeline of the
+Knowledge Base system, accurate to the current implementation.
 
 ## Table of Contents
 
 1. [System Overview](#system-overview)
 2. [Document Ingestion Pipeline](#document-ingestion-pipeline)
-3. [Vector Storage (Qdrant)](#vector-storage-qdrant)
-4. [Knowledge Graph (Neo4j)](#knowledge-graph-neo4j)
+3. [DocReader: Parsing & Chunking](#docreader-parsing--chunking)
+4. [Chunk Metadata, Questions & Links](#chunk-metadata-questions--links)
 5. [Embedding Process](#embedding-process)
-6. [RAG Chat Pipeline](#rag-chat-pipeline)
-7. [Hybrid Search](#hybrid-search)
-8. [Re-ranking](#re-ranking)
-9. [Response Generation](#response-generation)
+6. [Storage: PostgreSQL, Qdrant, Neo4j](#storage-postgresql-qdrant-neo4j)
+7. [Hybrid Retrieval](#hybrid-retrieval)
+8. [Reciprocal Rank Fusion (RRF)](#reciprocal-rank-fusion-rrf)
+9. [Re-ranking](#re-ranking)
+10. [Chat Pipeline](#chat-pipeline)
+11. [Model Settings](#model-settings)
+12. [Evaluation Harness](#evaluation-harness)
+13. [Configuration Reference](#configuration-reference)
+14. [Key Fixes & Upgrades](#key-fixes--upgrades)
 
 ---
 
 ## System Overview
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────────┐
-│                              USER INTERACTION                                    │
-│                    (Upload Documents / Ask Questions)                           │
-└─────────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────────┐
-│                              GO API SERVER                                       │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐            │
-│  │  Document   │  │    Chat     │  │   Search    │  │   Rerank    │            │
-│  │  Service    │  │   Service   │  │   Service   │  │   Service   │            │
-│  └─────────────┘  └─────────────┘  └─────────────┘  └─────────────┘            │
-│         │                │                │                │                    │
-│         ▼                ▼                ▼                ▼                    │
-│  ┌─────────────────────────────────────────────────────────────────┐           │
-│  │                     EMBEDDING SERVICE                            │           │
-│  │              (OpenAI / Ollama text-to-vector)                   │           │
-│  └─────────────────────────────────────────────────────────────────┘           │
-└─────────────────────────────────────────────────────────────────────────────────┘
-         │                │                │                │
-         ▼                ▼                ▼                ▼
-┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-│  PostgreSQL  │  │    Qdrant    │  │    Neo4j     │  │  LLM APIs    │
-│  (Metadata)  │  │  (Vectors)   │  │   (Graph)    │  │ (Generation) │
-└──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘
+                          ┌──────────────────────────────────┐
+                          │          Browser (Vue 3)          │
+                          │  Documents / Chat / Search / Eval │
+                          │  Settings / Research              │
+                          └────────────────┬─────────────────┘
+                                           │ REST + SSE
+                                           ▼
+                          ┌──────────────────────────────────┐
+                          │          Go API Server (Gin)      │
+                          │                                  │
+                          │  Handlers → Services → Repos      │
+                          │                                  │
+                          │  DocumentService   (ingestion)   │
+                          │  SearchService     (hybrid+RRF)  │
+                          │  ChatService       (RAG pipeline)│
+                          │  RerankService     (rerank+MMR)  │
+                          │  EmbeddingService  (vectors)     │
+                          │  SettingsService   (model keys)  │
+                          └───────┬──────────┬──────────┬────┘
+                                  │          │          │
+                 ┌────────────────┘          │          └────────────────┐
+                 ▼                           ▼                           ▼
+        ┌────────────────┐          ┌────────────────┐          ┌────────────────┐
+        │   PostgreSQL   │          │     Qdrant     │          │  Neo4j (opt)   │
+        │ metadata + FTS │          │    vectors     │          │   knowledge    │
+        │ settings + eval│          │                │          │     graph      │
+        └────────────────┘          └────────────────┘          └────────────────┘
+                 ▲                           ▲
+                 │ gRPC                      │ HTTP
+                 │                           │
+        ┌────────────────┐          ┌────────────────┐
+        │   DocReader    │          │    Reranker    │
+        │ Python (parse +│          │ FastAPI cross- │
+        │     chunk)     │          │    encoder     │
+        └────────────────┘          └────────────────┘
 ```
+
+Notable: **Redis was removed** (it was unused). Neo4j and the MinerU GPU parser
+are optional profiles. Embeddings and LLMs come from OpenAI, Anthropic Claude,
+DeepSeek, or Ollama.
 
 ---
 
 ## Document Ingestion Pipeline
 
-When a user uploads a document, it goes through a multi-stage processing pipeline:
+Upload is asynchronous — the HTTP handler returns immediately with a
+`pending` document, and a goroutine processes it in the background.
 
 ```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│   Upload    │────▶│    Parse    │────▶│    Chunk    │────▶│    Embed    │
-│   (File)    │     │  (Extract)  │     │   (Split)   │     │  (Vectors)  │
-└─────────────┘     └─────────────┘     └─────────────┘     └─────────────┘
+┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐
+│  Upload  │──▶│   Save   │──▶│   Parse  │──▶│   Chunk  │──▶│  Embed   │
+│  (file)  │   │ (disk+DB)│   │ (DocReader)│  │ (split)  │   │ (vectors)│
+└──────────┘   └──────────┘   └──────────┘   └──────────┘   └──────────┘
                                                                    │
-                    ┌──────────────────────────────────────────────┤
-                    │                                              │
-                    ▼                                              ▼
-             ┌─────────────┐                               ┌─────────────┐
-             │   Qdrant    │                               │    Neo4j    │
-             │   (Store    │                               │   (Entity   │
-             │   Vectors)  │                               │   Extract)  │
-             └─────────────┘                               └─────────────┘
+                                              ┌────────────────────┴─────────┐
+                                              ▼                              ▼
+                                     ┌────────────────┐             ┌────────────────┐
+                                     │    Qdrant      │             │   PostgreSQL   │
+                                     │  store vectors │             │  store chunks  │
+                                     └────────────────┘             └────────────────┘
 ```
 
-### Stage 1: Upload & Save
+`internal/service/document.go` → `processDocument`:
+
 ```go
-// File saved to disk, metadata to PostgreSQL
-Document {
-    ID:              "uuid",
-    KnowledgeBaseID: "kb-uuid",
-    Title:           "resume.pdf",
-    FileName:        "resume.pdf",
-    FileType:        "application/pdf",
-    FileSize:        102400,
-    FilePath:        "./uploads/uuid/resume.pdf",
-    Status:          "pending"  // pending → processing → ready/failed
+// 1. read file
+// 2. parse via DocReader gRPC
+// 3. build chunk records
+// 4. link chunks (prev/next)
+// 5. generate questions per chunk (LLM)
+// 6. embed enriched text
+// 7. store chunks in Postgres
+// 8. upsert vectors in Qdrant
+// 9. optional Neo4j entities / resume profile
+// 10. mark document ready
+```
+
+Document status lifecycle: `pending → processing → ready | failed`.
+
+---
+
+## DocReader: Parsing & Chunking
+
+The Go API never parses files itself. It sends raw bytes to the Python
+**DocReader** over gRPC (`docreader/server.py`).
+
+### Parser chain by file type
+
+| Type | Primary parser | Fallback(s) |
+|---|---|---|
+| PDF | MinerU (GPU, optional) | `pymupdf4llm` → RapidOCR (scanned) → MarkItDown |
+| DOCX | MarkItDown | `python-docx` |
+| XLSX/CSV | MarkItDown | `openpyxl` / `csv` |
+| Image | RapidOCR | — |
+| TXT/Markdown | encoding-tolerant decode | — |
+
+PDF page markers: `pymupdf4llm` runs per page and the parser inserts
+`<!-- PAGE n -->` markers, which the server uses to derive page provenance.
+
+### Chunking (`docreader/splitter.py`)
+
+```
+Original document
+        │
+        ▼
+┌─────────────────────────────────────────────┐
+│            TextSplitter                     │
+│  chunk_size   = 512 characters              │
+│  chunk_overlap = 50 characters              │
+│                                             │
+│  Protected units (never split mid-way):     │
+│   • Markdown tables                         │
+│   • Fenced code blocks                      │
+│   • Math blocks ($$...$$)                   │
+│   • Images / links                          │
+│   • Heading + the paragraph after it        │
+└─────────────────────────────────────────────┘
+        │
+        ▼
+┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐
+│  Chunk 0 │ │  Chunk 1 │ │  Chunk 2 │ │  Chunk 3 │
+└──────────┘ └──────────┘ └──────────┘ └──────────┘
+        └────── 50-char overlap ──────┘
+```
+
+The splitter also normalizes lightly: it trims the text and collapses runs of
+3+ newlines to a single blank line. It intentionally does **not** lowercase or
+strip punctuation (those carry meaning for embeddings).
+
+---
+
+## Chunk Metadata, Questions & Links
+
+Each `DocChunk` carries JSON metadata. DocReader fills page/section/offsets;
+the Go service adds LLM-generated questions.
+
+```json
+{
+  "page": 2,
+  "section": "Work Experience",
+  "start": 1842,
+  "end": 2356,
+  "questions": ["What was Kafka built to solve?", "Why is Kafka low latency?"]
 }
 ```
 
-### Stage 2: Parse (DocReader Service)
-The Python DocReader service extracts text via gRPC:
+### Index-time generated questions (HyDE)
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                    DocReader Service                     │
-├─────────────────────────────────────────────────────────┤
-│  PDF Parser     │ pdfplumber + PaddleOCR fallback      │
-│  DOCX Parser    │ python-docx                           │
-│  Excel Parser   │ openpyxl (sheets → markdown tables)  │
-│  Image Parser   │ PaddleOCR                             │
-│  Text Parser    │ chardet encoding detection            │
-└─────────────────────────────────────────────────────────┘
-```
+`document.go` → `enrichChunksWithQuestions` asks the LLM, in batches of 10
+chunks, to generate 1–3 questions each chunk answers. Those questions are:
 
-For scanned PDFs or images, PaddleOCR extracts text from visual content.
+1. included in the embedding input (so the vector matches query wording), and
+2. included in the rerank passage (so the reranker has more signal).
 
-### Stage 3: Chunk (Text Splitting)
-Large documents are split into overlapping chunks for better retrieval:
+### Linked chunks
 
-```
-Original Document (5000 tokens)
-         │
-         ▼
-┌─────────────────────────────────────────────────────────┐
-│              Recursive Text Splitter                     │
-│  - chunk_size: 512 tokens                               │
-│  - chunk_overlap: 50 tokens                             │
-│  - Splits on: paragraphs → sentences → words            │
-└─────────────────────────────────────────────────────────┘
-         │
-         ▼
-┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐
-│Chunk 0 │ │Chunk 1 │ │Chunk 2 │ │Chunk 3 │ │Chunk 4 │
-│512 tok │ │512 tok │ │512 tok │ │512 tok │ │412 tok │
-└────────┘ └────────┘ └────────┘ └────────┘ └────────┘
-     │          │          │          │          │
-     └──────────┴──────────┴──────────┴──────────┘
-                    50 token overlap
-```
-
-**Why overlap?** Ensures context isn't lost at chunk boundaries. A sentence split across chunks remains searchable.
-
-### Stage 4: Embed & Store
-Each chunk is converted to a vector and stored in Qdrant (and optionally Neo4j).
-
----
-
-## Vector Storage (Qdrant)
-
-Qdrant stores document chunks as high-dimensional vectors for semantic similarity search.
-
-### Data Structure
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         QDRANT COLLECTION                            │
-│                        "kb_embeddings"                               │
-├─────────────────────────────────────────────────────────────────────┤
-│  Point {                                                             │
-│    id: "chunk-uuid",                                                │
-│    vector: [0.023, -0.156, 0.892, ...],  // 1536 or 768 dimensions │
-│    payload: {                                                        │
-│      document_id: "doc-uuid",                                       │
-│      knowledge_base_id: "kb-uuid",                                  │
-│      chunk_index: 0,                                                │
-│      content: "Salman Singh is a software engineer..."             │
-│    }                                                                 │
-│  }                                                                   │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-### Vector Dimensions
-| Provider | Model | Dimensions |
-|----------|-------|------------|
-| OpenAI | text-embedding-3-small | 1536 |
-| OpenAI | text-embedding-3-large | 3072 |
-| Ollama | nomic-embed-text | 768 |
-| Ollama | mxbai-embed-large | 1024 |
-
-### How Qdrant Search Works
-
-```
-User Query: "What is Salman's experience?"
-         │
-         ▼
-┌─────────────────────────────────────────┐
-│         EMBEDDING SERVICE               │
-│  "What is Salman's experience?"         │
-│           ↓                             │
-│  [0.045, -0.123, 0.789, ...]           │
-│       (query vector)                    │
-└─────────────────────────────────────────┘
-         │
-         ▼
-┌─────────────────────────────────────────┐
-│         QDRANT SIMILARITY SEARCH        │
-│                                         │
-│  Algorithm: HNSW (Hierarchical          │
-│             Navigable Small World)      │
-│                                         │
-│  Metric: Cosine Similarity              │
-│                                         │
-│  cos(query, chunk) = (q · c) / (|q||c|) │
-│                                         │
-│  Returns: Top-K most similar chunks     │
-└─────────────────────────────────────────┘
-         │
-         ▼
-┌─────────────────────────────────────────┐
-│  Results (sorted by similarity score)   │
-│  ┌────────────────────────────────────┐ │
-│  │ Chunk 47: score=0.89               │ │
-│  │ "Salman has 5 years experience..." │ │
-│  ├────────────────────────────────────┤ │
-│  │ Chunk 12: score=0.82               │ │
-│  │ "Experience includes Python..."    │ │
-│  ├────────────────────────────────────┤ │
-│  │ Chunk 93: score=0.78               │ │
-│  │ "Professional background..."       │ │
-│  └────────────────────────────────────┘ │
-└─────────────────────────────────────────┘
-```
-
-### Qdrant Operations
+Migration `000005` adds `prev_chunk_id` and `next_chunk_id` to `chunks`.
+`document.go` links chunks in document order:
 
 ```go
-// Upsert (insert/update vectors)
-qdrantStore.Upsert(ctx, points)
-
-// Search
-qdrantStore.Search(ctx, queryVector, knowledgeBaseIDs, topK)
-
-// Delete (when document is removed)
-qdrantStore.DeleteByDocumentID(ctx, documentID)
+for i := range chunks {
+    if i > 0 { chunks[i].PrevChunkID = chunks[i-1].ID }
+    if i < len(chunks)-1 { chunks[i].NextChunkID = chunks[i+1].ID }
+}
 ```
 
----
-
-## Knowledge Graph (Neo4j)
-
-Neo4j stores entities and relationships extracted from documents, enabling graph-based retrieval.
-
-### Graph Structure
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         NEO4J GRAPH                                  │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│    ┌─────────┐         WORKS_AT         ┌─────────────┐            │
-│    │ Person  │ ──────────────────────▶  │Organization │            │
-│    │ Salman  │                          │  Acme Corp  │            │
-│    └─────────┘                          └─────────────┘            │
-│         │                                      │                    │
-│         │ HAS_SKILL                           │ LOCATED_IN         │
-│         ▼                                      ▼                    │
-│    ┌─────────┐                          ┌─────────────┐            │
-│    │ Skill   │                          │  Location   │            │
-│    │ Python  │                          │  New York   │            │
-│    └─────────┘                          └─────────────┘            │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-### Entity Types
-- **Person**: People mentioned in documents
-- **Organization**: Companies, institutions
-- **Concept**: Technical concepts, methodologies
-- **Product**: Software, tools, products
-- **Location**: Places, cities, countries
-- **Event**: Conferences, milestones
-
-### Entity Extraction Process
-
-```
-Document Chunk
-     │
-     ▼
-┌─────────────────────────────────────────┐
-│         LLM ENTITY EXTRACTION           │
-│                                         │
-│  Prompt: "Extract entities from:        │
-│   'Salman worked at Google on the       │
-│    TensorFlow team in Mountain View'"   │
-│                                         │
-│  Response: [                            │
-│    {name: "Salman", type: "person"},    │
-│    {name: "Google", type: "org"},       │
-│    {name: "TensorFlow", type: "product"},│
-│    {name: "Mountain View", type: "loc"} │
-│  ]                                      │
-└─────────────────────────────────────────┘
-     │
-     ▼
-┌─────────────────────────────────────────┐
-│         NEO4J STORAGE                   │
-│                                         │
-│  CREATE (g:Person {name: "Salman"})     │
-│  CREATE (c:Organization {name:"Google"})│
-│  CREATE (g)-[:WORKS_AT]->(c)            │
-│  CREATE (g)-[:MENTIONED_IN]->(chunk)    │
-└─────────────────────────────────────────┘
-```
-
-### Neo4j Search (Graph Traversal)
-
-```cypher
-// Find all entities related to query terms
-MATCH (e:Entity)-[:MENTIONED_IN]->(c:Chunk)
-WHERE e.name CONTAINS "Salman"
-  AND c.knowledge_base_id IN $kbIds
-RETURN c.content, c.chunk_id
-ORDER BY c.relevance DESC
-LIMIT 10
-```
+This lets chat expand a short hit with true neighbors, even when chunks are
+non-contiguous (e.g. image captions interleaved with text).
 
 ---
 
 ## Embedding Process
 
-Embeddings convert text into numerical vectors that capture semantic meaning.
+`internal/service/embedding.go`:
 
-### How Embeddings Work
+| Provider | Model | Dimensions |
+|---|---|---|
+| OpenAI | `text-embedding-3-small` | 1536 |
+| Ollama | `nomic-embed-text` | 768 (auto-detected at startup) |
+| OpenAI-compatible | `EMBEDDING_MODEL` | `EMBEDDING_DIMENSIONS` |
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                      EMBEDDING PROCESS                               │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  Input Text: "Machine learning is a subset of artificial            │
-│               intelligence that enables systems to learn"           │
-│                                                                      │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │                    TRANSFORMER MODEL                         │   │
-│  │  (text-embedding-3-small / nomic-embed-text)                │   │
-│  │                                                              │   │
-│  │  1. Tokenization: ["Machine", "learning", "is", ...]        │   │
-│  │  2. Token Embeddings: Each token → vector                    │   │
-│  │  3. Attention Layers: Contextualize tokens                   │   │
-│  │  4. Pooling: Combine into single vector                      │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  Output Vector: [0.023, -0.156, 0.892, 0.445, -0.234, ...]         │
-│                  (1536 dimensions for OpenAI)                       │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
+Provider selection: if `OLLAMA_ENABLE=true` and no OpenAI key → Ollama;
+otherwise OpenAI. Can be overridden with `EMBEDDING_PROVIDER`.
+
+### Contextual enrichment
+
+Before embedding, `buildEmbeddingText` prepends context to the raw chunk:
+
+```text
+Document: Kafka.pdf
+Section: Design Goals
+Questions:
+- What was Kafka built to solve?
+<chunk content>
 ```
 
-### Semantic Similarity
+The original chunk text is still what gets stored and shown — only the
+embedding input is enriched.
 
-Embeddings place semantically similar text close together in vector space:
+### Batching
+
+`BatchEmbedWithPool` splits chunks into batches (`BATCH_EMBED_SIZE`, default 5)
+and submits them to a goroutine pool (`CONCURRENCY_POOL_SIZE`, default 5).
+Vectors are then upserted into Qdrant in groups of 40.
+
+---
+
+## Storage: PostgreSQL, Qdrant, Neo4j
+
+### PostgreSQL (source of truth)
+
+| Table | Purpose |
+|---|---|
+| `users` | accounts + bcrypt-hashed passwords |
+| `knowledge_bases` | name, description, `type` (`general`/`resume`), doc count |
+| `documents` | file metadata, status, error message, chunk count |
+| `chunks` | content, index, token count, metadata JSON, prev/next links |
+| `sessions` / `messages` | chat history + references |
+| `resume_profiles` | structured resume fields (LLM-extracted) |
+| `user_settings` | per-user provider keys (AES-GCM) + defaults |
+| `eval_jobs` | async evaluation jobs + reports |
+
+Full-text: migration `000002` adds `search_vector tsvector`, a GIN index, and a
+trigger that keeps it updated from `content`.
+
+### Qdrant (vectors)
 
 ```
-Vector Space (simplified to 2D)
+Collection: kb_embeddings_1536   (or _768, depending on dimension)
 
-        ▲
-        │
-        │    • "AI and machine learning"
-        │         • "Deep learning models"
-        │              • "Neural networks"
-        │
-        │
-        │                               • "Cooking recipes"
-        │                                    • "Italian cuisine"
-        │
-        └──────────────────────────────────────────────▶
-
-Similar concepts cluster together, enabling semantic search
-(not just keyword matching)
+Point {
+  id:      <chunk uuid>
+  vector:  [0.023, -0.156, ...]
+  payload: {
+    content:           "...",
+    document_id:       "...",
+    knowledge_base_id: "...",
+    chunk_id:          "...",
+    chunk_index:       2,
+    metadata:          "{page, section, start, end, questions}"
+  }
+}
 ```
 
-### Batch Embedding with Goroutine Pool
+Collections are namespaced by dimension, so switching embedding providers
+creates a new collection rather than corrupting an existing one.
+
+### Neo4j (optional)
+
+Entities extracted by the LLM (people, orgs, skills, concepts) and their
+relationships are stored for graph retrieval. For resume KBs, typed relations
+such as `HAS_SKILL`, `WORKED_AT`, `STUDIED_AT` are created.
+
+---
+
+## Hybrid Retrieval
+
+`internal/service/search.go` → `HybridSearch(query, kbIDs, topK)`:
+
+```
+Query
+  │
+  ├── 1. Embed query
+  ├── 2. resolveCandidateDocIDs (resume routing)
+  │
+  ├─────────────────────────────── parallel ──────────────────────────────┐
+  │                                                                        │
+  ▼                                    ▼                                    ▼
+┌──────────────────┐          ┌──────────────────┐          ┌──────────────────┐
+│  Qdrant (vector) │          │ Postgres (keyword)│          │  Neo4j (graph)   │
+│ cosine ≥ 0.3     │          │ websearch_to_tsquery│          │ entity match     │
+└──────────────────┘          └──────────────────┘          └──────────────────┘
+  │                                    │                                    │
+  └────────────────────────────────────┴────────────────────────────────────┘
+                                        │
+                                        ▼
+                          ┌──────────────────────────┐
+                          │  Query expansion (if low │
+                          │  recall) + re-search     │
+                          └──────────────────────────┘
+                                        │
+                                        ▼
+                          ┌──────────────────────────┐
+                          │   Reciprocal Rank Fusion │
+                          └──────────────────────────┘
+                                        │
+                                        ▼
+                               top-K candidates
+```
+
+### Vector search
+
+Qdrant compares the query vector with chunk vectors using **cosine similarity**
+and drops anything below `vector_threshold` (0.3). Payload filters enforce the
+knowledge base (and document IDs when resume routing scopes the query).
+
+### Keyword search
+
+`internal/repository/queries.go`:
+
+```sql
+SELECT ..., ts_rank(search_vector, websearch_to_tsquery('english', $1)) AS rank
+FROM chunks
+WHERE search_vector @@ websearch_to_tsquery('english', $1)
+  AND knowledge_base_id = ANY($2)
+ORDER BY rank DESC
+LIMIT $3
+```
+
+- `to_tsvector('english', content)` tokenizes, removes stopwords, and stems.
+- `websearch_to_tsquery` treats words as OR terms, honors quoted phrases, and
+  supports `-exclude`.
+- `ts_rank` scores matches (higher for more matched terms and close proximity).
+- `normalizeKeywordScores` maps ranks to 0..1 using 5th/95th percentile bounds
+  so outlier scores don't squash the distribution.
+
+### Graph search
+
+`searchGraph` tokenizes the query, asks Neo4j for matching entities, and
+renders each entity plus its relations. Graph results get a fixed placeholder
+score of `0.7` — RRF ignores the magnitude and uses only the order.
+
+### Query expansion (no LLM)
+
+Triggered when vector recall is below `topK/2`:
+
+1. `expandQueries` produces up to 5 variants: stopword-removed, question-word
+   stripped, quoted phrases, and delimiter-split segments.
+2. `expandAndSearch` lowers the vector threshold to `0.7 × threshold` (floor 0.1)
+   and re-searches each variant.
+
+The stopword list lives in `search.go` and is used **only** for expansion.
+
+### Resume routing
+
+`resolveCandidateDocIDs` checks whether a candidate's full/last/first name
+appears in the query and scopes the Qdrant search to that candidate's
+documents.
+
+---
+
+## Reciprocal Rank Fusion (RRF)
+
+`fuseRRF` combines the source lists without trusting raw score magnitudes:
 
 ```go
-// Concurrent embedding for large documents
-┌─────────────────────────────────────────────────────────────────────┐
-│                    BATCH EMBEDDING PROCESS                          │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  Document with 100 chunks                                           │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────┐                       │
-│  │         Goroutine Pool (ants)           │                       │
-│  │         Pool Size: 5 workers            │                       │
-│  │         Batch Size: 5 chunks            │                       │
-│  └─────────────────────────────────────────┘                       │
-│         │                                                            │
-│         ├──▶ Worker 1: Embed chunks [0-4]                          │
-│         ├──▶ Worker 2: Embed chunks [5-9]                          │
-│         ├──▶ Worker 3: Embed chunks [10-14]                        │
-│         ├──▶ Worker 4: Embed chunks [15-19]                        │
-│         └──▶ Worker 5: Embed chunks [20-24]                        │
-│                        ...                                          │
-│         │                                                            │
-│         ▼                                                            │
-│  All 100 chunks embedded in parallel                                │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
+const k = 60
+// for each source, sort by its own score; add 1/(k + rank) to the chunk total
+// if the same chunk appears in multiple sources, its contributions sum
 ```
 
----
+### Worked example
 
-## RAG Chat Pipeline
+Query: **"What year did Salman do MCA?"**
 
-RAG (Retrieval-Augmented Generation) combines search with LLM generation.
+Vector list: `A` (0.82), `B` (0.78), `C` (0.71)
+Keyword list: `C` (0.85), `D` (0.4)
 
-### Complete Pipeline Flow
+| Chunk | Vector rank | Keyword rank | Calculation | RRF score |
+|---|---|---|---|---|
+| A | 1 | — | 1/61 | 0.0164 |
+| B | 2 | — | 1/62 | 0.0161 |
+| C | 3 | 1 | 1/63 + 1/61 | 0.0323 |
+| D | — | 2 | 1/62 | 0.0161 |
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                       RAG CHAT PIPELINE                              │
-│                     (8 Sequential Stages)                           │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  User: "What programming languages does Salman know?"               │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ STAGE 1: Load History                                        │   │
-│  │ Fetch last N messages from session for context               │   │
-│  │ History: [{user: "Tell me about Salman"},                    │   │
-│  │          {assistant: "Salman is a software engineer..."}]    │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ STAGE 2: Query Rewrite                                       │   │
-│  │ LLM resolves pronouns/references using history               │   │
-│  │ Original: "What languages does he know?"                     │   │
-│  │ Rewritten: "What programming languages does Salman know?"    │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ STAGE 3: Hybrid Search                                       │   │
-│  │ Parallel search across Qdrant (vectors) + Neo4j (graph)     │   │
-│  │ Returns: 10 candidate chunks                                 │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ STAGE 4: Re-rank                                             │   │
-│  │ LLM scores each chunk's relevance to query                   │   │
-│  │ Input: 10 chunks → Output: Scored & sorted chunks            │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ STAGE 5: Filter Top-K                                        │   │
-│  │ Select top 5 most relevant chunks                            │   │
-│  │ Apply score threshold (e.g., > 0.5)                          │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ STAGE 6: Format Context                                      │   │
-│  │ Build prompt with retrieved chunks                           │   │
-│  │ "Based on the following context: [chunks]                    │   │
-│  │  Answer the question: [query]"                               │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ STAGE 7: Stream Generate                                     │   │
-│  │ LLM generates response with SSE streaming                    │   │
-│  │ Tokens streamed to client in real-time                       │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │ STAGE 8: Save Messages                                       │   │
-│  │ Persist user query + assistant response to database          │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## Hybrid Search
-
-Combines vector similarity (Qdrant) with graph traversal (Neo4j) for better retrieval.
-
-### Search Flow
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                        HYBRID SEARCH                                 │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  Query: "What programming languages does Salman know?"              │
-│         │                                                            │
-│         ├────────────────────┬───────────────────────┐              │
-│         │                    │                       │              │
-│         ▼                    ▼                       ▼              │
-│  ┌─────────────┐    ┌─────────────────┐    ┌───────────────┐       │
-│  │   Embed     │    │  QDRANT SEARCH  │    │ NEO4J SEARCH  │       │
-│  │   Query     │───▶│  (Vector)       │    │ (Graph)       │       │
-│  └─────────────┘    │                 │    │               │       │
-│                     │ Cosine sim on   │    │ Match entity  │       │
-│                     │ query vector    │    │ "Salman" and  │       │
-│                     │                 │    │ traverse to   │       │
-│                     │ Returns chunks  │    │ related chunks│       │
-│                     │ by semantic     │    │               │       │
-│                     │ similarity      │    │ Returns chunks│       │
-│                     │                 │    │ by graph      │       │
-│                     │                 │    │ relationships │       │
-│                     └────────┬────────┘    └───────┬───────┘       │
-│                              │                     │                │
-│                              ▼                     ▼                │
-│                     ┌─────────────────────────────────────┐        │
-│                     │         MERGE & DEDUPLICATE         │        │
-│                     │                                     │        │
-│                     │  • Combine results from both        │        │
-│                     │  • Remove duplicate chunks          │        │
-│                     │  • Score fusion (RRF or weighted)   │        │
-│                     └─────────────────────────────────────┘        │
-│                              │                                      │
-│                              ▼                                      │
-│                     ┌─────────────────────────────────────┐        │
-│                     │     10 Candidate Chunks              │        │
-│                     │     (ready for re-ranking)          │        │
-│                     └─────────────────────────────────────┘        │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-### Why Hybrid Search?
-
-| Approach | Strengths | Weaknesses |
-|----------|-----------|------------|
-| **Vector Only** | Semantic understanding, handles synonyms | May miss exact matches, entity relationships |
-| **Graph Only** | Precise entity matching, relationships | No semantic similarity, requires entity extraction |
-| **Hybrid** | Best of both worlds | More complex, slightly slower |
+Final order: **C → A → B ≈ D**. Consensus across sources beats a single
+high raw score.
 
 ---
 
 ## Re-ranking
 
-LLM-based re-ranking improves retrieval quality by scoring passage relevance.
-
-### Re-ranking Process
+`internal/service/rerank.go` runs after retrieval:
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         RE-RANKING                                   │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  Query: "What programming languages does Salman know?"              │
-│                                                                      │
-│  Candidate Chunks (from hybrid search):                             │
-│  ┌────────────────────────────────────────────────────────────────┐│
-│  │ [0] "Salman has 5 years of experience..."       (score: 0.82) ││
-│  │ [1] "Skills include Python, Go, JavaScript..." (score: 0.79) ││
-│  │ [2] "The company was founded in 2010..."        (score: 0.75) ││
-│  │ [3] "Salman graduated from Stanford..."         (score: 0.73) ││
-│  │ [4] "Programming languages used: Python..."     (score: 0.71) ││
-│  └────────────────────────────────────────────────────────────────┘│
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │                    LLM RE-RANKER                             │   │
-│  │                                                              │   │
-│  │  Prompt: "Score each passage's relevance to the query       │   │
-│  │          on a scale of 0.0 to 1.0"                          │   │
-│  │                                                              │   │
-│  │  Query: "What programming languages does Salman know?"      │   │
-│  │                                                              │   │
-│  │  [0] "Salman has 5 years of experience..."                  │   │
-│  │  [1] "Skills include Python, Go, JavaScript..."             │   │
-│  │  [2] "The company was founded in 2010..."                   │   │
-│  │  ...                                                         │   │
-│  │                                                              │   │
-│  │  Response: [                                                 │   │
-│  │    {"index": 1, "score": 0.95},  // Most relevant!          │   │
-│  │    {"index": 4, "score": 0.90},                             │   │
-│  │    {"index": 0, "score": 0.60},                             │   │
-│  │    {"index": 3, "score": 0.30},                             │   │
-│  │    {"index": 2, "score": 0.10}   // Not relevant            │   │
-│  │  ]                                                           │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  Re-ranked Chunks (sorted by LLM score):                            │
-│  ┌────────────────────────────────────────────────────────────────┐│
-│  │ [1] "Skills include Python, Go, JavaScript..." (score: 0.95) ││
-│  │ [4] "Programming languages used: Python..."    (score: 0.90) ││
-│  │ [0] "Salman has 5 years of experience..."      (score: 0.60) ││
-│  └────────────────────────────────────────────────────────────────┘│
-│                                                                      │
-│  Chunks [2] and [3] filtered out (score < threshold 0.5)           │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
+Hybrid results (up to 20)
+        │
+        ├── 1. Dedupe near-identical chunks (normalized MD5)
+        ├── 2. Build enriched passage: section + content + questions
+        ├── 3. Score via cross-encoder (fallback: LLM reranker)
+        ├── 4. Composite score + position prior
+        ├── 5. Threshold filter (LLM path only)
+        └── 6. MMR → top 5
 ```
 
-### Why Re-rank?
+### Cross-encoder service
 
-1. **Semantic Precision**: Vector search finds "similar" text, but LLM understands if it actually answers the question
-2. **Cross-Encoder Power**: LLM sees query AND passage together, enabling deeper relevance assessment
-3. **Filtering Noise**: Removes tangentially related but unhelpful chunks
+`reranker/server.py` is a FastAPI service running
+`cross-encoder/ms-marco-MiniLM-L-6-v2` (sentence-transformers). It preloads the
+model at startup and exposes `POST /rerank`:
 
-### Score Fusion
-
-Final chunk score combines original vector score with rerank score:
-
+```json
+{"query": "...", "documents": ["...", "..."]}
+→ {"scores": [8.34, -7.36]}
 ```
-final_score = (vector_score + rerank_score) / 2
+
+The Go client (`internal/service/crossencoder.go`, 120s timeout) applies a
+sigmoid so raw logits become 0..1 probabilities, and falls back to the LLM
+reranker if the service is down.
+
+### Composite score
+
+```text
+composite = clamp01( (0.6*modelScore + 0.3*baseScore + 0.1*sourceWeight) * positionPrior )
 ```
+
+- `modelScore` — cross-encoder probability or LLM relevance (0..1).
+- `baseScore` — the RRF score from retrieval.
+- `sourceWeight` — 1.0 vector, 0.95 keyword, 0.9 graph, 0.85 history.
+- `positionPrior = 1 + clamp(1 - start/(end+1), -0.05, 0.05)` — a gentle boost
+  for earlier-in-document chunks.
+
+### MMR (Maximal Marginal Relevance)
+
+`applyMMR` selects `rerank_top_k` results, balancing relevance vs. diversity:
+
+```text
+mmr = λ * relevance - (1 - λ) * maxSimilarityToSelected      (λ = 0.7)
+```
+
+Example: with candidates A (0.90), B (0.88, 80% similar to A), C (0.85, 20%
+similar), MMR picks A first, then C (diverse) before B.
 
 ---
 
-## Response Generation
+## Chat Pipeline
 
-The final stage streams the LLM response to the user.
-
-### Generation Process
+`internal/service/chat.go` → `StreamChat`:
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                     RESPONSE GENERATION                              │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │                    PROMPT CONSTRUCTION                       │   │
-│  │                                                              │   │
-│  │  System: "You are a professional AI knowledge assistant.    │   │
-│  │          Answer questions based on the provided context."   │   │
-│  │                                                              │   │
-│  │  History: [previous messages in conversation]               │   │
-│  │                                                              │   │
-│  │  Context: "## Retrieved Knowledge                           │   │
-│  │           --- Source 1 (score: 0.95) ---                    │   │
-│  │           Skills include Python, Go, JavaScript...          │   │
-│  │                                                              │   │
-│  │           --- Source 2 (score: 0.90) ---                    │   │
-│  │           Programming languages used: Python, TypeScript... │   │
-│  │                                                              │   │
-│  │           ## User Question                                   │   │
-│  │           What programming languages does Salman know?"     │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │                    LLM STREAMING                             │   │
-│  │                                                              │   │
-│  │  Provider: OpenAI / Claude / Ollama                         │   │
-│  │  Model: gpt-4o-mini / claude-sonnet-4 / llama3.2             │   │
-│  │                                                              │   │
-│  │  Streaming tokens via SSE:                                   │   │
-│  │  "Based" → "on" → "the" → "knowledge" → "base," → ...       │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                                            │
-│         ▼                                                            │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │                    SSE STREAM TO CLIENT                      │   │
-│  │                                                              │   │
-│  │  event: references                                           │   │
-│  │  data: {"references": [{"content": "...", "score": 0.95}]}  │   │
-│  │                                                              │   │
-│  │  event: stream                                               │   │
-│  │  data: {"content": "Based", "done": false}                  │   │
-│  │                                                              │   │
-│  │  event: stream                                               │   │
-│  │  data: {"content": " on the knowledge base,", "done": false}│   │
-│  │                                                              │   │
-│  │  event: stream                                               │   │
-│  │  data: {"content": " Salman knows:", "done": false}         │   │
-│  │                                                              │   │
-│  │  ...                                                         │   │
-│  │                                                              │   │
-│  │  event: complete                                             │   │
-│  │  data: {"done": true}                                       │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
+Load history → Rewrite query → HybridSearch → Add history refs
+     → Rerank → Merge/expand → Filter top-K → Format context
+     → Stream answer (SSE) → Save messages
 ```
 
-### Final Response Example
+### Merge & expand
 
-```
-Based on the knowledge base, Salman knows the following programming languages:
+`mergeAndExpandChunks`:
 
-**Primary Languages:**
-- Python
-- Go
-- JavaScript/TypeScript
-
-**Additional Skills:**
-- SQL
-- Shell scripting
-
-*Sources: Resume document, Skills section*
-```
+1. If a hit is short (< 350 chars), walk `prev_chunk_id` / `next_chunk_id`
+   (radius 2 each side) and join with `concatNoOverlap` (removes overlapping
+   suffix/prefix), capped at 850 chars.
+2. Merge adjacent chunks from the same document when their indexes are
+   consecutive.
 
 ---
 
-## Data Flow Summary
+## Model Settings
 
+`internal/service/settings.go` + `internal/handler/settings.go`:
+
+- `GET /api/v1/settings` returns provider status (configured or not), masked
+  key hints, models, and base URLs — never the raw keys.
+- `PUT /api/v1/settings` stores keys encrypted with **AES-GCM** (key derived
+  from `JWT_SECRET`) and the default provider/model.
+- Chat/research attach per-user clients via context (`llm.WithClients` +
+  `ResolveContext`), falling back to server env keys.
+
+Providers: OpenAI, Anthropic Claude, DeepSeek, Ollama.
+
+---
+
+## Evaluation Harness
+
+`internal/evaldata/golden.json` → `internal/service/eval.go`:
+
+```json
+{
+  "default_kb_ids": [],
+  "queries": [
+    { "query": "What year did Salman do MCA?", "evidence": ["2020", "2022"] }
+  ]
+}
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                    COMPLETE DATA FLOW                                │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                      │
-│  INGESTION:                                                         │
-│  Document → Parse → Chunk → Embed → Store (Qdrant + Neo4j)         │
-│                                                                      │
-│  RETRIEVAL:                                                         │
-│  Query → Embed → Hybrid Search → Re-rank → Top-K Selection         │
-│                                                                      │
-│  GENERATION:                                                        │
-│  Context + Query → LLM → Streaming Response                         │
-│                                                                      │
-└─────────────────────────────────────────────────────────────────────┘
+
+Relevance is binary: a retrieved chunk is relevant if it contains any
+`evidence` substring (normalized: lowercase, punctuation stripped, whitespace
+collapsed).
+
+Metrics per stage (retrieval and after rerank):
+
+```text
+Hit@K        = queries with a relevant chunk in top K / evaluated
+MRR          = mean( 1 / firstRelevantRank )
+Precision@K  = mean( relevant@K / K )
+nDCG@K       = DCG / IDCG
+MAP          = mean average precision
 ```
+
+### Async jobs
+
+- `POST /api/v1/eval/jobs` — start a job (returns `pending` immediately).
+- `GET /api/v1/eval/jobs` — list recent jobs.
+- `GET /api/v1/eval/jobs/:id` — fetch a job.
+
+Jobs run in a goroutine and transition `pending → processing → completed |
+failed`, persisting the report in `eval_jobs`. The UI polls every 6 seconds.
+The CLI remains available via `go run ./cmd/eval`.
 
 ---
 
 ## Configuration Reference
 
 | Parameter | Description | Default |
-|-----------|-------------|---------|
-| `embedding_top_k` | Chunks retrieved from vector search | 10 |
-| `rerank_top_k` | Chunks kept after re-ranking | 5 |
-| `vector_threshold` | Minimum vector similarity score | 0.5 |
-| `rerank_threshold` | Minimum re-rank score | 0.5 |
-| `chunk_size` | Tokens per chunk | 512 |
-| `chunk_overlap` | Overlapping tokens | 50 |
-| `max_rounds` | Conversation history length | 5 |
-| `enable_rewrite` | Query rewriting with history | true |
-| `enable_rerank` | LLM-based re-ranking | true |
+|---|---|---|
+| `chunk_size` | characters per chunk | 512 |
+| `chunk_overlap` | overlapping characters | 50 |
+| `embedding_top_k` | retrieval candidates fed to rerank | 20 |
+| `rerank_top_k` | chunks kept after rerank/MMR | 5 |
+| `vector_threshold` | minimum cosine similarity | 0.3 |
+| `rerank_threshold` | minimum composite score (LLM path) | 0.5 |
+| `max_rounds` | conversation history turns | 5 |
+| `enable_rewrite` | LLM query rewrite | true |
+| `enable_rerank` | reranking enabled | true |
+| `enable_query_expansion` | local query expansion | true |
+| `BATCH_EMBED_SIZE` | embeddings per batch | 5 |
+| `CONCURRENCY_POOL_SIZE` | embedding goroutine pool | 5 |
+| `RERANKER_URL` | cross-encoder endpoint | empty = LLM fallback |
+
+---
+
+## Key Fixes & Upgrades
+
+- Consolidated duplicate schema into embedded, idempotent migrations
+  (`000001`–`000006`).
+- Fixed the `search_vector` sqlx scan bug by selecting explicit chunk columns.
+- Removed unused Redis; dev stack = Postgres + Qdrant + DocReader (+ optional
+  Reranker, Neo4j, MinerU).
+- Provider-agnostic embeddings with auto-detected Ollama dimension.
+- Lazy, retrying DocReader gRPC client with a nil guard.
+- Cross-encoder rerank service with LLM fallback, sigmoid normalization,
+  position prior, candidate dedupe, and over-fetch.
+- Generated questions, linked chunks, and enriched passages (WeKnora-inspired).
+- `websearch_to_tsquery` + percentile keyword normalization.
+- Async, persisted evaluation jobs with MRR / Hit@k / Precision / nDCG / MAP.
