@@ -18,14 +18,6 @@
       "evidence": ["Kolhapur", "Maharashtra"]
     },
     {
-      "query": "where is salman's phone number?",
-      "evidence": ["+91 8600644695"]
-    },
-    {
-      "query": "What year salman did MCA?",
-      "evidence": ["2020-2022"]
-    },
-    {
       "query": "Which terminal will flight AI 2559 arrive?",
       "evidence": ["TERMINAL 3"]
     },

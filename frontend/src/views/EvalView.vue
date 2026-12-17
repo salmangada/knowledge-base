@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { getEvalReport, runUploadedEval } from '../api/eval'
-import type { EvalReport, EvalDataset } from '../api/eval'
+import type { EvalReport, EvalDataset, EvalQueryResult } from '../api/eval'
 import { useDocumentStore } from '../stores/documents'
 import KBSelector from '../components/KBSelector.vue'
 import BaseCard from '../components/ui/BaseCard.vue'
@@ -61,6 +61,15 @@ onMounted(async () => {
 function pct(value: number) {
   return `${Math.round(value * 100)}%`
 }
+
+function rankLabel(r: EvalQueryResult) {
+  if (r.error) return 'Skipped'
+  if (!r.relevant) return 'Miss'
+  if (r.reranked_first_relevant_rank) {
+    return `Rank ${r.first_relevant_rank} → ${r.reranked_first_relevant_rank}`
+  }
+  return `Rank ${r.first_relevant_rank} → Miss`
+}
 </script>
 
 <template>
@@ -113,28 +122,53 @@ function pct(value: number) {
     </div>
 
     <template v-else-if="report">
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
-        <BaseCard class="p-4">
-          <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">MRR</div>
-          <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.mrr.toFixed(3) }}</div>
-        </BaseCard>
-        <BaseCard class="p-4">
-          <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@1</div>
-          <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.hit_at_1 }}/{{ report.evaluated }}</div>
-        </BaseCard>
-        <BaseCard class="p-4">
-          <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@5</div>
-          <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.hit_at_5 }}/{{ report.evaluated }}</div>
-        </BaseCard>
-        <BaseCard class="p-4">
-          <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Precision@5</div>
-          <div class="text-2xl font-semibold text-gray-900 mt-1">{{ pct(report.precision_at_5) }}</div>
-        </BaseCard>
+      <div class="mb-8">
+        <h3 class="text-sm font-semibold text-gray-700 mb-3">Retrieval (pre-rerank)</h3>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
+          <BaseCard class="p-4">
+            <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">MRR</div>
+            <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.retrieval.mrr.toFixed(3) }}</div>
+          </BaseCard>
+          <BaseCard class="p-4">
+            <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@1</div>
+            <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.retrieval.hit_at_1 }}/{{ report.retrieval.evaluated }}</div>
+          </BaseCard>
+          <BaseCard class="p-4">
+            <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@5</div>
+            <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.retrieval.hit_at_5 }}/{{ report.retrieval.evaluated }}</div>
+          </BaseCard>
+          <BaseCard class="p-4">
+            <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Precision@5</div>
+            <div class="text-2xl font-semibold text-gray-900 mt-1">{{ pct(report.retrieval.precision_at_5) }}</div>
+          </BaseCard>
+        </div>
+      </div>
+
+      <div v-if="report.reranked" class="mb-8">
+        <h3 class="text-sm font-semibold text-gray-700 mb-3">After reranking</h3>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
+          <BaseCard class="p-4">
+            <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">MRR</div>
+            <div class="text-2xl font-semibold text-primary-700 mt-1">{{ report.reranked.mrr.toFixed(3) }}</div>
+          </BaseCard>
+          <BaseCard class="p-4">
+            <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@1</div>
+            <div class="text-2xl font-semibold text-primary-700 mt-1">{{ report.reranked.hit_at_1 }}/{{ report.reranked.evaluated }}</div>
+          </BaseCard>
+          <BaseCard class="p-4">
+            <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@5</div>
+            <div class="text-2xl font-semibold text-primary-700 mt-1">{{ report.reranked.hit_at_5 }}/{{ report.reranked.evaluated }}</div>
+          </BaseCard>
+          <BaseCard class="p-4">
+            <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Precision@5</div>
+            <div class="text-2xl font-semibold text-primary-700 mt-1">{{ pct(report.reranked.precision_at_5) }}</div>
+          </BaseCard>
+        </div>
       </div>
 
       <BaseCard class="overflow-hidden">
         <div class="px-5 py-3 border-b border-border bg-surface-secondary text-xs font-semibold text-gray-500 uppercase tracking-wider">
-          Queries ({{ report.evaluated }} evaluated · {{ report.skipped }} skipped)
+          Queries ({{ report.retrieval.evaluated }} evaluated · {{ report.skipped }} skipped)
         </div>
         <div class="divide-y divide-border">
           <div v-for="(r, i) in report.results" :key="i" class="px-5 py-4">
@@ -147,7 +181,7 @@ function pct(value: number) {
                 </div>
               </div>
               <BaseBadge :tone="r.error ? 'neutral' : r.relevant ? 'success' : 'danger'">
-                {{ r.error ? 'Skipped' : r.relevant ? `Rank ${r.first_relevant_rank}` : 'Miss' }}
+                {{ rankLabel(r) }}
               </BaseBadge>
             </div>
             <div v-if="r.preview?.length" class="mt-3 space-y-1.5">

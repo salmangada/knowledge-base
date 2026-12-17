@@ -14,12 +14,13 @@ import (
 )
 
 type RerankService struct {
-	llmClients map[llm.Provider]llm.Client
-	config     *config.Config
+	llmClients   map[llm.Provider]llm.Client
+	crossEncoder *CrossEncoderClient
+	config       *config.Config
 }
 
-func NewRerankService(clients map[llm.Provider]llm.Client, cfg *config.Config) *RerankService {
-	return &RerankService{llmClients: clients, config: cfg}
+func NewRerankService(clients map[llm.Provider]llm.Client, crossEncoder *CrossEncoderClient, cfg *config.Config) *RerankService {
+	return &RerankService{llmClients: clients, crossEncoder: crossEncoder, config: cfg}
 }
 
 type RerankResult struct {
@@ -32,35 +33,61 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 		return results, nil
 	}
 
-	client := llm.ResolveContext(ctx, r.llmClients, "")
-	if client == nil {
-		log.Println("Rerank skipped: no LLM client available")
-		return results, nil
-	}
-
-	// Build passages list
-	var passagesBuilder strings.Builder
+	// Build truncated passages used by both reranking strategies.
+	documents := make([]string, len(results))
 	for i, sr := range results {
-		passagesBuilder.WriteString(fmt.Sprintf("[%d] %s\n\n", i, truncate(sr.Content, 500)))
+		documents[i] = truncate(sr.Content, 500)
 	}
 
-	prompt := r.config.Prompts.Rerank
-	prompt = strings.Replace(prompt, "{{.Query}}", query, 1)
-	prompt = strings.Replace(prompt, "{{range $i, $p := .Passages}}\n[{{$i}}] {{$p}}\n{{end}}", passagesBuilder.String(), 1)
-
-	resp, err := client.Chat(ctx, []llm.Message{
-		{Role: "user", Content: prompt},
-	}, llm.Options{Temperature: 0.0, MaxTokens: 1024})
-	if err != nil {
-		log.Printf("Rerank LLM call failed, returning original order: %v", err)
-		return results, nil
+	// Stage 1: cross-encoder reranking when the local service is available.
+	var rerankResults []RerankResult
+	fromCrossEncoder := false
+	if r.crossEncoder != nil {
+		scores, err := r.crossEncoder.Rerank(ctx, query, documents)
+		if err == nil && len(scores) == len(documents) {
+			for i, score := range scores {
+				rerankResults = append(rerankResults, RerankResult{Index: i, Score: score})
+			}
+			sort.Slice(rerankResults, func(i, j int) bool {
+				return rerankResults[i].Score > rerankResults[j].Score
+			})
+			fromCrossEncoder = true
+			log.Println("Rerank: using cross-encoder scores")
+		} else {
+			log.Printf("Cross-encoder rerank unavailable (%v); falling back to LLM", err)
+		}
 	}
 
-	// Parse JSON response
-	rerankResults := parseRerankResponse(resp)
+	// Stage 2: LLM reranking fallback.
 	if len(rerankResults) == 0 {
-		log.Println("Rerank returned no results, using original order")
-		return results, nil
+		client := llm.ResolveContext(ctx, r.llmClients, "")
+		if client == nil {
+			log.Println("Rerank skipped: no LLM client available")
+			return results, nil
+		}
+
+		var passagesBuilder strings.Builder
+		for i, doc := range documents {
+			passagesBuilder.WriteString(fmt.Sprintf("[%d] %s\n\n", i, doc))
+		}
+
+		prompt := r.config.Prompts.Rerank
+		prompt = strings.Replace(prompt, "{{.Query}}", query, 1)
+		prompt = strings.Replace(prompt, "{{range $i, $p := .Passages}}\n[{{$i}}] {{$p}}\n{{end}}", passagesBuilder.String(), 1)
+
+		resp, err := client.Chat(ctx, []llm.Message{
+			{Role: "user", Content: prompt},
+		}, llm.Options{Temperature: 0.0, MaxTokens: 1024})
+		if err != nil {
+			log.Printf("Rerank LLM call failed, returning original order: %v", err)
+			return results, nil
+		}
+
+		rerankResults = parseRerankResponse(resp)
+		if len(rerankResults) == 0 {
+			log.Println("Rerank returned no results, using original order")
+			return results, nil
+		}
 	}
 
 	// Apply composite scoring: 60% rerank + 30% original + 10% source weight
@@ -84,14 +111,17 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 
 			// Composite score
 			composite := 0.6*rr.Score + 0.3*result.OriginalScore + 0.1*sourceWeight
-			if composite >= threshold {
+			// Cross-encoders return calibrated 0..1 scores, so keep every
+			// candidate and let MMR choose the top-K. The absolute threshold
+			// is only meaningful for the LLM fallback.
+			if fromCrossEncoder || composite >= threshold {
 				result.Score = composite
 				reranked = append(reranked, result)
 			}
 		}
 	}
 
-	if len(reranked) == 0 {
+	if !fromCrossEncoder && len(reranked) == 0 {
 		// Threshold degradation: lower threshold and retry
 		degraded := threshold * 0.7
 		if degraded < 0.3 {
@@ -122,7 +152,7 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 	if topK <= 0 {
 		topK = 5
 	}
-	reranked = applyMMR(reranked, topK, 0.7)
+	reranked = applyMMR(reranked, topK, 0.9)
 
 	log.Printf("Rerank: %d -> %d results (after composite + MMR)", len(results), len(reranked))
 	return reranked, nil

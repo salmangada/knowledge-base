@@ -13,10 +13,11 @@ import (
 type EvalHandler struct {
 	searchSvc *service.SearchService
 	kbRepo    repository.KnowledgeBaseRepository
+	rerankSvc *service.RerankService
 }
 
-func NewEvalHandler(searchSvc *service.SearchService, kbRepo repository.KnowledgeBaseRepository) *EvalHandler {
-	return &EvalHandler{searchSvc: searchSvc, kbRepo: kbRepo}
+func NewEvalHandler(searchSvc *service.SearchService, kbRepo repository.KnowledgeBaseRepository, rerankSvc *service.RerankService) *EvalHandler {
+	return &EvalHandler{searchSvc: searchSvc, kbRepo: kbRepo, rerankSvc: rerankSvc}
 }
 
 func (h *EvalHandler) Run(c *gin.Context) {
@@ -49,7 +50,7 @@ func (h *EvalHandler) runAndRespond(c *gin.Context, dataset evaldata.Dataset) {
 		fallbackKBIDs, _ = h.kbRepo.ListAllIDs(c.Request.Context())
 	}
 
-	report, err := service.RunEval(c.Request.Context(), h.searchSvc, dataset, 5, fallbackKBIDs)
+	report, err := service.RunEval(c.Request.Context(), h.searchSvc, h.rerankSvc, dataset, 5, fallbackKBIDs)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

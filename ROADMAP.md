@@ -81,9 +81,11 @@ Learning: why unnormalized score mixing is fragile, and how RRF fixes it.
 
 ## Phase 4 — Reranking upgrade
 
+Status: Cross-encoder reranker implemented with LLM fallback.
+
 Tasks:
 
-- Add a local cross-encoder reranker (e.g. `bge-reranker-base`) with LLM fallback.
+- ~~Add a local cross-encoder reranker (e.g. `bge-reranker-base`) with LLM fallback.~~
 - Two-stage retrieval: over-fetch candidates, then rerank.
 - Tune MMR lambda from eval results.
 

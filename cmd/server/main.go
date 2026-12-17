@@ -125,7 +125,13 @@ func main() {
 	}
 
 	searchSvc := service.NewSearchService(embeddingSvc, qdrantStore, neo4jStore, chunkRepo, resumeProfileRepo, cfg)
-	rerankSvc := service.NewRerankService(llmClients, cfg)
+	crossEncoder := service.NewCrossEncoderClient(cfg.Reranker.URL)
+	if crossEncoder != nil {
+		log.Printf("Cross-encoder reranker enabled: %s", cfg.Reranker.URL)
+	} else {
+		log.Println("Cross-encoder reranker disabled (RERANKER_URL is empty)")
+	}
+	rerankSvc := service.NewRerankService(llmClients, crossEncoder, cfg)
 	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, resumeProfileRepo, docReaderClient, embeddingSvc, qdrantStore, neo4jStore, defaultLLM, cfg)
 	chatSvc := service.NewChatService(searchSvc, rerankSvc, llmClients, messageRepo, sessionRepo, chunkRepo, kbRepo, resumeProfileRepo, cfg)
 	settingsSvc := service.NewSettingsService(userSettingsRepo, cfg)
@@ -140,7 +146,7 @@ func main() {
 	searchHandler := handler.NewSearchHandler(searchSvc)
 	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo, resumeProfileRepo)
 	settingsHandler := handler.NewSettingsHandler(settingsSvc)
-	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo)
+	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo, rerankSvc)
 
 	// 10. Initialize research feature (optional - requires search API key)
 	var researchHandler *handler.ResearchHandler

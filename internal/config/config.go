@@ -17,6 +17,7 @@ type Config struct {
 	Qdrant        QdrantConfig
 	Neo4j         Neo4jConfig
 	DocReader     DocReaderConfig
+	Reranker      RerankerConfig
 	LLM           LLMConfig
 	Ollama        OllamaConfig
 	DeepSeek      DeepSeekConfig
@@ -91,6 +92,10 @@ type Neo4jConfig struct {
 
 type DocReaderConfig struct {
 	Addr string
+}
+
+type RerankerConfig struct {
+	URL string
 }
 
 type LLMConfig struct {
@@ -173,6 +178,10 @@ func Load() (*Config, error) {
 
 	cfg.DocReader = DocReaderConfig{
 		Addr: getEnv("DOCREADER_ADDR", "localhost:50051"),
+	}
+
+	cfg.Reranker = RerankerConfig{
+		URL: getEnv("RERANKER_URL", ""),
 	}
 
 	cfg.LLM = LLMConfig{
