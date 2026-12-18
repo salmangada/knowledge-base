@@ -66,6 +66,8 @@ type ResearchConfig struct {
 	SearchProvider string
 	TavilyAPIKey   string
 	SerpAPIKey     string
+	BraveAPIKey    string
+	SearXNGURL     string
 	MaxResults     int
 }
 
@@ -232,6 +234,8 @@ func Load() (*Config, error) {
 		SearchProvider: getEnv("RESEARCH_SEARCH_PROVIDER", "tavily"),
 		TavilyAPIKey:   getEnv("TAVILY_API_KEY", ""),
 		SerpAPIKey:     getEnv("SERPAPI_KEY", ""),
+		BraveAPIKey:    getEnv("BRAVE_API_KEY", ""),
+		SearXNGURL:     getEnv("SEARXNG_URL", ""),
 		MaxResults:     getEnvInt("RESEARCH_MAX_RESULTS", 5),
 	}
 

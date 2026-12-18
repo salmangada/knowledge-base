@@ -1,4 +1,5 @@
 import type { SSEEvent } from '../types'
+import api from './client'
 
 export interface ResearchRequest {
   query: string
@@ -122,4 +123,9 @@ export const streamResearch = (
     })
 
   return controller
+}
+
+export const listSearchProviders = async (): Promise<{ id: string; name: string }[]> => {
+  const { data } = await api.get<{ providers: { id: string; name: string }[] }>('/research/providers')
+  return data.providers ?? []
 }

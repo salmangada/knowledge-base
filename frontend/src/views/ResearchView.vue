@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useResearchStore } from '../stores/research'
 import ChatWorkspace from '../components/chat/ChatWorkspace.vue'
+import { listSearchProviders } from '../api/research'
 import PillDropdown, { type PillOption } from '../components/chat/PillDropdown.vue'
 
 const store = useResearchStore()
@@ -10,11 +11,23 @@ const provider = ref('')
 const model = ref('')
 const searchProvider = ref('')
 
-const searchProviders: PillOption[] = [
+const engines = ref<{ id: string; name: string }[]>([])
+const enginesLoaded = ref(false)
+
+const searchProviders = computed<PillOption[]>(() => [
   { value: '', label: 'Auto', description: 'Server default search engine' },
-  { value: 'tavily', label: 'Tavily', description: 'AI-optimised web search' },
-  { value: 'serpapi', label: 'SerpAPI', description: 'Google results' },
-]
+  ...engines.value.map((e) => ({ value: e.id, label: e.name })),
+])
+
+onMounted(async () => {
+  try {
+    engines.value = await listSearchProviders()
+  } catch {
+    engines.value = []
+  } finally {
+    enginesLoaded.value = true
+  }
+})
 
 const suggestions = [
   { icon: '⚡', text: 'What changed in the latest stable Go release?' },
@@ -27,9 +40,10 @@ function send(text: string) {
   store.send(text, { provider: provider.value, model: model.value, searchProvider: searchProvider.value })
 }
 
-const blockedReason = computed(() =>
-  store.busy && !store.streaming ? 'Another research thread is still running…' : undefined
-)
+const blockedReason = computed(() => {
+  if (enginesLoaded.value && engines.value.length === 0) return "Web search isn't configured on this server"
+  return store.busy && !store.streaming ? 'Another research thread is still running…' : undefined
+})
 </script>
 
 <template>

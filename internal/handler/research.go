@@ -7,15 +7,17 @@ import (
 	"github.com/salman/knowledge-base/internal/event"
 	"github.com/salman/knowledge-base/internal/service"
 	"github.com/salman/knowledge-base/internal/service/llm"
+	"github.com/salman/knowledge-base/internal/service/websearch"
 )
 
 type ResearchHandler struct {
 	researchSvc *service.ResearchService
 	settingsSvc *service.SettingsService
+	registry    *websearch.Registry
 }
 
-func NewResearchHandler(researchSvc *service.ResearchService, settingsSvc *service.SettingsService) *ResearchHandler {
-	return &ResearchHandler{researchSvc: researchSvc, settingsSvc: settingsSvc}
+func NewResearchHandler(researchSvc *service.ResearchService, settingsSvc *service.SettingsService, registry *websearch.Registry) *ResearchHandler {
+	return &ResearchHandler{researchSvc: researchSvc, settingsSvc: settingsSvc, registry: registry}
 }
 
 type researchChatRequest struct {
@@ -26,7 +28,20 @@ type researchChatRequest struct {
 	History        []llm.Message `json:"history,omitempty"`
 }
 
+// Providers lists the configured web search engines (public endpoint).
+func (h *ResearchHandler) Providers(c *gin.Context) {
+	list := h.registry.List()
+	if list == nil {
+		list = []websearch.ProviderInfo{}
+	}
+	c.JSON(http.StatusOK, gin.H{"providers": list})
+}
+
 func (h *ResearchHandler) Chat(c *gin.Context) {
+	if h.registry.Empty() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Web search isn't configured on this server"})
+		return
+	}
 	var req researchChatRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

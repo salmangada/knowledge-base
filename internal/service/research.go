@@ -13,23 +13,20 @@ import (
 )
 
 type ResearchService struct {
-	searchers       map[string]websearch.Searcher
-	defaultProvider string
-	llmClients      map[llm.Provider]llm.Client
-	config          *config.Config
+	registry   *websearch.Registry
+	llmClients map[llm.Provider]llm.Client
+	config     *config.Config
 }
 
 func NewResearchService(
-	searchers map[string]websearch.Searcher,
-	defaultProvider string,
+	registry *websearch.Registry,
 	llmClients map[llm.Provider]llm.Client,
 	cfg *config.Config,
 ) *ResearchService {
 	return &ResearchService{
-		searchers:       searchers,
-		defaultProvider: defaultProvider,
-		llmClients:      llmClients,
-		config:          cfg,
+		registry:   registry,
+		llmClients: llmClients,
+		config:     cfg,
 	}
 }
 
@@ -79,12 +76,12 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 	}
 
 	// Stage 2: Web search
-	searcher := s.resolveSearcher(req.SearchProvider)
+	searcher := s.registry.Get(req.SearchProvider)
 	if searcher == nil {
 		return fmt.Errorf("no web search provider available")
 	}
 	emitThinking(ctx, eventBus, fmt.Sprintf("Searching the web for “%s”", truncate(pCtx.searchQuery, 80)))
-	results, err := searcher.Search(ctx, pCtx.searchQuery, s.config.Research.MaxResults)
+	results, err := searcher.Search(ctx, pCtx.searchQuery, websearch.Options{MaxResults: s.config.Research.MaxResults})
 	if err != nil {
 		log.Printf("Web search failed: %v", err)
 		return fmt.Errorf("web search: %w", err)
@@ -119,21 +116,6 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 		return fmt.Errorf("generate: %w", err)
 	}
 
-	return nil
-}
-
-func (s *ResearchService) resolveSearcher(provider string) websearch.Searcher {
-	if provider != "" {
-		if searcher, ok := s.searchers[provider]; ok {
-			return searcher
-		}
-	}
-	if searcher, ok := s.searchers[s.defaultProvider]; ok {
-		return searcher
-	}
-	for _, searcher := range s.searchers {
-		return searcher
-	}
 	return nil
 }
 

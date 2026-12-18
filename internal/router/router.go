@@ -34,12 +34,11 @@ func NewRouter(
 	r.POST("/api/v1/auth/login", authHandler.Login)
 
 	// Public research routes (optional auth for user context)
-	if researchHandler != nil {
-		research := r.Group("/api/v1/research")
-		research.Use(middleware.OptionalAuthMiddleware(jwtSecret))
-		{
-			research.POST("/chat", researchHandler.Chat)
-		}
+	research := r.Group("/api/v1/research")
+	research.Use(middleware.OptionalAuthMiddleware(jwtSecret))
+	{
+		research.GET("/providers", researchHandler.Providers)
+		research.POST("/chat", researchHandler.Chat)
 	}
 
 	// Protected routes

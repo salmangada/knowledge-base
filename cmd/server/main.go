@@ -149,18 +149,15 @@ func main() {
 	settingsHandler := handler.NewSettingsHandler(settingsSvc)
 	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo, rerankSvc, evalJobRepo)
 
-	// 10. Initialize research feature (optional - requires search API key)
-	var researchHandler *handler.ResearchHandler
-	if cfg.Research.TavilyAPIKey != "" || cfg.Research.SerpAPIKey != "" {
-		searchers := websearch.AvailableSearchers(cfg.Research)
-		if len(searchers) == 0 {
-			log.Println("Warning: Research feature disabled: no web search API key configured")
-		} else {
-			researchSvc := service.NewResearchService(searchers, cfg.Research.SearchProvider, llmClients, cfg)
-			researchHandler = handler.NewResearchHandler(researchSvc, settingsSvc)
-			log.Printf("Research chat enabled (provider: %s)", cfg.Research.SearchProvider)
-		}
+	// 10. Initialize research feature (routes are always on; web search is optional)
+	registry := websearch.NewRegistry(cfg.Research)
+	if registry.Empty() {
+		log.Println("Web search not configured")
+	} else {
+		log.Printf("Web search providers: %v", registry.List())
 	}
+	researchSvc := service.NewResearchService(registry, llmClients, cfg)
+	researchHandler := handler.NewResearchHandler(researchSvc, settingsSvc, registry)
 
 	// 11. Setup router
 	r := router.NewRouter(
