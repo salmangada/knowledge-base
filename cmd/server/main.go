@@ -19,8 +19,10 @@ import (
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/router"
 	"github.com/salman/knowledge-base/internal/service"
+	"github.com/salman/knowledge-base/internal/service/deepresearch"
 	"github.com/salman/knowledge-base/internal/service/llm"
 	"github.com/salman/knowledge-base/internal/service/websearch"
+	"github.com/salman/knowledge-base/internal/service/websearch/fetch"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
@@ -111,6 +113,7 @@ func main() {
 	resumeProfileRepo := repository.NewResumeProfileRepository(db)
 	userSettingsRepo := repository.NewUserSettingsRepository(db)
 	evalJobRepo := repository.NewEvalJobRepository(db)
+	researchReportRepo := repository.NewResearchReportRepository(db)
 
 	// 8. Initialize services
 	// Get a default LLM client for non-chat uses (entity extraction, reranking)
@@ -159,6 +162,19 @@ func main() {
 	researchSvc := service.NewResearchService(registry, llmClients, cfg)
 	researchHandler := handler.NewResearchHandler(researchSvc, settingsSvc, registry)
 
+	pipeline := &deepresearch.Pipeline{
+		KB:         deepresearch.NewKBSearcher(searchSvc, docRepo, kbRepo),
+		Ranker:     deepresearch.NewRanker(crossEncoder), // typed-nil is safe: falls back to BM25
+		Fetcher:    fetch.New(fetch.Options{}),
+		Prompts:    cfg.Prompts,
+		Limits:     cfg.DeepResearch,
+		RetryDelay: 2 * time.Second,
+		Now:        time.Now,
+	}
+	drRunner := deepresearch.NewRunner(researchReportRepo, pipeline, cfg.DeepResearch)
+	drService := deepresearch.NewService(researchReportRepo, drRunner, registry, settingsSvc, kbRepo, cfg.DeepResearch)
+	deepResearchHandler := handler.NewDeepResearchHandler(drService, settingsSvc)
+
 	// 11. Setup router
 	r := router.NewRouter(
 		cfg.JWT.Secret,
@@ -170,10 +186,15 @@ func main() {
 		researchHandler,
 		settingsHandler,
 		evalHandler,
+		deepResearchHandler,
 	)
 
 	// 12. Create upload directory
 	os.MkdirAll(cfg.Storage.UploadDir, 0755)
+
+	if err := drRunner.RecoverOnStartup(context.Background()); err != nil {
+		log.Printf("Warning: deep research recovery failed: %v", err)
+	}
 
 	// 13. Start server with graceful shutdown
 	srv := &http.Server{

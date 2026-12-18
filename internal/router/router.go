@@ -18,6 +18,7 @@ func NewRouter(
 	researchHandler *handler.ResearchHandler,
 	settingsHandler *handler.SettingsHandler,
 	evalHandler *handler.EvalHandler,
+	deepResearchHandler *handler.DeepResearchHandler,
 ) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -83,6 +84,18 @@ func NewRouter(
 		// Settings
 		api.GET("/settings", settingsHandler.Get)
 		api.PUT("/settings", settingsHandler.Update)
+
+		// Deep research reports
+		dr := api.Group("/research/reports")
+		{
+			dr.POST("", deepResearchHandler.Create)
+			dr.GET("", deepResearchHandler.List)
+			dr.GET("/:id", deepResearchHandler.Get)
+			dr.GET("/:id/events", deepResearchHandler.Events)
+			dr.POST("/:id/cancel", deepResearchHandler.Cancel)
+			dr.DELETE("/:id", deepResearchHandler.Delete)
+			dr.GET("/:id/download", deepResearchHandler.Download)
+		}
 
 		// Eval
 		api.GET("/eval", evalHandler.Run)

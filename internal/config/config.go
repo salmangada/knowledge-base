@@ -25,6 +25,31 @@ type Config struct {
 	Storage       StorageConfig
 	Embedding     EmbeddingConfig
 	Research      ResearchConfig
+	DeepResearch  DeepResearchConfig `mapstructure:"deep_research"`
+}
+
+type DeepResearchPreset struct {
+	Sections           int `mapstructure:"sections"`
+	QueriesPerSection  int `mapstructure:"queries_per_section"`
+	WebResultsPerQuery int `mapstructure:"web_results_per_query"`
+	KBResultsPerQuery  int `mapstructure:"kb_results_per_query"`
+	PagesPerSection    int `mapstructure:"pages_per_section"`
+	PassagesPerSection int `mapstructure:"passages_per_section"`
+	GapQueries         int `mapstructure:"gap_queries"`
+	WordsPerSection    int `mapstructure:"words_per_section"`
+}
+
+type DeepResearchConfig struct {
+	Presets               map[string]DeepResearchPreset `mapstructure:"presets"`
+	MaxConcurrentRuns     int                           `mapstructure:"max_concurrent_runs"`
+	RunTimeout            time.Duration                 `mapstructure:"run_timeout"`
+	MaxLLMCalls           int                           `mapstructure:"max_llm_calls"`
+	MaxWebSearches        int                           `mapstructure:"max_web_searches"`
+	MaxKBSearches         int                           `mapstructure:"max_kb_searches"`
+	MaxPages              int                           `mapstructure:"max_pages"`
+	MaxConcurrentSections int                           `mapstructure:"max_concurrent_sections"`
+	MaxConcurrentFetches  int                           `mapstructure:"max_concurrent_fetches"`
+	OllamaNumCtx          int                           `mapstructure:"ollama_num_ctx"`
 }
 
 type ServerConfig struct {
@@ -60,6 +85,11 @@ type PromptsConfig struct {
 	ResumeContextTemplate string `mapstructure:"resume_context_template"`
 	ResearchSystem        string `mapstructure:"research_system"`
 	ResearchContext       string `mapstructure:"research_context"`
+	DRPlan                string `mapstructure:"dr_plan"`
+	DRNotes               string `mapstructure:"dr_notes"`
+	DRGap                 string `mapstructure:"dr_gap"`
+	DRSection             string `mapstructure:"dr_section"`
+	DRAssemble            string `mapstructure:"dr_assemble"`
 }
 
 type ResearchConfig struct {

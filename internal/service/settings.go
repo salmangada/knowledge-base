@@ -22,6 +22,7 @@ var knownProviders = []string{"openai", "claude", "deepseek", "ollama"}
 type ProviderView struct {
 	Configured bool   `json:"configured"`
 	HasUserKey bool   `json:"has_user_key"`
+	Personal   bool   `json:"personal"`
 	Model      string `json:"model"`
 	BaseURL    string `json:"base_url"`
 	KeyHint    string `json:"key_hint"`
@@ -180,6 +181,34 @@ func (s *SettingsService) WithClients(ctx context.Context, userID string) (conte
 	return llm.WithClients(ctx, overrides), nil
 }
 
+// isPersonalProvider reports whether the user brought their own credentials: a
+// saved API key, or for ollama a saved base URL that differs from the server's
+// own Ollama (the server's Ollama does not count as personal).
+func (s *SettingsService) isPersonalProvider(name string, p models.ProviderSettings) bool {
+	if name == "ollama" {
+		norm := func(u string) string { return strings.TrimRight(strings.TrimSpace(u), "/") }
+		user := norm(p.BaseURL)
+		return user != "" && user != norm(s.cfg.Ollama.BaseURL)
+	}
+	return p.APIKey != ""
+}
+
+// PersonalProviders lists the providers for which the user saved their own key
+// (or, for ollama, their own base URL). It does not decrypt anything.
+func (s *SettingsService) PersonalProviders(ctx context.Context, userID string) ([]string, error) {
+	settings, err := s.repo.GetByUserID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, name := range knownProviders {
+		if s.isPersonalProvider(name, settings.Providers[name]) {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
+
 func (s *SettingsService) providerView(name string, settings *models.UserSettings) ProviderView {
 	user := settings.Providers[name]
 
@@ -193,6 +222,8 @@ func (s *SettingsService) providerView(name string, settings *models.UserSetting
 		userKey, _ = s.decrypt(user.APIKey)
 		view.HasUserKey = true
 	}
+
+	view.Personal = s.isPersonalProvider(name, user)
 
 	envKey := s.envKey(name)
 	effectiveKey := firstNonEmpty(userKey, envKey)

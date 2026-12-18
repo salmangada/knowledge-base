@@ -3,6 +3,7 @@ import api from './client'
 export interface ProviderSettingsView {
   configured: boolean
   has_user_key: boolean
+  personal: boolean
   model: string
   base_url: string
   key_hint: string

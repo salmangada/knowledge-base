@@ -45,6 +45,7 @@ type ollamaChatMessage struct {
 type ollamaChatOptions struct {
 	Temperature float64 `json:"temperature,omitempty"`
 	NumPredict  int     `json:"num_predict,omitempty"`
+	NumCtx      int     `json:"num_ctx,omitempty"`
 }
 
 type ollamaChatResponse struct {
@@ -72,10 +73,11 @@ func (c *OllamaClient) Chat(ctx context.Context, messages []Message, opts Option
 		Stream:   false,
 	}
 
-	if opts.Temperature > 0 || opts.MaxTokens > 0 {
+	if opts.Temperature > 0 || opts.MaxTokens > 0 || opts.NumCtx > 0 {
 		reqBody.Options = &ollamaChatOptions{
 			Temperature: opts.Temperature,
 			NumPredict:  opts.MaxTokens,
+			NumCtx:      opts.NumCtx,
 		}
 	}
 
@@ -129,10 +131,11 @@ func (c *OllamaClient) ChatStream(ctx context.Context, messages []Message, opts 
 		Stream:   true,
 	}
 
-	if opts.Temperature > 0 || opts.MaxTokens > 0 {
+	if opts.Temperature > 0 || opts.MaxTokens > 0 || opts.NumCtx > 0 {
 		reqBody.Options = &ollamaChatOptions{
 			Temperature: opts.Temperature,
 			NumPredict:  opts.MaxTokens,
+			NumCtx:      opts.NumCtx,
 		}
 	}
 
