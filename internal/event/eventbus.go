@@ -31,10 +31,14 @@ type ReferenceData struct {
 }
 
 type ReferenceItem struct {
-	Content    string  `json:"content"`
-	DocumentID string  `json:"document_id"`
-	ChunkID    string  `json:"chunk_id"`
-	Score      float64 `json:"score"`
+	Content         string  `json:"content"`
+	DocumentID      string  `json:"document_id"`
+	DocumentTitle   string  `json:"document_title,omitempty"`
+	KnowledgeBaseID string  `json:"knowledge_base_id,omitempty"`
+	ChunkID         string  `json:"chunk_id"`
+	ChunkIndex      int     `json:"chunk_index"`
+	MatchType       string  `json:"match_type,omitempty"`
+	Score           float64 `json:"score"`
 }
 
 type ErrorData struct {

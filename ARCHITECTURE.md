@@ -27,8 +27,8 @@ Knowledge Base system, accurate to the current implementation.
 ```
                           ┌──────────────────────────────────┐
                           │          Browser (Vue 3)          │
-                          │  Documents / Chat / Search / Eval │
-                          │  Settings / Research              │
+                          │   Documents / Chat / Research     │
+                          │   Eval / Settings                 │
                           └────────────────┬─────────────────┘
                                            │ REST + SSE
                                            ▼
@@ -459,6 +459,35 @@ Load history → Rewrite query → HybridSearch → Add history refs
      → Rerank → Merge/expand → Filter top-K → Format context
      → Stream answer (SSE) → Save messages
 ```
+
+### Streamed events
+
+`POST /api/v1/chat/:session_id` streams Server-Sent Events. Each event is
+`{"type": ..., "data": ...}`:
+
+| Type | Data | When |
+|---|---|---|
+| `thinking` | `{content}` — a stage label | "Understanding your question", "Searching your knowledge base", "Ranking N passages", "Writing the answer" |
+| `references` | `{references: [...]}` — chunk text, `document_title`, `chunk_index`, `match_type`, `score` | Once, before the answer |
+| `stream` | `{content}` — answer tokens | Repeatedly |
+| `complete` / `error` | — / `{message}` | Once, at the end |
+
+The research endpoint (`POST /api/v1/research/chat`) uses the same format, with
+`web_sources` in place of `references`. It also accepts an optional `history`
+(the earlier turns of the thread, capped at 8 messages); when present, the
+follow-up question is rewritten into a standalone search query first.
+
+### Answer format
+
+The system prompts ask the model for scannable markdown (headings, lists,
+bold key terms, tables, fenced code), inline `[n]` citations that match the
+source numbers in the context, and a trailing `:::followups` block of 2–3
+suggested next questions. The UI renders citations as hoverable chips and the
+follow-ups as clickable suggestions; `StripFollowups` removes that block before
+an answer is reused as conversation history.
+
+Research threads are stored in the browser (`localStorage`, per user), since
+the research endpoint also serves signed-out users.
 
 ### Merge & expand
 

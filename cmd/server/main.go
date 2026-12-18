@@ -134,7 +134,7 @@ func main() {
 	}
 	rerankSvc := service.NewRerankService(llmClients, crossEncoder, cfg)
 	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, resumeProfileRepo, docReaderClient, embeddingSvc, qdrantStore, neo4jStore, defaultLLM, cfg)
-	chatSvc := service.NewChatService(searchSvc, rerankSvc, llmClients, messageRepo, sessionRepo, chunkRepo, kbRepo, resumeProfileRepo, cfg)
+	chatSvc := service.NewChatService(searchSvc, rerankSvc, llmClients, messageRepo, sessionRepo, chunkRepo, docRepo, kbRepo, resumeProfileRepo, cfg)
 	settingsSvc := service.NewSettingsService(userSettingsRepo, cfg)
 
 	// 9. Initialize handlers

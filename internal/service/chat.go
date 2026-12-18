@@ -24,6 +24,7 @@ type ChatService struct {
 	messageRepo       repository.MessageRepository
 	sessionRepo       repository.SessionRepository
 	chunkRepo         repository.ChunkRepository
+	docRepo           repository.DocumentRepository
 	kbRepo            repository.KnowledgeBaseRepository
 	resumeProfileRepo repository.ResumeProfileRepository
 	config            *config.Config
@@ -36,6 +37,7 @@ func NewChatService(
 	messageRepo repository.MessageRepository,
 	sessionRepo repository.SessionRepository,
 	chunkRepo repository.ChunkRepository,
+	docRepo repository.DocumentRepository,
 	kbRepo repository.KnowledgeBaseRepository,
 	resumeProfileRepo repository.ResumeProfileRepository,
 	cfg *config.Config,
@@ -47,6 +49,7 @@ func NewChatService(
 		messageRepo:       messageRepo,
 		sessionRepo:       sessionRepo,
 		chunkRepo:         chunkRepo,
+		docRepo:           docRepo,
 		kbRepo:            kbRepo,
 		resumeProfileRepo: resumeProfileRepo,
 		config:            cfg,
@@ -71,11 +74,15 @@ type chatPipelineContext struct {
 	searchResults  []*vectorstore.SearchResult
 	rerankResults  []*vectorstore.SearchResult
 	finalContext   string
+	references     []event.ReferenceItem
+	docTitles      map[string]string
 	response       strings.Builder
 	eventBus       *event.EventBus
 }
 
 func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID string, eventBus *event.EventBus) error {
+	req.Provider, req.Model = applyPreferences(ctx, s.llmClients, req.Provider, req.Model)
+
 	pCtx := &chatPipelineContext{
 		request:  req,
 		userID:   userID,
@@ -97,6 +104,9 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	}
 
 	// Stage 2: Rewrite query for context resolution
+	if len(pCtx.history) > 0 && s.config.Conversation.EnableRewrite {
+		emitThinking(ctx, eventBus, "Understanding your question")
+	}
 	if err := s.rewriteQuery(ctx, pCtx); err != nil {
 		log.Printf("Query rewrite failed (using original): %v", err)
 		pCtx.rewrittenQuery = req.Query
@@ -104,6 +114,7 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 
 	// Stage 3: Hybrid search (vector + keyword + graph)
 	if len(req.KnowledgeBaseIDs) > 0 {
+		emitThinking(ctx, eventBus, "Searching your knowledge base")
 		if err := s.search(ctx, pCtx); err != nil {
 			log.Printf("Search failed: %v", err)
 		}
@@ -114,6 +125,7 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 
 	// Stage 4: Rerank results
 	if len(pCtx.searchResults) > 0 && s.config.Conversation.EnableRerank {
+		emitThinking(ctx, eventBus, fmt.Sprintf("Ranking %d passages", len(pCtx.searchResults)))
 		if err := s.rerank(ctx, pCtx); err != nil {
 			log.Printf("Rerank failed (using original order): %v", err)
 			pCtx.rerankResults = pCtx.searchResults
@@ -128,25 +140,18 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	// Stage 5: Filter top-K
 	s.filterTopK(pCtx)
 
-	// Emit references
-	if len(pCtx.rerankResults) > 0 {
-		refs := make([]event.ReferenceItem, 0, len(pCtx.rerankResults))
-		for _, r := range pCtx.rerankResults {
-			refs = append(refs, event.ReferenceItem{
-				Content:    truncate(r.Content, 200),
-				DocumentID: r.DocumentID,
-				ChunkID:    r.ChunkID,
-				Score:      r.Score,
-			})
-		}
+	// Emit references (with document titles so the UI can label sources)
+	s.buildReferences(ctx, pCtx)
+	if len(pCtx.references) > 0 {
 		eventBus.Emit(ctx, event.Event{
 			Type: event.EventReferences,
-			Data: event.ReferenceData{References: refs},
+			Data: event.ReferenceData{References: pCtx.references},
 		})
 	}
 
 	// Stage 6: Format context
 	s.formatContext(pCtx)
+	emitThinking(ctx, eventBus, "Writing the answer")
 
 	// Stage 7: Stream LLM response
 	if err := s.streamGenerate(ctx, pCtx); err != nil {
@@ -179,7 +184,7 @@ func (s *ChatService) loadHistory(ctx context.Context, pCtx *chatPipelineContext
 	for _, msg := range messages {
 		pCtx.history = append(pCtx.history, llm.Message{
 			Role:    string(msg.Role),
-			Content: msg.Content,
+			Content: StripFollowups(msg.Content),
 		})
 	}
 
@@ -457,7 +462,11 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 
 	var contextBuilder strings.Builder
 	for i, r := range pCtx.rerankResults {
-		contextBuilder.WriteString(fmt.Sprintf("--- Source %d (score: %.2f) ---\n", i+1, r.Score))
+		if title := pCtx.docTitles[r.DocumentID]; title != "" {
+			contextBuilder.WriteString(fmt.Sprintf("--- Source [%d] · %s (score: %.2f) ---\n", i+1, title, r.Score))
+		} else {
+			contextBuilder.WriteString(fmt.Sprintf("--- Source [%d] (score: %.2f) ---\n", i+1, r.Score))
+		}
 		contextBuilder.WriteString(r.Content)
 		contextBuilder.WriteString("\n\n")
 	}
@@ -603,33 +612,25 @@ func (s *ChatService) saveMessages(ctx context.Context, pCtx *chatPipelineContex
 		return err
 	}
 
-	// Auto-title session on first message
-	if len(pCtx.history) == 0 {
-		title := pCtx.request.Query
-		if len(title) > 60 {
-			title = title[:57] + "..."
-		}
-		if session, err := s.sessionRepo.GetByID(ctx, pCtx.request.SessionID); err == nil {
-			session.Title = title
-			if err := s.sessionRepo.Update(ctx, session); err != nil {
-				log.Printf("Failed to auto-title session: %v", err)
+	// Touch the session so the most recently active chat sorts first, and
+	// auto-title it on the first message.
+	if session, err := s.sessionRepo.GetByID(ctx, pCtx.request.SessionID); err == nil {
+		if len(pCtx.history) == 0 {
+			title := []rune(pCtx.request.Query)
+			if len(title) > 60 {
+				title = append(title[:57], []rune("...")...)
 			}
+			session.Title = string(title)
+		}
+		if err := s.sessionRepo.Update(ctx, session); err != nil {
+			log.Printf("Failed to update session: %v", err)
 		}
 	}
 
 	// Build references JSON for assistant message
 	refsJSON := "[]"
-	if len(pCtx.rerankResults) > 0 {
-		refs := make([]map[string]interface{}, 0, len(pCtx.rerankResults))
-		for _, r := range pCtx.rerankResults {
-			refs = append(refs, map[string]interface{}{
-				"document_id": r.DocumentID,
-				"chunk_id":    r.ChunkID,
-				"score":       r.Score,
-				"content":     truncate(r.Content, 200),
-			})
-		}
-		if data, err := json.Marshal(refs); err == nil {
+	if len(pCtx.references) > 0 {
+		if data, err := json.Marshal(pCtx.references); err == nil {
 			refsJSON = string(data)
 		}
 	}
@@ -643,6 +644,36 @@ func (s *ChatService) saveMessages(ctx context.Context, pCtx *chatPipelineContex
 		References: refsJSON,
 	}
 	return s.messageRepo.Create(ctx, assistantMsg)
+}
+
+// buildReferences converts the final ranked results into reference items and
+// resolves each document's title once per request.
+func (s *ChatService) buildReferences(ctx context.Context, pCtx *chatPipelineContext) {
+	pCtx.docTitles = make(map[string]string)
+	if len(pCtx.rerankResults) == 0 {
+		return
+	}
+	refs := make([]event.ReferenceItem, 0, len(pCtx.rerankResults))
+	for _, r := range pCtx.rerankResults {
+		title, seen := pCtx.docTitles[r.DocumentID]
+		if !seen && r.DocumentID != "" && s.docRepo != nil {
+			if doc, err := s.docRepo.GetByID(ctx, r.DocumentID); err == nil {
+				title = firstNonEmpty(doc.Title, doc.FileName)
+			}
+			pCtx.docTitles[r.DocumentID] = title
+		}
+		refs = append(refs, event.ReferenceItem{
+			Content:         truncate(r.Content, 400),
+			DocumentID:      r.DocumentID,
+			DocumentTitle:   title,
+			KnowledgeBaseID: r.KnowledgeBaseID,
+			ChunkID:         r.ChunkID,
+			ChunkIndex:      r.ChunkIndex,
+			MatchType:       r.MatchType,
+			Score:           r.Score,
+		})
+	}
+	pCtx.references = refs
 }
 
 func (s *ChatService) getLLMClient(ctx context.Context, provider string) llm.Client {

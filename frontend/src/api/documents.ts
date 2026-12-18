@@ -11,19 +11,22 @@ export const listKnowledgeBases = () =>
 export const getKnowledgeBase = (id: string) =>
   api.get<KnowledgeBase>(`/knowledge-bases/${id}`)
 
-export const updateKnowledgeBase = (id: string, data: { name?: string; description?: string }) =>
+export const updateKnowledgeBase = (id: string, data: { name?: string; description?: string; type?: string }) =>
   api.put<KnowledgeBase>(`/knowledge-bases/${id}`, data)
 
 export const deleteKnowledgeBase = (id: string) =>
   api.delete(`/knowledge-bases/${id}`)
 
 // Documents
-export const uploadDocument = (kbId: string, file: File) => {
+export const uploadDocument = (kbId: string, file: File, onProgress?: (fraction: number) => void) => {
   const formData = new FormData()
   formData.append('file', file)
   return api.post<Document>(`/knowledge-bases/${kbId}/documents`, formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 120000,
+    onUploadProgress: (e) => {
+      if (onProgress && e.total) onProgress(e.loaded / e.total)
+    },
   })
 }
 

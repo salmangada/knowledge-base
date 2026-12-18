@@ -25,10 +25,10 @@ const routes = [
     meta: { requiresAuth: true },
   },
   {
+    // The standalone search page was removed: chat answers now show the
+    // retrieved passages (with scores) inline.
     path: '/search',
-    name: 'search',
-    component: () => import('../views/SearchView.vue'),
-    meta: { requiresAuth: true },
+    redirect: '/chat',
   },
   {
     path: '/eval',
