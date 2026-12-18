@@ -8,6 +8,7 @@ import (
 
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
+	"github.com/salman/knowledge-base/internal/service"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
@@ -82,5 +83,28 @@ func TestRanker_FallsBackToBM25(t *testing.T) {
 		if got := r.Score(context.Background(), "go testing", p); !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: got %v want %v", name, got, want)
 		}
+	}
+}
+
+type ctxHybrid struct{ expansion *bool }
+
+func (f ctxHybrid) HybridSearch(ctx context.Context, _ string, _ []string, _ int) ([]*vectorstore.SearchResult, error) {
+	*f.expansion = service.QueryExpansionAllowed(ctx)
+	return nil, nil
+}
+
+// Deep research runs many searches; it must not add the low-recall query
+// expansion (extra embedding calls per search) on top.
+func TestKBSearcher_DisablesQueryExpansion(t *testing.T) {
+	allowed := true
+	k := NewKBSearcher(ctxHybrid{expansion: &allowed}, &countDocs{}, fakeKBs{})
+	if _, err := k.Search(context.Background(), "q", []string{"k1"}, 5); err != nil {
+		t.Fatal(err)
+	}
+	if allowed {
+		t.Fatal("deep research KB search must disable query expansion")
+	}
+	if !service.QueryExpansionAllowed(context.Background()) {
+		t.Fatal("expansion stays on by default")
 	}
 }

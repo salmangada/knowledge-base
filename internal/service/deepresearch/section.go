@@ -87,6 +87,7 @@ func (st *runState) register(s Source, mkLoad func() func() string) (id int, isN
 type gathered struct {
 	id   int
 	kb   bool
+	text string // KB items: this chunk's text (a document source has many chunks)
 	load func() string
 }
 
@@ -101,14 +102,19 @@ func (p *Pipeline) gather(ctx context.Context, st *runState, idx int, goal strin
 
 	var items []gathered
 	seen := map[int]bool{}
+	seenChunk := map[string]bool{}
 	fetches := 0
-	add := func(s Source, mkLoad func() func() string, kb bool) {
+	register := func(s Source, mkLoad func() func() string) (int, func() string) {
 		id, isNew, load := st.register(s, mkLoad)
 		if isNew {
 			ev := s // emit our own copy: the stored entry's Text is written under the registry lock
 			ev.ID = id
 			st.em.Emit(ctx, EvSource, ev)
 		}
+		return id, load
+	}
+	add := func(s Source, mkLoad func() func() string, kb bool) {
+		id, load := register(s, mkLoad)
 		if !seen[id] {
 			seen[id] = true
 			items = append(items, gathered{id: id, kb: kb, load: load})
@@ -140,13 +146,24 @@ func (p *Pipeline) gather(ctx context.Context, st *runState, idx int, goal strin
 			hits, err := p.KB.Search(ctx, q, req.KBIDs, preset.KBResultsPerQuery)
 			st.searchDone(ctx, true, err)
 			if err == nil {
+				// One source per document (one chip, one reference); each new
+				// chunk of it becomes its own passage.
 				for _, h := range hits {
+					chunkKey := h.ChunkID
+					if chunkKey == "" {
+						chunkKey = h.DocumentID + "\x00" + h.Content
+					}
+					if seenChunk[chunkKey] || strings.TrimSpace(h.Content) == "" {
+						continue
+					}
+					seenChunk[chunkKey] = true
 					content := h.Content
 					src := Source{
 						Kind: SourceKB, Title: h.DocumentTitle, Snippet: clip(content, 300),
 						KBID: h.KBID, KBName: h.KBName, DocumentID: h.DocumentID, ChunkID: h.ChunkID, Section: idx,
 					}
-					add(src, func() func() string { return func() string { return content } }, true)
+					id, load := register(src, func() func() string { return func() string { return content } })
+					items = append(items, gathered{id: id, kb: true, text: content, load: load})
 				}
 			}
 		}
@@ -174,7 +191,7 @@ func (p *Pipeline) gather(ctx context.Context, st *runState, idx int, goal strin
 			continue
 		}
 		if it.kb {
-			passages = append(passages, Passage{SourceID: it.id, Text: texts[i]})
+			passages = append(passages, Passage{SourceID: it.id, Text: clipText(it.text, maxSourceChars)})
 			continue
 		}
 		for _, part := range SplitPassages(texts[i], passageSize, passageOverlap) {

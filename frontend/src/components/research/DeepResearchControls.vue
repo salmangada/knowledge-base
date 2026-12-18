@@ -37,14 +37,9 @@ const sourceOptions = computed<PillOption[]>(() => {
     : [kb]
 })
 
-// Without web search the only valid source is the knowledge bases.
-watch(
-  () => props.webAvailable,
-  (ok) => {
-    if (!ok && deep.sourcesMode !== 'kb') deep.sourcesMode = 'kb'
-  },
-  { immediate: true }
-)
+// Without web search the only valid source is the knowledge bases (not saved:
+// the user's choice comes back once an engine is available).
+watch(() => props.webAvailable, (ok) => deep.setWebAvailable(ok), { immediate: true })
 
 const preset = computed({ get: () => deep.preset as string, set: (v: string) => (deep.preset = v as Preset) })
 const sources = computed({ get: () => deep.sourcesMode as string, set: (v: string) => (deep.sourcesMode = v as SourcesMode) })

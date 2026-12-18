@@ -65,8 +65,8 @@ func (b *Brave) Search(ctx context.Context, query string, o Options) ([]Result, 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("brave error (status %d): %s", resp.StatusCode, string(body))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+		return nil, &StatusError{Provider: "brave", Status: resp.StatusCode}
 	}
 
 	var result braveResponse

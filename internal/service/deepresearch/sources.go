@@ -17,6 +17,9 @@ func NewSourceRegistry() *SourceRegistry {
 
 func sourceKey(s Source) string {
 	if s.Kind == SourceKB {
+		if s.DocumentID != "" {
+			return "kb:" + s.DocumentID // a document is one source, however many chunks match
+		}
 		return "kb:" + s.ChunkID
 	}
 	return "web:" + s.URL

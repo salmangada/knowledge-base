@@ -3,6 +3,7 @@ package websearch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -168,6 +169,59 @@ func TestProviders_TransportErrorHidesSecrets(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), key) || strings.Contains(err.Error(), base) {
 			t.Errorf("%s: error leaks the request URL: %v", p.ID(), err)
+		}
+	}
+}
+
+func TestForUser_OnlyKeyedEngines(t *testing.T) {
+	r := ForUser(map[string]string{"brave": "k", "tavily": "  "}, "http://sx")
+	l := r.List()
+	if len(l) != 2 || l[0].ID != "brave" || l[1].ID != "searxng" {
+		t.Fatalf("list %+v", l)
+	}
+	if r.Get("").ID() != "brave" || r.Get("tavily").ID() != "brave" {
+		t.Error("fallback should be brave")
+	}
+}
+
+func TestCatalog_AllFourWithReasons(t *testing.T) {
+	c := Catalog(nil, "")
+	if len(c) != 4 {
+		t.Fatalf("len %d", len(c))
+	}
+	want := []string{"tavily", "serpapi", "brave", "searxng"}
+	for i, a := range c {
+		if a.ID != want[i] || a.Available {
+			t.Fatalf("entry %d %+v", i, a)
+		}
+		if r := map[bool]string{true: "not_configured", false: "no_key"}[i == 3]; a.Reason != r {
+			t.Errorf("reason %q", a.Reason)
+		}
+	}
+}
+
+func TestRegistryFrom_EmptyWhenAbsent(t *testing.T) {
+	r := RegistryFrom(context.Background())
+	if r == nil || !r.Empty() {
+		t.Fatal("want empty non-nil")
+	}
+	r2 := NewRegistryFrom("", fakeProvider{"x"})
+	if RegistryFrom(WithRegistry(context.Background(), r2)) != r2 {
+		t.Fatal("not round-tripped")
+	}
+}
+
+func TestProviders_StatusErrorOmitsBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte("sk-secret-xyz"))
+	}))
+	defer srv.Close()
+	for _, p := range []Provider{NewTavily("k", srv.URL), NewSerpAPI("k", srv.URL), NewBrave("k", srv.URL), NewSearXNG(srv.URL)} {
+		_, err := p.Search(context.Background(), "q", Options{MaxResults: 1})
+		var se *StatusError
+		if !errors.As(err, &se) || se.Status != 422 || strings.Contains(err.Error(), "sk-secret-xyz") {
+			t.Errorf("%s: err = %v", p.ID(), err)
 		}
 	}
 }

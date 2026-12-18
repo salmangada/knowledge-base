@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -13,18 +14,15 @@ import (
 )
 
 type ResearchService struct {
-	registry   *websearch.Registry
 	llmClients map[llm.Provider]llm.Client
 	config     *config.Config
 }
 
 func NewResearchService(
-	registry *websearch.Registry,
 	llmClients map[llm.Provider]llm.Client,
 	cfg *config.Config,
 ) *ResearchService {
 	return &ResearchService{
-		registry:   registry,
 		llmClients: llmClients,
 		config:     cfg,
 	}
@@ -76,15 +74,15 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 	}
 
 	// Stage 2: Web search
-	searcher := s.registry.Get(req.SearchProvider)
+	searcher := websearch.RegistryFrom(ctx).Get(req.SearchProvider)
 	if searcher == nil {
 		return fmt.Errorf("no web search provider available")
 	}
 	emitThinking(ctx, eventBus, fmt.Sprintf("Searching the web for “%s”", truncate(pCtx.searchQuery, 80)))
 	results, err := searcher.Search(ctx, pCtx.searchQuery, websearch.Options{MaxResults: s.config.Research.MaxResults})
 	if err != nil {
-		log.Printf("Web search failed: %v", err)
-		return fmt.Errorf("web search: %w", err)
+		log.Printf("Web search failed: engine=%s: %v", searcher.ID(), safeSearchErr(err))
+		return errors.New(websearch.FailureMessage(searcher.Name(), err))
 	}
 	pCtx.searchResults = results
 
@@ -248,4 +246,14 @@ func sanitizeHistory(history []llm.Message) []llm.Message {
 
 func (s *ResearchService) getLLMClient(ctx context.Context, provider string) llm.Client {
 	return llm.ResolveContext(ctx, s.llmClients, provider)
+}
+
+// safeSearchErr is loggable: status errors carry no body; other errors are
+// reduced to a generic label.
+func safeSearchErr(err error) string {
+	var se *websearch.StatusError
+	if errors.As(err, &se) {
+		return se.Error()
+	}
+	return "transport error"
 }

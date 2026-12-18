@@ -15,6 +15,7 @@ import (
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/service/llm"
+	"github.com/salman/knowledge-base/internal/service/websearch"
 )
 
 var knownProviders = []string{"openai", "claude", "deepseek", "ollama"}
@@ -34,22 +35,66 @@ type ProviderUpdate struct {
 	Model   *string `json:"model"`
 }
 
+// KeyUpdate is a partial update of a single API key: nil leaves it unchanged,
+// "" removes it, any other value is encrypted and saved.
+type KeyUpdate struct {
+	APIKey *string `json:"api_key"`
+}
+
+// SearchEngines are the web search engines that take a per-user API key.
+var SearchEngines = []string{"tavily", "serpapi", "brave"}
+
+// EmbeddingInfo describes the deployment's embedding setup.
+type EmbeddingInfo struct {
+	Provider  string
+	Model     string
+	Dimension int
+	NeedsKey  bool
+}
+
 type UpdateSettingsRequest struct {
+	Embedding       *KeyUpdate                `json:"embedding"`
+	Search          map[string]KeyUpdate      `json:"search"`
 	DefaultProvider string                    `json:"default_provider"`
-	DefaultModel    string                    `json:"default_model"`
+	DefaultModel    *string                   `json:"default_model"` // nil leaves it unchanged; "" clears it
 	Providers       map[string]ProviderUpdate `json:"providers"`
 }
 
 type SettingsService struct {
 	repo repository.UserSettingsRepository
 	cfg  *config.Config
+	emb  EmbeddingInfo
+
+	embedder  Embedder
+	newSearch func(id, key string) websearch.Provider
+}
+
+// Embedder embeds one text; *EmbeddingService satisfies it.
+type Embedder interface {
+	Embed(ctx context.Context, text string) ([]float32, error)
 }
 
 func NewSettingsService(
 	repo repository.UserSettingsRepository,
 	cfg *config.Config,
+	emb EmbeddingInfo,
 ) *SettingsService {
-	return &SettingsService{repo: repo, cfg: cfg}
+	return &SettingsService{repo: repo, cfg: cfg, emb: emb, newSearch: defaultSearchProvider}
+}
+
+// SetEmbedder sets the embedder used by TestKey("embedding").
+func (s *SettingsService) SetEmbedder(e Embedder) { s.embedder = e }
+
+func defaultSearchProvider(id, key string) websearch.Provider {
+	switch id {
+	case "tavily":
+		return websearch.NewTavily(key, "")
+	case "serpapi":
+		return websearch.NewSerpAPI(key, "")
+	case "brave":
+		return websearch.NewBrave(key, "")
+	}
+	return nil
 }
 
 func (s *SettingsService) Get(ctx context.Context, userID string) (map[string]interface{}, error) {
@@ -63,10 +108,36 @@ func (s *SettingsService) Get(ctx context.Context, userID string) (map[string]in
 		providers[name] = s.providerView(name, settings)
 	}
 
+	readiness := s.readinessOf(settings)
+
+	// has_key follows the readiness rule: a saved key counts only when it
+	// decrypts.
+	embKey := s.decryptedEmbeddingKey(settings)
+	embedding := map[string]interface{}{
+		"provider":  s.emb.Provider,
+		"model":     s.emb.Model,
+		"needs_key": s.emb.NeedsKey,
+		"has_key":   embKey != "",
+		"key_hint":  maskKey(embKey),
+	}
+
+	keys := s.decryptedSearchKeys(settings)
+	search := map[string]interface{}{}
+	for _, name := range SearchEngines {
+		search[name] = map[string]interface{}{
+			"has_key":  keys[name] != "",
+			"key_hint": maskKey(keys[name]),
+		}
+	}
+	search["searxng"] = map[string]interface{}{"configured": s.cfg.Research.SearXNGURL != ""}
+
 	return map[string]interface{}{
 		"default_provider": settings.DefaultProvider,
 		"default_model":    settings.DefaultModel,
 		"providers":        providers,
+		"embedding":        embedding,
+		"search":           search,
+		"readiness":        readiness,
 	}, nil
 }
 
@@ -82,22 +153,20 @@ func (s *SettingsService) Save(ctx context.Context, userID string, req *UpdateSe
 	if req.DefaultProvider != "" {
 		settings.DefaultProvider = req.DefaultProvider
 	}
-	// Always assign so the default model can be cleared.
-	settings.DefaultModel = strings.TrimSpace(req.DefaultModel)
+	// Absent leaves it alone, so a single-key save keeps it; "" clears it.
+	if req.DefaultModel != nil {
+		settings.DefaultModel = strings.TrimSpace(*req.DefaultModel)
+	}
 
 	for name, update := range req.Providers {
 		current := settings.Providers[name]
 
 		if update.APIKey != nil {
-			if *update.APIKey == "" {
-				current.APIKey = ""
-			} else {
-				encrypted, err := s.encrypt(*update.APIKey)
-				if err != nil {
-					return err
-				}
-				current.APIKey = encrypted
+			encrypted, err := s.encryptOrClear(*update.APIKey)
+			if err != nil {
+				return err
 			}
+			current.APIKey = encrypted
 		}
 		if update.BaseURL != nil {
 			current.BaseURL = *update.BaseURL
@@ -109,13 +178,88 @@ func (s *SettingsService) Save(ctx context.Context, userID string, req *UpdateSe
 		settings.Providers[name] = current
 	}
 
+	if req.Embedding != nil && req.Embedding.APIKey != nil {
+		v, err := s.encryptOrClear(*req.Embedding.APIKey)
+		if err != nil {
+			return err
+		}
+		settings.Embedding.APIKey = v
+	}
+
+	for name, update := range req.Search {
+		if !isSearchEngine(name) || update.APIKey == nil {
+			continue
+		}
+		v, err := s.encryptOrClear(*update.APIKey)
+		if err != nil {
+			return err
+		}
+		if settings.Search == nil {
+			settings.Search = map[string]models.SearchSettings{}
+		}
+		settings.Search[name] = models.SearchSettings{APIKey: v}
+	}
+
 	return s.repo.Upsert(ctx, settings)
 }
 
-// WithClients returns a context carrying per-user LLM clients for providers the
-// user has configured with their own API key. Providers without a user key fall
-// back to the server-level clients.
-func (s *SettingsService) WithClients(ctx context.Context, userID string) (context.Context, error) {
+func isSearchEngine(name string) bool {
+	for _, e := range SearchEngines {
+		if e == name {
+			return true
+		}
+	}
+	return false
+}
+
+// encryptOrClear trims the key and returns "" for a blank input (key removal),
+// else the ciphertext. Whitespace-only counts as absent.
+func (s *SettingsService) encryptOrClear(plain string) (string, error) {
+	plain = strings.TrimSpace(plain)
+	if plain == "" {
+		return "", nil
+	}
+	return s.encrypt(plain)
+}
+
+func (s *SettingsService) decryptedEmbeddingKey(settings *models.UserSettings) string {
+	if settings == nil || settings.Embedding.APIKey == "" {
+		return ""
+	}
+	return s.readKey(settings.Embedding.APIKey)
+}
+
+// readKey decrypts a saved key. A key that cannot be read (for example after a
+// JWT_SECRET change) or is blank reads as "" i.e. missing.
+func (s *SettingsService) readKey(enc string) string {
+	if enc == "" {
+		return ""
+	}
+	key, err := s.decrypt(enc)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(key)
+}
+
+func (s *SettingsService) decryptedSearchKeys(settings *models.UserSettings) map[string]string {
+	out := map[string]string{}
+	if settings == nil {
+		return out
+	}
+	for _, name := range SearchEngines {
+		if key := s.readKey(settings.Search[name].APIKey); key != "" {
+			out[name] = key
+		}
+	}
+	return out
+}
+
+// WithUserKeys returns a context carrying everything the user's own keys unlock:
+// LLM clients (only providers the user configured; the server-level Ollama is
+// merged in by llm.ResolveContext), the embedding key, a web search registry,
+// and model preferences. No key from the environment is ever attached.
+func (s *SettingsService) WithUserKeys(ctx context.Context, userID string) (context.Context, error) {
 	settings, err := s.repo.GetByUserID(ctx, userID)
 	if err != nil {
 		return ctx, err
@@ -123,10 +267,7 @@ func (s *SettingsService) WithClients(ctx context.Context, userID string) (conte
 
 	overrides := map[llm.Provider]llm.Client{}
 	for name, p := range settings.Providers {
-		key := ""
-		if p.APIKey != "" {
-			key, _ = s.decrypt(p.APIKey)
-		}
+		key := s.readKey(p.APIKey)
 
 		switch name {
 		case "openai":
@@ -177,6 +318,8 @@ func (s *SettingsService) WithClients(ctx context.Context, userID string) (conte
 		}
 	}
 	ctx = llm.WithPreferences(ctx, prefs)
+	ctx = WithEmbeddingKey(ctx, s.decryptedEmbeddingKey(settings))
+	ctx = websearch.WithRegistry(ctx, websearch.ForUser(s.decryptedSearchKeys(settings), s.cfg.Research.SearXNGURL))
 
 	return llm.WithClients(ctx, overrides), nil
 }
@@ -190,7 +333,7 @@ func (s *SettingsService) isPersonalProvider(name string, p models.ProviderSetti
 		user := norm(p.BaseURL)
 		return user != "" && user != norm(s.cfg.Ollama.BaseURL)
 	}
-	return p.APIKey != ""
+	return s.readKey(p.APIKey) != ""
 }
 
 // PersonalProviders lists the providers for which the user saved their own key
@@ -225,25 +368,11 @@ func (s *SettingsService) providerView(name string, settings *models.UserSetting
 
 	view.Personal = s.isPersonalProvider(name, user)
 
-	envKey := s.envKey(name)
-	effectiveKey := firstNonEmpty(userKey, envKey)
-	view.Configured = effectiveKey != "" || (name == "ollama" && s.cfg.Ollama.Enable)
-	view.KeyHint = maskKey(effectiveKey)
+	view.Configured = userKey != "" ||
+		(name == "ollama" && (user.BaseURL != "" || s.cfg.Ollama.Enable))
+	view.KeyHint = maskKey(userKey)
 
 	return view
-}
-
-func (s *SettingsService) envKey(name string) string {
-	switch name {
-	case "openai":
-		return s.cfg.LLM.OpenAIKey
-	case "claude":
-		return s.cfg.LLM.AnthropicKey
-	case "deepseek":
-		return s.cfg.DeepSeek.APIKey
-	default:
-		return ""
-	}
 }
 
 func (s *SettingsService) defaultModel(name string) string {

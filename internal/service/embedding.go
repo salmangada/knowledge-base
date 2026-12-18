@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -24,62 +25,125 @@ const (
 	EmbeddingProviderOpenAICompatible EmbeddingProvider = "openai-compatible"
 )
 
+type embeddingKeyCtx struct{}
+
+// ErrNoEmbeddingKey means the deployment's embeddings need a key and the
+// caller's context carries none.
+var ErrNoEmbeddingKey = errors.New("Add your embedding key in Settings")
+
+// ErrEmbeddingKeyRejected means the provider answered 401/403 for the key.
+var ErrEmbeddingKeyRejected = errors.New("Embedding key was rejected")
+
+// WithEmbeddingKey returns a context carrying the caller's embedding key.
+func WithEmbeddingKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, embeddingKeyCtx{}, key)
+}
+
+func embeddingKeyFrom(ctx context.Context) string {
+	k, _ := ctx.Value(embeddingKeyCtx{}).(string)
+	return k
+}
+
 type EmbeddingService struct {
 	provider  EmbeddingProvider
-	openai    *openai.Client
 	model     string
 	dimension int
 	batchSize int
 	pool      *ants.Pool
 	ollamaURL string
+	baseURL   string
+	needsKey  bool
+	label     string
 }
 
 type EmbeddingConfig struct {
+	// ProviderName is the resolved provider (e.g. "deepseek"); shown to users.
+	// Defaults to Provider when empty.
+	ProviderName  string
 	Provider      EmbeddingProvider
-	OpenAIKey     string
-	OpenAIBaseURL string
+	BaseURL       string
 	OllamaBaseURL string
 	Model         string
 	Dimension     int
 	BatchSize     int
 	Pool          *ants.Pool
-	// APIKey and BaseURL are used by the OpenAI-compatible provider.
-	APIKey  string
-	BaseURL string
+	NeedsKey      bool
 }
 
 func NewEmbeddingService(cfg EmbeddingConfig) *EmbeddingService {
-	svc := &EmbeddingService{
+	return &EmbeddingService{
 		provider:  cfg.Provider,
 		model:     cfg.Model,
 		dimension: cfg.Dimension,
 		batchSize: cfg.BatchSize,
 		pool:      cfg.Pool,
+		ollamaURL: cfg.OllamaBaseURL,
+		baseURL:   cfg.BaseURL,
+		needsKey:  cfg.NeedsKey,
+		label:     firstNonEmpty(cfg.ProviderName, string(cfg.Provider)),
 	}
-
-	if cfg.Provider == EmbeddingProviderOpenAI || cfg.Provider == EmbeddingProviderOpenAICompatible {
-		apiKey := cfg.OpenAIKey
-		if apiKey == "" {
-			apiKey = cfg.APIKey
-		}
-		baseURL := cfg.OpenAIBaseURL
-		if baseURL == "" {
-			baseURL = cfg.BaseURL
-		}
-		config := openai.DefaultConfig(apiKey)
-		if baseURL != "" {
-			config.BaseURL = baseURL
-		}
-		svc.openai = openai.NewClientWithConfig(config)
-	} else if cfg.Provider == EmbeddingProviderOllama {
-		svc.ollamaURL = cfg.OllamaBaseURL
-	}
-
-	return svc
 }
 
 func (e *EmbeddingService) Dimension() int {
 	return e.dimension
+}
+
+// Info describes the deployment's embedding setup.
+func (e *EmbeddingService) Info() EmbeddingInfo {
+	return EmbeddingInfo{
+		Provider:  firstNonEmpty(e.label, string(e.provider)),
+		Model:     e.model,
+		Dimension: e.dimension,
+		NeedsKey:  e.needsKey,
+	}
+}
+
+// client builds an OpenAI-style client from the caller's key.
+func (e *EmbeddingService) client(ctx context.Context) (*openai.Client, error) {
+	key := embeddingKeyFrom(ctx)
+	if key == "" && e.needsKey {
+		return nil, ErrNoEmbeddingKey
+	}
+	config := openai.DefaultConfig(key)
+	if e.baseURL != "" {
+		config.BaseURL = e.baseURL
+	}
+	return openai.NewClientWithConfig(config), nil
+}
+
+// EmbeddingStatusError is a non-2xx answer from the embedding provider other
+// than 401/403. Its text carries the status only, never the response body.
+type EmbeddingStatusError struct {
+	Op     string
+	Status int
+}
+
+func (e *EmbeddingStatusError) Error() string {
+	return fmt.Sprintf("%s failed: provider returned status %d", e.Op, e.Status)
+}
+
+// mapEmbeddingError converts a provider error into one that never carries the
+// provider body or the key.
+func mapEmbeddingError(op string, err error) error {
+	status := 0
+	var apiErr *openai.APIError
+	var reqErr *openai.RequestError
+	switch {
+	case errors.As(err, &apiErr):
+		status = apiErr.HTTPStatusCode
+	case errors.As(err, &reqErr):
+		status = reqErr.HTTPStatusCode
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return ErrEmbeddingKeyRejected
+	}
+	if status != 0 {
+		return &EmbeddingStatusError{Op: op, Status: status}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return fmt.Errorf("%s failed", op)
 }
 
 func (e *EmbeddingService) Embed(ctx context.Context, text string) ([]float32, error) {
@@ -135,12 +199,16 @@ func DetectOllamaEmbeddingDimension(ctx context.Context, baseURL, model string) 
 }
 
 func (e *EmbeddingService) embedOpenAI(ctx context.Context, text string) ([]float32, error) {
-	resp, err := e.openai.CreateEmbeddings(ctx, openai.EmbeddingRequest{
+	client, err := e.client(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.CreateEmbeddings(ctx, openai.EmbeddingRequest{
 		Input: []string{text},
 		Model: openai.EmbeddingModel(e.model),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("embedding failed: %w", err)
+		return nil, mapEmbeddingError("embedding", err)
 	}
 
 	if len(resp.Data) == 0 {
@@ -184,8 +252,7 @@ func (e *EmbeddingService) embedOllama(ctx context.Context, text string) ([]floa
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("ollama error (status %d): %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("ollama error (status %d)", resp.StatusCode)
 	}
 
 	var result ollamaEmbedResponse
@@ -215,12 +282,16 @@ func (e *EmbeddingService) BatchEmbed(ctx context.Context, texts []string) ([][]
 	}
 
 	// OpenAI batch embedding
-	resp, err := e.openai.CreateEmbeddings(ctx, openai.EmbeddingRequest{
+	client, err := e.client(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.CreateEmbeddings(ctx, openai.EmbeddingRequest{
 		Input: texts,
 		Model: openai.EmbeddingModel(e.model),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("batch embedding failed: %w", err)
+		return nil, mapEmbeddingError("batch embedding", err)
 	}
 
 	results := make([][]float32, len(texts))

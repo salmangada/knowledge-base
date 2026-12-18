@@ -3,9 +3,9 @@ import { computed } from 'vue'
 import type { Document } from '../types'
 import { relativeTime } from './relativeTime'
 
-const props = defineProps<{ document: Document }>()
+const props = defineProps<{ document: Document; embeddingReady?: boolean; busy?: boolean }>()
 
-const emit = defineEmits<{ open: []; delete: [] }>()
+const emit = defineEmits<{ open: []; delete: []; process: [] }>()
 
 const FILE_STYLES: Record<string, { label: string; cls: string }> = {
   pdf: { label: 'PDF', cls: 'bg-red-50 text-red-600 ring-red-100' },
@@ -20,8 +20,12 @@ const file = computed(() => FILE_STYLES[props.document.file_type] ?? { label: 'T
 const active = computed(() => props.document.status === 'pending' || props.document.status === 'processing')
 const ready = computed(() => props.document.status === 'ready')
 
+const waiting = computed(() => props.document.status === 'awaiting_key')
+
 const statusLabel = computed(() => {
   switch (props.document.status) {
+    case 'awaiting_key':
+      return 'Waiting for embedding key'
     case 'pending':
       return 'Queued'
     case 'processing':
@@ -92,11 +96,22 @@ function formatSize(bytes: number): string {
       <span
         :class="[
           'w-1.5 h-1.5 rounded-full',
-          ready ? 'bg-primary-500' : document.status === 'failed' ? 'bg-red-500' : 'bg-amber-500 animate-pulse',
+          ready ? 'bg-primary-500' : document.status === 'failed' ? 'bg-red-500' : waiting ? 'bg-amber-500' : 'bg-amber-500 animate-pulse',
         ]"
       />
       {{ statusLabel }}
     </span>
+
+    <button
+      v-if="waiting || document.status === 'failed'"
+      type="button"
+      :disabled="busy || (waiting && !embeddingReady)"
+      :title="waiting && !embeddingReady ? 'Add your embedding key in Settings' : undefined"
+      @click.stop="emit('process')"
+      class="shrink-0 rounded-lg border border-border bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-surface-secondary disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      {{ waiting ? 'Process' : 'Retry' }}
+    </button>
 
     <div class="shrink-0 flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity">
       <button

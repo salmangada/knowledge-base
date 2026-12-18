@@ -3,6 +3,8 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -20,6 +22,9 @@ type EvalHandler struct {
 	kbRepo    repository.KnowledgeBaseRepository
 	rerankSvc *service.RerankService
 	jobRepo   repository.EvalJobRepository
+	keys      userKeys
+	// runEval runs a dataset; a seam so tests can see which KBs a run reaches.
+	runEval func(ctx context.Context, dataset evaldata.Dataset, fallbackKBIDs []string) (*service.EvalReport, error)
 }
 
 func NewEvalHandler(
@@ -27,22 +32,35 @@ func NewEvalHandler(
 	kbRepo repository.KnowledgeBaseRepository,
 	rerankSvc *service.RerankService,
 	jobRepo repository.EvalJobRepository,
+	keys userKeys,
 ) *EvalHandler {
-	return &EvalHandler{searchSvc: searchSvc, kbRepo: kbRepo, rerankSvc: rerankSvc, jobRepo: jobRepo}
+	h := &EvalHandler{searchSvc: searchSvc, kbRepo: kbRepo, rerankSvc: rerankSvc, jobRepo: jobRepo, keys: keys}
+	h.runEval = func(ctx context.Context, dataset evaldata.Dataset, fallbackKBIDs []string) (*service.EvalReport, error) {
+		return service.RunEval(ctx, h.searchSvc, h.rerankSvc, dataset, 5, fallbackKBIDs)
+	}
+	return h
 }
 
 // Run executes the embedded dataset synchronously (kept for CLI parity).
 func (h *EvalHandler) Run(c *gin.Context) {
+	ctx, ok := requireKeys(c, h.keys, service.CapEmbedding, service.CapModel)
+	if !ok {
+		return
+	}
 	dataset, err := evaldata.Load()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	h.runAndRespond(c, dataset)
+	h.runAndRespond(c, ctx, dataset)
 }
 
 // Upload executes an uploaded dataset synchronously (kept for compatibility).
 func (h *EvalHandler) Upload(c *gin.Context) {
+	ctx, ok := requireKeys(c, h.keys, service.CapEmbedding, service.CapModel)
+	if !ok {
+		return
+	}
 	var dataset evaldata.Dataset
 	if err := c.ShouldBindJSON(&dataset); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid dataset: " + err.Error()})
@@ -52,20 +70,36 @@ func (h *EvalHandler) Upload(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "dataset has no queries"})
 		return
 	}
-	h.runAndRespond(c, dataset)
+	h.runAndRespond(c, ctx, dataset)
 }
 
-func (h *EvalHandler) runAndRespond(c *gin.Context, dataset evaldata.Dataset) {
-	fallbackKBIDs := h.kbIDsFromRequest(c)
-	if len(fallbackKBIDs) == 0 {
-		fallbackKBIDs, _ = h.kbRepo.ListAllIDs(c.Request.Context())
+func (h *EvalHandler) runAndRespond(c *gin.Context, ctx context.Context, dataset evaldata.Dataset) {
+	dataset, fallbackKBIDs, ok := h.scope(c, dataset, h.kbIDsFromRequest(c))
+	if !ok {
+		return
 	}
-	report, err := service.RunEval(c.Request.Context(), h.searchSvc, h.rerankSvc, dataset, 5, fallbackKBIDs)
+	report, err := h.runEval(ctx, dataset, fallbackKBIDs)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, report)
+}
+
+// scope keeps only the caller's own knowledge bases in the dataset and the
+// requested ids. On failure it writes the response and returns ok=false.
+func (h *EvalHandler) scope(c *gin.Context, dataset evaldata.Dataset, requested []string) (evaldata.Dataset, []string, bool) {
+	scoped, fallback, err := service.ScopeEval(c.Request.Context(), h.kbRepo, c.GetString("userID"), dataset, requested)
+	switch {
+	case errors.Is(err, service.ErrNoEvalKBs):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return dataset, nil, false
+	case err != nil:
+		log.Printf("eval: scope knowledge bases: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
+		return dataset, nil, false
+	}
+	return scoped, fallback, true
 }
 
 func (h *EvalHandler) kbIDsFromRequest(c *gin.Context) []string {
@@ -90,6 +124,9 @@ type createEvalJobRequest struct {
 // CreateJob starts an asynchronous evaluation and returns the pending job.
 func (h *EvalHandler) CreateJob(c *gin.Context) {
 	userID := c.GetString("userID")
+	if _, ok := requireKeys(c, h.keys, service.CapEmbedding, service.CapModel); !ok {
+		return
+	}
 	var req createEvalJobRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -112,16 +149,25 @@ func (h *EvalHandler) CreateJob(c *gin.Context) {
 		return
 	}
 
+	dataset, fallbackKBIDs, ok := h.scope(c, dataset, req.KBIDs)
+	if !ok {
+		return
+	}
+
 	datasetJSON, err := json.Marshal(dataset)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
+	jobKBIDs := "" // empty means "all your knowledge bases"
+	if len(req.KBIDs) > 0 {
+		jobKBIDs = strings.Join(fallbackKBIDs, ",")
+	}
 	job := &models.EvalJob{
 		ID:      uuid.New().String(),
 		UserID:  userID,
-		KBIDs:   strings.Join(req.KBIDs, ","),
+		KBIDs:   jobKBIDs,
 		Dataset: string(datasetJSON),
 		Status:  "pending",
 	}
@@ -130,7 +176,7 @@ func (h *EvalHandler) CreateJob(c *gin.Context) {
 		return
 	}
 
-	go h.runJob(job.ID, req.KBIDs, dataset)
+	go h.runJob(userID, job.ID, fallbackKBIDs, dataset)
 	c.JSON(http.StatusCreated, evalJobResponseFromModel(job))
 }
 
@@ -150,23 +196,30 @@ func (h *EvalHandler) ListJobs(c *gin.Context) {
 
 func (h *EvalHandler) GetJob(c *gin.Context) {
 	job, err := h.jobRepo.GetByID(c.Request.Context(), c.Param("id"))
-	if err != nil {
+	if err != nil || job.UserID != c.GetString("userID") {
 		c.JSON(http.StatusNotFound, gin.H{"error": "evaluation job not found"})
 		return
 	}
 	c.JSON(http.StatusOK, evalJobResponseFromModel(job))
 }
 
-func (h *EvalHandler) runJob(jobID string, kbIDs []string, dataset evaldata.Dataset) {
-	ctx := context.Background()
+// jobContext builds the background context for an eval job: the job owner's
+// own keys, never the requester's request context.
+func jobContext(keys userKeys, userID string) (context.Context, error) {
+	return keys.WithUserKeys(context.Background(), userID)
+}
+
+// runJob runs a dataset already scoped to the job owner's knowledge bases.
+func (h *EvalHandler) runJob(userID, jobID string, fallbackKBIDs []string, dataset evaldata.Dataset) {
+	ctx, err := jobContext(h.keys, userID)
+	if err != nil {
+		log.Printf("eval job %s: load user keys: %v", jobID, err)
+		h.updateJob(context.Background(), jobID, "failed", "", "Could not load your keys")
+		return
+	}
 	h.updateJob(ctx, jobID, "processing", "", "")
 
-	fallbackKBIDs := kbIDs
-	if len(fallbackKBIDs) == 0 {
-		fallbackKBIDs, _ = h.kbRepo.ListAllIDs(ctx)
-	}
-
-	report, err := service.RunEval(ctx, h.searchSvc, h.rerankSvc, dataset, 5, fallbackKBIDs)
+	report, err := h.runEval(ctx, dataset, fallbackKBIDs)
 	if err != nil {
 		h.updateJob(ctx, jobID, "failed", "", err.Error())
 		return

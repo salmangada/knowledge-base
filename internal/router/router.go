@@ -34,14 +34,6 @@ func NewRouter(
 	r.POST("/api/v1/auth/register", authHandler.Register)
 	r.POST("/api/v1/auth/login", authHandler.Login)
 
-	// Public research routes (optional auth for user context)
-	research := r.Group("/api/v1/research")
-	research.Use(middleware.OptionalAuthMiddleware(jwtSecret))
-	{
-		research.GET("/providers", researchHandler.Providers)
-		research.POST("/chat", researchHandler.Chat)
-	}
-
 	// Protected routes
 	api := r.Group("/api/v1")
 	api.Use(middleware.AuthMiddleware(jwtSecret))
@@ -67,6 +59,8 @@ func NewRouter(
 		api.GET("/documents/:id/chunks", docHandler.GetChunks)
 		api.GET("/documents/:id/profile", kbHandler.GetDocumentProfile)
 		api.DELETE("/documents/:id", docHandler.Delete)
+		api.POST("/documents/process-pending", docHandler.ProcessPending)
+		api.POST("/documents/:id/process", docHandler.Process)
 
 		// Sessions
 		api.POST("/sessions", chatHandler.CreateSession)
@@ -81,7 +75,12 @@ func NewRouter(
 		// Search
 		api.POST("/search", searchHandler.Search)
 
+		// Research (login required: keys are per user)
+		api.GET("/research/providers", researchHandler.Providers)
+		api.POST("/research/chat", researchHandler.Chat)
+
 		// Settings
+		api.POST("/settings/test", settingsHandler.Test)
 		api.GET("/settings", settingsHandler.Get)
 		api.PUT("/settings", settingsHandler.Update)
 

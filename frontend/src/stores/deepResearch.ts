@@ -48,7 +48,23 @@ export const useDeepResearchStore = defineStore('deepResearch', () => {
 
   watch(mode, (v) => localStorage.setItem(KEY_MODE, JSON.stringify(v)))
   watch(preset, (v) => localStorage.setItem(KEY_PRESET, JSON.stringify(v)))
-  watch(sourcesMode, (v) => localStorage.setItem(KEY_SOURCES, JSON.stringify(v)))
+  // The user's own choice while no engine forces 'kb'; a forced value is never saved.
+  let forcedFrom: SourcesMode | null = null
+  watch(sourcesMode, (v) => {
+    if (forcedFrom === null) localStorage.setItem(KEY_SOURCES, JSON.stringify(v))
+  })
+
+  /** Without a web engine only 'kb' works; the user's choice comes back once one is available. */
+  function setWebAvailable(ok: boolean) {
+    if (!ok && sourcesMode.value !== 'kb') {
+      forcedFrom = sourcesMode.value
+      sourcesMode.value = 'kb'
+    } else if (ok && forcedFrom !== null) {
+      const choice = forcedFrom
+      forcedFrom = null
+      sourcesMode.value = choice
+    }
+  }
   watch(kbIds, (v) => localStorage.setItem(KEY_KBS, JSON.stringify(v)), { deep: true })
 
   let stream: { close: () => void } | null = null
@@ -219,6 +235,15 @@ export const useDeepResearchStore = defineStore('deepResearch', () => {
     await fetchReports()
   }
 
+  /** Forgets the signed-out user's reports: closes streams and stops polling. */
+  function reset() {
+    close()
+    stopPolling()
+    reports.value = []
+    current.value = null
+    live.value = initialLiveReport()
+  }
+
   return {
     reports,
     current,
@@ -232,10 +257,12 @@ export const useDeepResearchStore = defineStore('deepResearch', () => {
     startPolling,
     stopPolling,
     pruneKbIds,
+    setWebAvailable,
     start,
     open,
     close,
     cancel,
     remove,
+    reset,
   }
 })

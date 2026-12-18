@@ -1,6 +1,9 @@
 package websearch
 
-import "github.com/salman/knowledge-base/internal/config"
+import (
+	"context"
+	"strings"
+)
 
 // ProviderInfo describes a registered provider for API responses.
 type ProviderInfo struct {
@@ -8,36 +11,80 @@ type ProviderInfo struct {
 	Name string `json:"name"`
 }
 
-// Registry holds the configured search providers in a stable order.
+// Availability describes one search engine and whether the user can use it.
+type Availability struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// Registry holds the available search providers in a stable order.
 type Registry struct {
 	defaultID string
 	providers []Provider
 }
 
-// NewRegistry registers every provider whose key/URL is set, in the order
-// tavily, serpapi, brave, searxng.
-func NewRegistry(cfg config.ResearchConfig) *Registry {
+func keyOf(keys map[string]string, id string) string {
+	return strings.TrimSpace(keys[id])
+}
+
+// ForUser registers keyed engines that have a key, plus SearXNG when the URL
+// is set, in the order tavily, serpapi, brave, searxng. Default is the first.
+func ForUser(keys map[string]string, searxngURL string) *Registry {
 	var ps []Provider
-	if cfg.TavilyAPIKey != "" {
-		ps = append(ps, NewTavily(cfg.TavilyAPIKey, ""))
+	if k := keyOf(keys, "tavily"); k != "" {
+		ps = append(ps, NewTavily(k, ""))
 	}
-	if cfg.SerpAPIKey != "" {
-		ps = append(ps, NewSerpAPI(cfg.SerpAPIKey, ""))
+	if k := keyOf(keys, "serpapi"); k != "" {
+		ps = append(ps, NewSerpAPI(k, ""))
 	}
-	if cfg.BraveAPIKey != "" {
-		ps = append(ps, NewBrave(cfg.BraveAPIKey, ""))
+	if k := keyOf(keys, "brave"); k != "" {
+		ps = append(ps, NewBrave(k, ""))
 	}
-	if cfg.SearXNGURL != "" {
-		ps = append(ps, NewSearXNG(cfg.SearXNGURL))
+	if u := strings.TrimSpace(searxngURL); u != "" {
+		ps = append(ps, NewSearXNG(u))
 	}
-	return NewRegistryFrom(cfg.SearchProvider, ps...)
+	return NewRegistryFrom("", ps...)
+}
+
+// Catalog lists all four engines with availability, in the global order.
+func Catalog(keys map[string]string, searxngURL string) []Availability {
+	keyed := []struct{ id, name string }{{"tavily", "Tavily"}, {"serpapi", "SerpAPI"}, {"brave", "Brave"}}
+	out := make([]Availability, 0, 4)
+	for _, e := range keyed {
+		a := Availability{ID: e.id, Name: e.name, Available: keyOf(keys, e.id) != ""}
+		if !a.Available {
+			a.Reason = "no_key"
+		}
+		out = append(out, a)
+	}
+	s := Availability{ID: "searxng", Name: "SearXNG", Available: strings.TrimSpace(searxngURL) != ""}
+	if !s.Available {
+		s.Reason = "not_configured"
+	}
+	return append(out, s)
+}
+
+type registryCtxKey struct{}
+
+// WithRegistry attaches a per-user registry to ctx.
+func WithRegistry(ctx context.Context, r *Registry) context.Context {
+	return context.WithValue(ctx, registryCtxKey{}, r)
+}
+
+// RegistryFrom returns the registry on ctx, or an empty one; never nil.
+func RegistryFrom(ctx context.Context) *Registry {
+	if r, ok := ctx.Value(registryCtxKey{}).(*Registry); ok && r != nil {
+		return r
+	}
+	return NewRegistryFrom("")
 }
 
 // NewRegistryFrom builds a registry from explicit providers (used by tests).
 func NewRegistryFrom(defaultID string, providers ...Provider) *Registry {
 	return &Registry{defaultID: defaultID, providers: providers}
 }
-
 func (r *Registry) find(id string) Provider {
 	if id == "" {
 		return nil

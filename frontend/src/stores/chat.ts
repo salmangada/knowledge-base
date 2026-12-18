@@ -197,6 +197,15 @@ export const useChatStore = defineStore('chat', () => {
     streamingSessionId.value = null
   }
 
+  /** Forgets everything of the signed-out user: any live answer, sessions and the thread. */
+  function reset() {
+    stopStreaming()
+    sessions.value = []
+    currentSession.value = null
+    messages.value = []
+    loadingMessages.value = false
+  }
+
   return {
     sessions,
     currentSession,
@@ -212,5 +221,6 @@ export const useChatStore = defineStore('chat', () => {
     deleteSessionById,
     sendMessage,
     stopStreaming,
+    reset,
   }
 })

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -17,6 +18,34 @@ func NewDocumentHandler(docSvc *service.DocumentService) *DocumentHandler {
 	return &DocumentHandler{docSvc: docSvc}
 }
 
+// writeNotFound answers 404 when err means the resource is missing or owned
+// by someone else (never 403, so IDs cannot be probed). It reports whether it
+// wrote the response.
+func writeNotFound(c *gin.Context, err error) bool {
+	for _, nf := range []error{service.ErrDocNotFound, service.ErrKBNotFound, service.ErrSessionNotFound} {
+		if errors.Is(err, nf) {
+			c.JSON(http.StatusNotFound, gin.H{"error": nf.Error()})
+			return true
+		}
+	}
+	return false
+}
+
+// writeDocError maps service errors: ownership mismatches become 404 (never
+// 403, so IDs cannot be probed), readiness problems 400, the rest 500.
+func writeDocError(c *gin.Context, err error) {
+	switch {
+	case writeNotFound(c, err):
+	case errors.Is(err, service.ErrDocNotProcessable):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, service.ErrInvalidUpload), errors.Is(err, service.ErrNeedEmbeddingKey):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	default:
+		log.Printf("document request failed: path=%s: %v", c.FullPath(), err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
+	}
+}
+
 func (h *DocumentHandler) Upload(c *gin.Context) {
 	kbID := c.Param("id")
 	userID := c.GetString("userID")
@@ -29,12 +58,8 @@ func (h *DocumentHandler) Upload(c *gin.Context) {
 	defer file.Close()
 
 	doc, err := h.docSvc.Upload(c.Request.Context(), userID, kbID, file, header)
-	if errors.Is(err, service.ErrInvalidUpload) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDocError(c, err)
 		return
 	}
 
@@ -46,9 +71,9 @@ func (h *DocumentHandler) List(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 
-	docs, total, err := h.docSvc.List(c.Request.Context(), kbID, page, pageSize)
+	docs, total, err := h.docSvc.List(c.Request.Context(), c.GetString("userID"), kbID, page, pageSize)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDocError(c, err)
 		return
 	}
 
@@ -61,30 +86,56 @@ func (h *DocumentHandler) List(c *gin.Context) {
 }
 
 func (h *DocumentHandler) Get(c *gin.Context) {
-	id := c.Param("id")
-	doc, err := h.docSvc.Get(c.Request.Context(), id)
+	doc, err := h.docSvc.Get(c.Request.Context(), c.GetString("userID"), c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "document not found"})
+		writeDocError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, doc)
 }
 
 func (h *DocumentHandler) GetChunks(c *gin.Context) {
-	id := c.Param("id")
-	chunks, err := h.docSvc.GetChunks(c.Request.Context(), id)
+	chunks, err := h.docSvc.GetChunks(c.Request.Context(), c.GetString("userID"), c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDocError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"chunks": chunks})
 }
 
 func (h *DocumentHandler) Delete(c *gin.Context) {
-	id := c.Param("id")
-	if err := h.docSvc.Delete(c.Request.Context(), id); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if err := h.docSvc.Delete(c.Request.Context(), c.GetString("userID"), c.Param("id")); err != nil {
+		writeDocError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "deleted"})
+}
+
+// Process starts or retries a document that is waiting for a key or failed.
+func (h *DocumentHandler) Process(c *gin.Context) {
+	doc, err := h.docSvc.Process(c.Request.Context(), c.GetString("userID"), c.Param("id"))
+	if err != nil {
+		writeDocError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, doc)
+}
+
+// ProcessPending starts every document waiting for a key, optionally within one knowledge base.
+func (h *DocumentHandler) ProcessPending(c *gin.Context) {
+	var req struct {
+		KnowledgeBaseID string `json:"knowledge_base_id"`
+	}
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
+		}
+	}
+	n, err := h.docSvc.ProcessPending(c.Request.Context(), c.GetString("userID"), req.KnowledgeBaseID)
+	if err != nil {
+		writeDocError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"started": n})
 }

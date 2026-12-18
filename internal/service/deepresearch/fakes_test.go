@@ -109,6 +109,8 @@ type fakeWeb struct {
 	queries []string
 }
 
+func (f *fakeWeb) Name() string { return "Brave" }
+
 func (f *fakeWeb) Search(_ context.Context, q string, _ websearch.Options) ([]websearch.Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -200,4 +202,16 @@ func (r *recEmitter) first(typ string) (any, bool) {
 		}
 	}
 	return nil, false
+}
+
+func (r *recEmitter) all(typ string) []any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []any
+	for _, e := range r.events {
+		if e.Type == typ {
+			out = append(out, e.Data)
+		}
+	}
+	return out
 }

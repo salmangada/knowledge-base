@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/salman/knowledge-base/internal/repository"
+	"github.com/salman/knowledge-base/internal/service"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
@@ -27,7 +28,9 @@ func NewKBSearcher(s hybridSearcher, docs repository.DocumentRepository, kbs rep
 }
 
 func (k *kbSearcher) Search(ctx context.Context, query string, kbIDs []string, topK int) ([]KBHit, error) {
-	results, err := k.search.HybridSearch(ctx, query, kbIDs, topK)
+	// A run makes many searches; skip the low-recall expansion, which would
+	// add several embedding calls to each one.
+	results, err := k.search.HybridSearch(service.WithoutQueryExpansion(ctx), query, kbIDs, topK)
 	if err != nil {
 		return nil, err
 	}

@@ -123,7 +123,7 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	wg.Wait()
 
 	// Step 5: Query expansion if vector recall is low
-	if s.config.Conversation.EnableQueryExpansion && len(vectorResults) < max(1, topK/2) {
+	if s.config.Conversation.EnableQueryExpansion && QueryExpansionAllowed(ctx) && len(vectorResults) < max(1, topK/2) {
 		log.Printf("Low recall (%d < %d), expanding query", len(vectorResults), topK/2)
 		expansionResults := s.expandAndSearch(ctx, query, kbIDs, topK, dimension, threshold)
 		if len(expansionResults) > 0 {
@@ -565,4 +565,19 @@ func deduplicateResults(results []*vectorstore.SearchResult) []*vectorstore.Sear
 	}
 
 	return unique
+}
+
+type noExpansionKey struct{}
+
+// WithoutQueryExpansion marks ctx so HybridSearch skips the low-recall query
+// expansion. Callers that search many times per request (deep research) use it
+// to avoid several extra embedding calls per search.
+func WithoutQueryExpansion(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noExpansionKey{}, true)
+}
+
+// QueryExpansionAllowed reports whether HybridSearch may expand the query.
+func QueryExpansionAllowed(ctx context.Context) bool {
+	off, _ := ctx.Value(noExpansionKey{}).(bool)
+	return !off
 }

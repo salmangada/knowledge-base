@@ -3,12 +3,14 @@ package deepresearch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/salman/knowledge-base/internal/service"
 	"github.com/salman/knowledge-base/internal/service/llm"
 	"github.com/salman/knowledge-base/internal/service/websearch"
 	"github.com/salman/knowledge-base/internal/service/websearch/fetch"
@@ -224,6 +226,37 @@ func TestPipeline_KBOutageInKBModeFailsRun(t *testing.T) {
 	_, err := p.Run(context.Background(), req, &recEmitter{})
 	if err == nil || err.Error() != "Knowledge base search failed" {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPipeline_RejectedKeysAreNamed(t *testing.T) {
+	cases := []struct {
+		name, mode    string
+		webErr, kbErr error
+		want          string
+	}{
+		{"web 401", "web", &websearch.StatusError{Provider: "brave", Status: 401}, nil, "Brave rejected your key"},
+		{"web 403", "web", fmt.Errorf("wrapped: %w", &websearch.StatusError{Provider: "brave", Status: 403}), nil, "Brave rejected your key"},
+		{"web 500 stays generic", "web", &websearch.StatusError{Provider: "brave", Status: 500}, nil, "Web search failed"},
+		{"embedding rejected", "kb", nil, fmt.Errorf("embed: %w", service.ErrEmbeddingKeyRejected), "Embedding key was rejected"},
+		{"both: web transport, embedding rejected", "both", errors.New("down"), service.ErrEmbeddingKeyRejected, "Embedding key was rejected"},
+	}
+	for _, c := range cases {
+		p := e2ePipeline()
+		p.KB = &fakeKB{err: c.kbErr}
+		var web WebSearcher
+		if c.mode != "kb" {
+			web = &fakeWeb{err: c.webErr}
+		}
+		req := e2eRequest(newFakeLLM(e2eReplies()), web)
+		req.SourcesMode = c.mode
+		if c.mode != "web" {
+			req.KBIDs = []string{"k1"}
+		}
+		_, err := p.Run(context.Background(), req, &recEmitter{})
+		if err == nil || err.Error() != c.want {
+			t.Errorf("%s: err=%v, want %q", c.name, err, c.want)
+		}
 	}
 }
 

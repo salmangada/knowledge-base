@@ -29,13 +29,9 @@ type deepResearchService interface {
 	Replay(ctx context.Context, userID, id string, after int) ([]deepresearch.Event, error)
 }
 
-type clientsProvider interface {
-	WithClients(ctx context.Context, userID string) (context.Context, error)
-}
-
 type DeepResearchHandler struct {
 	svc         deepResearchService
-	settingsSvc clientsProvider
+	settingsSvc userKeys
 }
 
 func NewDeepResearchHandler(svc *deepresearch.Service, settingsSvc *service.SettingsService) *DeepResearchHandler {
@@ -110,6 +106,18 @@ func (h *DeepResearchHandler) fail(c *gin.Context, err error) {
 	}
 }
 
+// deepResearchCaps are the capabilities a run needs for its sources_mode.
+func deepResearchCaps(mode string) []service.Capability {
+	switch strings.TrimSpace(mode) {
+	case "kb":
+		return []service.Capability{service.CapPersonalModel, service.CapEmbedding}
+	case "both":
+		return []service.Capability{service.CapPersonalModel, service.CapSearch, service.CapEmbedding}
+	default: // "web", empty, or invalid (the service rejects invalid modes)
+		return []service.Capability{service.CapPersonalModel, service.CapSearch}
+	}
+}
+
 func (h *DeepResearchHandler) Create(c *gin.Context) {
 	var in deepresearch.CreateInput
 	if err := c.ShouldBindJSON(&in); err != nil {
@@ -117,10 +125,8 @@ func (h *DeepResearchHandler) Create(c *gin.Context) {
 		return
 	}
 	userID := c.GetString("userID")
-	ctx, err := h.settingsSvc.WithClients(c.Request.Context(), userID)
-	if err != nil {
-		slog.Error("deepresearch: load user settings", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
+	ctx, ok := requireKeys(c, h.settingsSvc, deepResearchCaps(in.SourcesMode)...)
+	if !ok {
 		return
 	}
 	rep, err := h.svc.Create(ctx, userID, in)

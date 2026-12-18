@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"mime/multipart"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -16,6 +14,7 @@ import (
 	"github.com/salman/knowledge-base/internal/config"
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
+	"github.com/salman/knowledge-base/internal/storage"
 	"github.com/salman/knowledge-base/internal/service/llm"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
@@ -29,9 +28,29 @@ type DocumentService struct {
 	embedding         *EmbeddingService
 	qdrant            *vectorstore.QdrantStore
 	neo4j             *vectorstore.Neo4jStore
-	llm               llm.Client
+	base              map[llm.Provider]llm.Client // server-level clients (Ollama only)
+	keys              userKeys
 	config            *config.Config
+	files             storage.Store
+
+	// process runs the pipeline for one document; tests replace it.
+	process func(ctx context.Context, doc *models.Document)
 }
+
+// userKeys is what the document service needs from the settings service.
+type userKeys interface {
+	WithUserKeys(ctx context.Context, userID string) (context.Context, error)
+	Readiness(ctx context.Context, userID string) (Readiness, error)
+}
+
+var (
+	// ErrDocNotFound means the document is missing or owned by someone else.
+	ErrDocNotFound = errors.New("document not found")
+	// ErrKBNotFound means the knowledge base is missing or owned by someone else.
+	ErrKBNotFound = errors.New("knowledge base not found")
+	// ErrDocNotProcessable means the document is not in a state that can be (re)started.
+	ErrDocNotProcessable = errors.New("This document is already being processed")
+)
 
 func NewDocumentService(
 	docRepo repository.DocumentRepository,
@@ -42,10 +61,13 @@ func NewDocumentService(
 	embedding *EmbeddingService,
 	qdrant *vectorstore.QdrantStore,
 	neo4j *vectorstore.Neo4jStore,
-	l llm.Client,
+	base map[llm.Provider]llm.Client,
+	keys userKeys,
 	cfg *config.Config,
 ) *DocumentService {
-	return &DocumentService{
+	local := storage.Local{Dir: cfg.Storage.UploadDir}
+	s := &DocumentService{
+		files:             storage.Router{Default: local, Local: local},
 		docRepo:           docRepo,
 		chunkRepo:         chunkRepo,
 		kbRepo:            kbRepo,
@@ -54,15 +76,59 @@ func NewDocumentService(
 		embedding:         embedding,
 		qdrant:            qdrant,
 		neo4j:             neo4j,
-		llm:               l,
+		base:              base,
+		keys:              keys,
 		config:            cfg,
 	}
+	s.process = s.processDocument
+	return s
+}
+
+// modelFor picks the model client for helper steps: the user's preferred
+// provider (their own keys first, then the server's Ollama), or nil.
+func (s *DocumentService) modelFor(ctx context.Context) llm.Client {
+	provider, _ := applyPreferences(ctx, s.base, "", "")
+	return llm.ResolveContext(ctx, s.base, provider)
 }
 
 // ErrInvalidUpload marks uploads rejected before any processing (bad type or size).
 var ErrInvalidUpload = errors.New("invalid upload")
 
+// ownedKB returns ErrKBNotFound unless the knowledge base exists and belongs to userID.
+func (s *DocumentService) ownedKB(ctx context.Context, userID, kbID string) error {
+	ok, err := kbOwnedBy(ctx, s.kbRepo, userID, kbID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrKBNotFound
+	}
+	return nil
+}
+
+// ownedDoc returns ErrDocNotFound unless the document exists and belongs to userID.
+func (s *DocumentService) ownedDoc(ctx context.Context, userID, docID string) (*models.Document, error) {
+	doc, err := s.docRepo.GetByID(ctx, docID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrDocNotFound
+		}
+		return nil, err
+	}
+	if doc.UserID != userID {
+		return nil, ErrDocNotFound
+	}
+	return doc, nil
+}
+
 func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file multipart.File, header *multipart.FileHeader) (*models.Document, error) {
+	if err := s.ownedKB(ctx, userID, kbID); err != nil {
+		return nil, err
+	}
+	readiness, err := s.keys.Readiness(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load settings: %w", err)
+	}
 	if detectFileType(header.Filename) == "unknown" {
 		return nil, fmt.Errorf("%w: unsupported file type %q", ErrInvalidUpload, filepath.Ext(header.Filename))
 	}
@@ -70,22 +136,13 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 		return nil, fmt.Errorf("%w: file is larger than %d MB", ErrInvalidUpload, maxMB)
 	}
 
-	uploadDir := s.config.Storage.UploadDir
-	if err := os.MkdirAll(uploadDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create upload dir: %w", err)
-	}
-
 	fileID := uuid.New().String()
 	ext := filepath.Ext(header.Filename)
-	filePath := filepath.Join(uploadDir, fileID+ext)
-
-	dst, err := os.Create(filePath)
+	// Object keys group files per user and knowledge base; local storage keeps
+	// only the file name part.
+	key := userID + "/" + kbID + "/" + fileID + strings.ToLower(ext)
+	filePath, err := s.files.Put(ctx, key, file, header.Size, header.Header.Get("Content-Type"))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create file: %w", err)
-	}
-	defer dst.Close()
-
-	if _, err := io.Copy(dst, file); err != nil {
 		return nil, fmt.Errorf("failed to save file: %w", err)
 	}
 
@@ -102,19 +159,108 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 		FilePath:        filePath,
 		Status:          models.DocStatusPending,
 	}
+	// Without an embedding key the document waits; the user starts it later.
+	if readiness.Require(CapEmbedding) != nil {
+		doc.Status = models.DocStatusAwaitingKey
+	}
 
 	if err := s.docRepo.Create(ctx, doc); err != nil {
-		os.Remove(filePath)
+		if derr := s.files.Delete(ctx, filePath); derr != nil {
+			log.Printf("Failed to remove file after a failed upload: %v", derr)
+		}
 		return nil, fmt.Errorf("failed to save document record: %w", err)
 	}
 
-	// Process asynchronously
-	go func() {
-		bgCtx := context.Background()
-		s.processDocument(bgCtx, doc)
-	}()
+	if doc.Status == models.DocStatusPending {
+		s.start(doc, false)
+	}
 
 	return doc, nil
+}
+
+// start runs the pipeline in the background with the document owner's keys.
+// cleanup removes artifacts of an earlier attempt first (reprocessing).
+func (s *DocumentService) start(doc *models.Document, cleanup bool) {
+	go func() {
+		ctx, err := s.keys.WithUserKeys(context.Background(), doc.UserID)
+		if err != nil {
+			log.Printf("load user keys for document %s: %v", doc.ID, err)
+			s.failDocument(context.Background(), doc.ID, "Could not load your settings")
+			return
+		}
+		if cleanup {
+			s.purgeDocumentData(ctx, doc)
+		}
+		s.process(ctx, doc)
+	}()
+}
+
+// Process starts (or restarts) a document that is waiting for a key or failed.
+func (s *DocumentService) Process(ctx context.Context, userID, docID string) (*models.Document, error) {
+	doc, err := s.ownedDoc(ctx, userID, docID)
+	if err != nil {
+		return nil, err
+	}
+	readiness, err := s.keys.Readiness(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load settings: %w", err)
+	}
+	if err := readiness.Require(CapEmbedding); err != nil {
+		return nil, err
+	}
+	ok, err := s.docRepo.SetStatusIf(ctx, doc.ID,
+		[]models.DocumentStatus{models.DocStatusAwaitingKey, models.DocStatusFailed}, models.DocStatusPending)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrDocNotProcessable
+	}
+	doc.Status = models.DocStatusPending
+	doc.ErrorMessage = ""
+	s.start(doc, true)
+	return doc, nil
+}
+
+// ProcessPending starts every awaiting_key document of the user (optionally
+// within one knowledge base) and returns how many were started.
+func (s *DocumentService) ProcessPending(ctx context.Context, userID, kbID string) (int, error) {
+	if kbID != "" {
+		if err := s.ownedKB(ctx, userID, kbID); err != nil {
+			return 0, err
+		}
+	}
+	readiness, err := s.keys.Readiness(ctx, userID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to load settings: %w", err)
+	}
+	if err := readiness.Require(CapEmbedding); err != nil {
+		return 0, err
+	}
+	docs, err := s.docRepo.ListByUserAndStatus(ctx, userID, kbID, models.DocStatusAwaitingKey)
+	if err != nil {
+		return 0, err
+	}
+	started := 0
+	for _, doc := range docs {
+		ok, err := s.docRepo.SetStatusIf(ctx, doc.ID,
+			[]models.DocumentStatus{models.DocStatusAwaitingKey}, models.DocStatusPending)
+		if err != nil {
+			return started, err
+		}
+		if !ok {
+			continue
+		}
+		doc.Status = models.DocStatusPending
+		s.start(doc, true)
+		started++
+	}
+	return started, nil
+}
+
+// RecoverOnStartup fails documents a previous server run left pending or processing.
+func (s *DocumentService) RecoverOnStartup(ctx context.Context) (int64, error) {
+	return s.docRepo.MarkInterrupted(ctx)
 }
 
 func (s *DocumentService) processDocument(ctx context.Context, doc *models.Document) {
@@ -127,7 +273,7 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 	}
 
 	// Step 1: Read file content
-	fileContent, err := os.ReadFile(doc.FilePath)
+	fileContent, err := s.files.Get(ctx, doc.FilePath)
 	if err != nil {
 		s.failDocument(ctx, doc.ID, fmt.Sprintf("failed to read file: %v", err))
 		return
@@ -200,7 +346,13 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 	log.Printf("Generating embeddings for %d chunks", len(chunkContents))
 	embeddings, err := s.embedding.BatchEmbedWithPool(ctx, chunkContents)
 	if err != nil {
-		s.failDocument(ctx, doc.ID, fmt.Sprintf("embedding generation failed: %v", err))
+		if errors.Is(err, ErrEmbeddingKeyRejected) {
+			s.failDocument(ctx, doc.ID, ErrEmbeddingKeyRejected.Error())
+		} else if errors.Is(err, ErrNoEmbeddingKey) {
+			s.failDocument(ctx, doc.ID, ErrNoEmbeddingKey.Error())
+		} else {
+			s.failDocument(ctx, doc.ID, fmt.Sprintf("embedding generation failed: %v", err))
+		}
 		return
 	}
 
@@ -240,9 +392,12 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 	}
 
 	// Step 6: (Optional) Extract entities for Neo4j
-	log.Printf("Neo4j entity extraction check: neo4j=%v, enable=%v, llm=%v", s.neo4j != nil, s.config.Neo4j.Enable, s.llm != nil)
+	hasModel := s.modelFor(ctx) != nil
+	if !hasModel {
+		log.Printf("No model available for %s: skipping question generation, entity and resume extraction", doc.FileName)
+	}
 	if s.neo4j != nil && s.config.Neo4j.Enable {
-		if s.llm == nil {
+		if !hasModel {
 			log.Printf("Skipping entity extraction: no LLM client configured")
 		} else {
 			s.extractAndStoreEntities(ctx, doc, chunks)
@@ -276,8 +431,8 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 
 // processResumeDocument extracts structured resume data and creates resume-specific Neo4j entities.
 func (s *DocumentService) processResumeDocument(ctx context.Context, doc *models.Document, chunks []*models.Chunk) {
-	if s.llm == nil || s.resumeProfileRepo == nil {
-		log.Printf("Skipping resume processing: llm=%v, profileRepo=%v", s.llm != nil, s.resumeProfileRepo != nil)
+	model := s.modelFor(ctx)
+	if model == nil || s.resumeProfileRepo == nil {
 		return
 	}
 
@@ -292,7 +447,7 @@ func (s *DocumentService) processResumeDocument(ctx context.Context, doc *models
 
 	// Extract structured resume data via LLM
 	prompt := strings.Replace(s.config.Prompts.ResumeExtraction, "{{.Text}}", combinedText.String(), 1)
-	resp, err := s.llm.Chat(ctx, []llm.Message{
+	resp, err := model.Chat(ctx, []llm.Message{
 		{Role: "user", Content: prompt},
 	}, llm.Options{Temperature: 0.1, MaxTokens: 4096})
 	if err != nil {
@@ -535,6 +690,10 @@ func (s *DocumentService) extractResumeEntities(ctx context.Context, doc *models
 }
 
 func (s *DocumentService) extractAndStoreEntities(ctx context.Context, doc *models.Document, chunks []*models.Chunk) {
+	model := s.modelFor(ctx)
+	if model == nil {
+		return
+	}
 	log.Printf("Extracting entities for document: %s", doc.FileName)
 
 	// Combine a sample of chunks for entity extraction
@@ -550,7 +709,7 @@ func (s *DocumentService) extractAndStoreEntities(ctx context.Context, doc *mode
 
 	prompt := strings.Replace(s.config.Prompts.EntityExtraction, "{{.Text}}", combinedText.String(), 1)
 
-	resp, err := s.llm.Chat(ctx, []llm.Message{
+	resp, err := model.Chat(ctx, []llm.Message{
 		{Role: "user", Content: prompt},
 	}, llm.Options{Temperature: 0.1, MaxTokens: 2048})
 	if err != nil {
@@ -609,7 +768,10 @@ func parseEntities(response string, documentID string, chunks []*models.Chunk) [
 	return entities
 }
 
-func (s *DocumentService) List(ctx context.Context, kbID string, page, pageSize int) ([]*models.Document, int64, error) {
+func (s *DocumentService) List(ctx context.Context, userID, kbID string, page, pageSize int) ([]*models.Document, int64, error) {
+	if err := s.ownedKB(ctx, userID, kbID); err != nil {
+		return nil, 0, err
+	}
 	if page < 1 {
 		page = 1
 	}
@@ -619,53 +781,59 @@ func (s *DocumentService) List(ctx context.Context, kbID string, page, pageSize 
 	return s.docRepo.ListByKnowledgeBase(ctx, kbID, page, pageSize)
 }
 
-func (s *DocumentService) Get(ctx context.Context, id string) (*models.Document, error) {
-	return s.docRepo.GetByID(ctx, id)
+func (s *DocumentService) Get(ctx context.Context, userID, id string) (*models.Document, error) {
+	return s.ownedDoc(ctx, userID, id)
 }
 
-func (s *DocumentService) GetChunks(ctx context.Context, docID string) ([]*models.Chunk, error) {
+func (s *DocumentService) GetChunks(ctx context.Context, userID, docID string) ([]*models.Chunk, error) {
+	if _, err := s.ownedDoc(ctx, userID, docID); err != nil {
+		return nil, err
+	}
 	return s.chunkRepo.ListByDocumentID(ctx, docID)
 }
 
-func (s *DocumentService) Delete(ctx context.Context, id string) error {
-	doc, err := s.docRepo.GetByID(ctx, id)
+// purgeDocumentData removes everything derived from a document: vectors, graph
+// entities, resume profile and chunks. Failures are logged, not fatal.
+func (s *DocumentService) purgeDocumentData(ctx context.Context, doc *models.Document) {
+	if s.qdrant != nil && s.embedding != nil {
+		if err := s.qdrant.DeleteByDocumentID(ctx, s.embedding.Dimension(), doc.ID); err != nil {
+			log.Printf("Failed to delete vectors from qdrant: %v", err)
+		}
+	}
+	if s.neo4j != nil && s.config.Neo4j.Enable {
+		if err := s.neo4j.DeleteByDocumentID(ctx, doc.KnowledgeBaseID, doc.ID); err != nil {
+			log.Printf("Failed to delete entities from neo4j: %v", err)
+		}
+	}
+	if s.resumeProfileRepo != nil {
+		if err := s.resumeProfileRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
+			log.Printf("Failed to delete resume profile: %v", err)
+		}
+	}
+	if err := s.chunkRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
+		log.Printf("Failed to delete chunks: %v", err)
+	}
+}
+
+func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
+	doc, err := s.ownedDoc(ctx, userID, id)
 	if err != nil {
 		return err
 	}
 
-	// Delete vectors from Qdrant
-	dimension := s.embedding.Dimension()
-	if err := s.qdrant.DeleteByDocumentID(ctx, dimension, id); err != nil {
-		log.Printf("Failed to delete vectors from qdrant: %v", err)
+	s.purgeDocumentData(ctx, doc)
+
+	// Delete the stored file (disk or object storage, wherever it was saved).
+	if err := s.files.Delete(ctx, doc.FilePath); err != nil {
+		log.Printf("Failed to delete file for document %s: %v", doc.ID, err)
 	}
 
-	// Delete entities from Neo4j
-	if s.neo4j != nil && s.config.Neo4j.Enable {
-		if err := s.neo4j.DeleteByDocumentID(ctx, doc.KnowledgeBaseID, id); err != nil {
-			log.Printf("Failed to delete entities from neo4j: %v", err)
+	// The count only rises when processing succeeds, so only a ready
+	// document takes one away.
+	if doc.Status == models.DocStatusReady {
+		if err := s.kbRepo.IncrementDocCount(ctx, doc.KnowledgeBaseID, -1); err != nil {
+			log.Printf("Failed to decrement KB doc count: %v", err)
 		}
-	}
-
-	// Delete resume profile if exists
-	if s.resumeProfileRepo != nil {
-		if err := s.resumeProfileRepo.DeleteByDocumentID(ctx, id); err != nil {
-			log.Printf("Failed to delete resume profile: %v", err)
-		}
-	}
-
-	// Delete chunks from DB
-	if err := s.chunkRepo.DeleteByDocumentID(ctx, id); err != nil {
-		log.Printf("Failed to delete chunks: %v", err)
-	}
-
-	// Delete file from disk
-	if doc.FilePath != "" {
-		os.Remove(doc.FilePath)
-	}
-
-	// Decrement KB doc count
-	if err := s.kbRepo.IncrementDocCount(ctx, doc.KnowledgeBaseID, -1); err != nil {
-		log.Printf("Failed to decrement KB doc count: %v", err)
 	}
 
 	return s.docRepo.Delete(ctx, id)
@@ -761,7 +929,8 @@ func questionsFromMetadata(metadata string) []string {
 // stores them in the chunk metadata. These questions are embedded and used to
 // enrich rerank passages, narrowing the gap between query wording and content.
 func (s *DocumentService) enrichChunksWithQuestions(ctx context.Context, doc *models.Document, chunks []*models.Chunk) {
-	if s.llm == nil || len(chunks) == 0 {
+	model := s.modelFor(ctx)
+	if model == nil || len(chunks) == 0 {
 		return
 	}
 
@@ -780,7 +949,7 @@ func (s *DocumentService) enrichChunksWithQuestions(ctx context.Context, doc *mo
 			fmt.Fprintf(&prompt, "[%d] %s\n\n", i, truncate(c.Content, 400))
 		}
 
-		resp, err := s.llm.Chat(ctx, []llm.Message{
+		resp, err := model.Chat(ctx, []llm.Message{
 			{Role: "user", Content: prompt.String()},
 		}, llm.Options{Temperature: 0.2, MaxTokens: 1024})
 		if err != nil {
@@ -840,4 +1009,9 @@ func mergeChunkMetadata(metadata, key string, value interface{}) string {
 		return metadata
 	}
 	return string(out)
+}
+
+// SetStorage replaces where uploaded files are kept (default: local disk).
+func (s *DocumentService) SetStorage(files storage.Store) {
+	s.files = files
 }

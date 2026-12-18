@@ -44,7 +44,7 @@ func (e *ValidationError) Error() string { return e.Msg }
 
 var (
 	ErrNoPersonalKey  = errors.New("Deep research uses your own API key. Add one in Settings.")
-	ErrWebUnavailable = errors.New("Web search isn't configured on this server")
+	ErrWebUnavailable = errors.New("Add a search key in Settings")
 	// ErrNotFound is also returned for another user's report so existence is
 	// never leaked.
 	ErrNotFound = errors.New("report not found")
@@ -62,14 +62,13 @@ type kbOwnerLookup interface {
 type Service struct {
 	repo     repository.ResearchReportRepository
 	runner   *Runner
-	registry *websearch.Registry
 	settings personalLister
 	kbs      kbOwnerLookup
 	cfg      config.DeepResearchConfig
 }
 
-func NewService(repo repository.ResearchReportRepository, runner *Runner, registry *websearch.Registry, settings personalLister, kbs kbOwnerLookup, cfg config.DeepResearchConfig) *Service {
-	return &Service{repo: repo, runner: runner, registry: registry, settings: settings, kbs: kbs, cfg: cfg}
+func NewService(repo repository.ResearchReportRepository, runner *Runner, settings personalLister, kbs kbOwnerLookup, cfg config.DeepResearchConfig) *Service {
+	return &Service{repo: repo, runner: runner, settings: settings, kbs: kbs, cfg: cfg}
 }
 
 func presetDisplayName(key string) string {
@@ -137,7 +136,7 @@ func (s *Service) Create(ctx context.Context, userID string, in CreateInput) (*m
 	var web WebSearcher
 	searchProvider := ""
 	if mode == "web" || mode == "both" {
-		p := s.registry.Get(in.SearchProvider)
+		p := websearch.RegistryFrom(ctx).Get(in.SearchProvider)
 		if p == nil {
 			return nil, ErrWebUnavailable
 		}

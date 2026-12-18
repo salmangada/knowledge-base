@@ -16,10 +16,11 @@ Knowledge Base system, accurate to the current implementation.
 9. [Re-ranking](#re-ranking)
 10. [Chat Pipeline](#chat-pipeline)
 11. [Deep Research](#deep-research)
-12. [Model Settings](#model-settings)
-13. [Evaluation Harness](#evaluation-harness)
-14. [Configuration Reference](#configuration-reference)
-15. [Key Fixes & Upgrades](#key-fixes--upgrades)
+12. [Keys](#keys)
+13. [Model Settings](#model-settings)
+14. [Evaluation Harness](#evaluation-harness)
+15. [Configuration Reference](#configuration-reference)
+16. [Key Fixes & Upgrades](#key-fixes--upgrades)
 
 ---
 
@@ -207,8 +208,9 @@ non-contiguous (e.g. image captions interleaved with text).
 | Ollama | `nomic-embed-text` | 768 (auto-detected at startup) |
 | OpenAI-compatible | `EMBEDDING_MODEL` | `EMBEDDING_DIMENSIONS` |
 
-Provider selection: if `OLLAMA_ENABLE=true` and no OpenAI key → Ollama;
-otherwise OpenAI. Can be overridden with `EMBEDDING_PROVIDER`.
+Provider selection: `EMBEDDING_PROVIDER` (`auto` or empty means OpenAI; set
+`ollama` explicitly for Ollama). The deployment fixes the model and dimension;
+the API key is the user's own (see [Keys](#keys)).
 
 ### Contextual enrichment
 
@@ -541,11 +543,12 @@ hard per-run caps live under `deep_research:` in `config/config.yaml`.
   toward `pages_read`; only fetches count against `max_pages`.
 - **Who pays.** Deep research runs only on the user's **own** model key (a key
   saved in Settings, or their own Ollama URL). It never falls back to the
-  server's keys, unlike chat: `POST /reports` answers `400` "Deep research uses
-  your own API key. Add one in Settings." when none resolves, and the runner
-  resolves the client once at start. Web search is the exception: it uses the
-  server's search keys (`TAVILY_API_KEY`, `BRAVE_API_KEY`, `SEARXNG_URL`, ...),
-  capped by `max_web_searches`. KB-only runs make no paid search calls.
+  server's Ollama: `POST /reports` answers `400` "Deep research uses your own
+  API key. Add one in Settings." when none resolves, and the runner resolves
+  the client once at start. Web search uses the user's own search keys
+  (Tavily, SerpAPI, Brave; or the deployment's `SEARXNG_URL`), capped by
+  `max_web_searches`. Runs over knowledge bases also need the user's embedding
+  key. KB-only runs make no paid search calls.
 - **Limits.** One active run per user, `max_concurrent_runs` (2) server-wide,
   `run_timeout` 15m ("Took too long").
 - **Single instance.** The runner keeps live runs and their SSE subscribers in
@@ -562,7 +565,37 @@ hard per-run caps live under `deep_research:` in `config/config.yaml`.
   notes (each is that placeholder or failed), the run fails with "Couldn't
   gather enough sources to write a report" and nothing is assembled. If every
   search in a run failed, the run fails with "Web search failed" (or
-  "Knowledge base search failed") instead of completing.
+  "Knowledge base search failed") instead of completing; when a provider
+  refused the key it says so instead: "<Engine> rejected your key" (the same
+  wording as quick research) or "Embedding key was rejected".
+
+---
+
+## Keys
+
+No paid API key lives in `.env`. Each user saves their own in Settings
+(embeddings, model providers, search engines), encrypted with AES-GCM. At the
+start of a request `SettingsService.WithUserKeys` decrypts them and carries
+them in the request context (`llm.WithClients`, an embedding key, a search
+registry); services read only from the context, never from config.
+
+| Capability | Ready when |
+|---|---|
+| `embedding` | user saved an embedding key, or the deployment's embeddings need no key (Ollama, keyless openai-compatible) |
+| `model` | personal model key, personal Ollama URL, or the server's Ollama is enabled |
+| `personal_model` | as `model`, but the server's Ollama does not count |
+| `search` | user saved a search key, or `SEARXNG_URL` is set |
+
+Chat needs `embedding` and `model`; quick research `model` and `search`; deep
+research `personal_model` plus `search` (web) and/or `embedding` (KBs).
+
+Document status flow:
+
+```
+upload ─┬─ embedding ready ──▶ pending ─▶ processing ─▶ ready | failed
+        └─ not ready ────────▶ awaiting_key
+awaiting_key | failed ── Process ──▶ pending ─▶ …
+```
 
 ---
 
@@ -574,8 +607,8 @@ hard per-run caps live under `deep_research:` in `config/config.yaml`.
   key hints, models, and base URLs — never the raw keys.
 - `PUT /api/v1/settings` stores keys encrypted with **AES-GCM** (key derived
   from `JWT_SECRET`) and the default provider/model.
-- Chat/research attach per-user clients via context (`llm.WithClients` +
-  `ResolveContext`), falling back to server env keys.
+- Chat/research attach per-user clients via context (`SettingsService.WithUserKeys`
+  → `llm.WithClients`). There is no fallback to server env keys.
 
 Providers: OpenAI, Anthropic Claude, DeepSeek, Ollama.
 

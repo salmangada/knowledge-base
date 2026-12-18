@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import * as docsApi from '../api/documents'
+import { errorMessage, useToastStore } from './toast'
 import type { KnowledgeBase, Document, ResumeProfile } from '../types'
 
 export interface UploadItem {
@@ -29,6 +30,7 @@ export const useDocumentStore = defineStore('documents', () => {
   const loading = ref(false)
   const profiles = ref<ResumeProfile[]>([])
   const uploads = ref<UploadItem[]>([])
+  const processingIds = ref<string[]>([])
 
   const hasActiveDocs = computed(() =>
     documents.value.some((d) => d.status === 'pending' || d.status === 'processing')
@@ -113,24 +115,47 @@ export const useDocumentStore = defineStore('documents', () => {
   }
 
   // Poll while any document is still being processed, then refresh counts.
+  // Exactly one loop runs at a time: `polling` stays true while a timer is
+  // pending or a fetch is in flight, so the fetchDocuments call inside a tick
+  // (which calls startPolling) cannot start a second loop. The delay grows
+  // from 2.5s to 15s so a long job costs a request every 15s, not every 2.5s.
+  const POLL_MIN_MS = 2500
+  const POLL_MAX_MS = 15000
+  let polling = false
+  let pollDelay = POLL_MIN_MS
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   function startPolling() {
-    if (pollTimer) return
-    const tick = async () => {
-      pollTimer = null
-      const kb = selectedKB.value
-      if (!kb) return
-      await fetchDocuments(kb.id, 1, true).catch(() => {})
-      if (hasActiveDocs.value) {
-        pollTimer = setTimeout(tick, 2500)
-      } else {
-        fetchKnowledgeBases()
-        if (kb.type === 'resume') fetchProfiles(kb.id)
-      }
+    if (polling) return
+    polling = true
+    pollDelay = POLL_MIN_MS
+    pollTimer = setTimeout(tick, pollDelay)
+  }
+  async function tick() {
+    pollTimer = null
+    const kb = selectedKB.value
+    if (!polling || !kb) {
+      polling = false
+      return
     }
-    pollTimer = setTimeout(tick, 2500)
+    await fetchDocuments(kb.id, 1, true).catch(() => {})
+    if (!polling) return // stopped while the request was in flight
+    if (selectedKB.value?.id !== kb.id) {
+      // Switched knowledge base meanwhile: follow the new one, if it needs it.
+      polling = false
+      if (hasActiveDocs.value) startPolling()
+      return
+    }
+    if (hasActiveDocs.value) {
+      pollDelay = Math.min(Math.round(pollDelay * 1.5), POLL_MAX_MS)
+      pollTimer = setTimeout(tick, pollDelay)
+      return
+    }
+    polling = false
+    fetchKnowledgeBases()
+    if (kb.type === 'resume') fetchProfiles(kb.id)
   }
   function stopPolling() {
+    polling = false
     if (pollTimer) clearTimeout(pollTimer)
     pollTimer = null
   }
@@ -173,6 +198,53 @@ export const useDocumentStore = defineStore('documents', () => {
     if (selectedKB.value?.type === 'resume') fetchProfiles(selectedKB.value.id)
   }
 
+  /** Starts processing one document (awaiting_key or failed). Errors become toasts. */
+  async function process(id: string): Promise<void> {
+    if (processingIds.value.includes(id)) return
+    processingIds.value.push(id)
+    const toast = useToastStore()
+    try {
+      const { data } = await docsApi.processDocument(id)
+      const idx = documents.value.findIndex((d) => d.id === id)
+      if (idx !== -1) documents.value[idx] = data
+      startPolling()
+    } catch (err: any) {
+      if (err?.response?.status === 404) {
+        await refreshDocuments().catch(() => {})
+      } else {
+        toast.error('Could not start processing', errorMessage(err))
+      }
+    } finally {
+      processingIds.value = processingIds.value.filter((x) => x !== id)
+    }
+  }
+
+  /** Starts every waiting document of a KB. Resolves the started count (0 on error). */
+  async function processPending(kbId: string): Promise<number> {
+    const toast = useToastStore()
+    try {
+      const { data } = await docsApi.processPending(kbId)
+      toast.success(`Started processing ${data.started} document${data.started === 1 ? '' : 's'}`)
+      await fetchDocuments(kbId, 1, true).catch(() => {})
+      startPolling()
+      return data.started
+    } catch (err) {
+      toast.error('Could not start processing', errorMessage(err))
+      return 0
+    }
+  }
+
+  function reset() {
+    stopPolling()
+    knowledgeBases.value = []
+    selectedKB.value = null
+    documents.value = []
+    totalDocs.value = 0
+    profiles.value = []
+    uploads.value = []
+    processingIds.value = []
+  }
+
   async function refreshDocuments() {
     if (selectedKB.value) {
       await fetchDocuments(selectedKB.value.id)
@@ -187,6 +259,7 @@ export const useDocumentStore = defineStore('documents', () => {
     loading,
     profiles,
     uploads,
+    processingIds,
     hasActiveDocs,
     fetchKnowledgeBases,
     createKnowledgeBase,
@@ -199,6 +272,10 @@ export const useDocumentStore = defineStore('documents', () => {
     removeDocument,
     refreshDocuments,
     fetchProfiles,
+    startPolling,
     stopPolling,
+    process,
+    processPending,
+    reset,
   }
 })

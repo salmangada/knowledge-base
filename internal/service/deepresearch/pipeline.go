@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/salman/knowledge-base/internal/config"
+	"github.com/salman/knowledge-base/internal/service"
 	"github.com/salman/knowledge-base/internal/service/llm"
+	"github.com/salman/knowledge-base/internal/service/websearch"
 )
 
 // Request describes one research run.
@@ -66,6 +68,10 @@ type runState struct {
 	given map[int]bool
 	// Search outcomes across the run (scout included). Guarded by mu.
 	searchOK, webFailed, kbFailed int
+	// webRejected is the first 401/403 from the search engine; kbRejected
+	// records that the embedding provider refused the user's key.
+	webRejected error
+	kbRejected  bool
 }
 
 var urlRe = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://\S+`)
@@ -83,8 +89,12 @@ func (st *runState) searchDone(ctx context.Context, kb bool, err error) {
 		return // cancelled or timed out: not an outage
 	case kb:
 		st.kbFailed++
+		st.kbRejected = st.kbRejected || errors.Is(err, service.ErrEmbeddingKeyRejected)
 	default:
 		st.webFailed++
+		if st.webRejected == nil && websearch.KeyRejected(err) {
+			st.webRejected = err
+		}
 	}
 	kind := "web"
 	if kb {
@@ -102,6 +112,11 @@ func (st *runState) searchOutage() error {
 	switch {
 	case st.searchOK > 0:
 		return nil
+	case st.webRejected != nil:
+		// Same wording as quick research.
+		return errors.New(websearch.FailureMessage(st.req.Web.Name(), st.webRejected))
+	case st.kbRejected:
+		return service.ErrEmbeddingKeyRejected
 	case st.webFailed > 0:
 		return errors.New("Web search failed")
 	case st.kbFailed > 0:

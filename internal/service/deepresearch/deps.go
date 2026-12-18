@@ -9,6 +9,7 @@ import (
 
 // WebSearcher runs a web search through the configured provider.
 type WebSearcher interface {
+	Name() string // display name, e.g. "Brave"
 	Search(ctx context.Context, q string, o websearch.Options) ([]websearch.Result, error)
 }
 

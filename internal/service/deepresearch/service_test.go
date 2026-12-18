@@ -83,6 +83,7 @@ type svcFixture struct {
 	svc  *Service
 	repo *svcRepo
 	pipe *fakePipe
+	reg  *websearch.Registry
 }
 
 func newSvc(t *testing.T, personal []string, reg *websearch.Registry) svcFixture {
@@ -97,12 +98,13 @@ func newSvc(t *testing.T, personal []string, reg *websearch.Registry) svcFixture
 	}
 	runner, _ := newTestRunner(pipe, cfg)
 	repo := newSvcRepo()
-	svc := NewService(repo, runner, reg, fakeSettings{personal}, ownerKBs{map[string]string{"kb1": "u1", "kb2": "u2"}}, cfg)
-	return svcFixture{svc, repo, pipe}
+	svc := NewService(repo, runner, fakeSettings{personal}, ownerKBs{map[string]string{"kb1": "u1", "kb2": "u2"}}, cfg)
+	return svcFixture{svc, repo, pipe, reg}
 }
 
-func userCtx() context.Context {
-	ctx := llm.WithClients(context.Background(), map[llm.Provider]llm.Client{
+func userCtx(reg *websearch.Registry) context.Context {
+	ctx := websearch.WithRegistry(context.Background(), reg)
+	ctx = llm.WithClients(ctx, map[llm.Provider]llm.Client{
 		llm.ProviderOpenAI: newFakeLLM(nil), llm.ProviderOllama: newFakeLLM(nil),
 	})
 	return llm.WithPreferences(ctx, llm.Preferences{Models: map[string]string{"openai": "gpt-x"}})
@@ -112,7 +114,7 @@ const goodQuery = "What is reciprocal rank fusion?"
 
 func TestCreate_RequiresPersonalKey(t *testing.T) {
 	f := newSvc(t, nil, websearch.NewRegistryFrom("", stubSearch{}))
-	_, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery})
+	_, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery})
 	if !errors.Is(err, ErrNoPersonalKey) {
 		t.Fatalf("err = %v", err)
 	}
@@ -124,7 +126,7 @@ func TestCreate_RequiresPersonalKey(t *testing.T) {
 func TestCreate_RejectsOtherUsersKB(t *testing.T) {
 	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom("", stubSearch{}))
 	for _, id := range []string{"kb2", "missing"} {
-		_, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery, SourcesMode: "kb", KBIDs: []string{id}})
+		_, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery, SourcesMode: "kb", KBIDs: []string{id}})
 		var ve *ValidationError
 		if !errors.As(err, &ve) || ve.Msg != "Unknown knowledge base" {
 			t.Fatalf("%s: err = %v", id, err)
@@ -134,7 +136,7 @@ func TestCreate_RejectsOtherUsersKB(t *testing.T) {
 
 func TestCreate_KBOnlyWithoutWebEngine(t *testing.T) {
 	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom(""))
-	rep, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery, SourcesMode: "kb", KBIDs: []string{"kb1"}})
+	rep, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery, SourcesMode: "kb", KBIDs: []string{"kb1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +146,7 @@ func TestCreate_KBOnlyWithoutWebEngine(t *testing.T) {
 	f.cancelAndWait(t, "u1", rep.ID)
 
 	f2 := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom(""))
-	_, err = f2.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery, SourcesMode: "web"})
+	_, err = f2.svc.Create(userCtx(f2.reg), "u1", CreateInput{Query: goodQuery, SourcesMode: "web"})
 	if !errors.Is(err, ErrWebUnavailable) {
 		t.Fatalf("err = %v", err)
 	}
@@ -152,7 +154,7 @@ func TestCreate_KBOnlyWithoutWebEngine(t *testing.T) {
 
 func TestCreate_QueryLength(t *testing.T) {
 	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom("", stubSearch{}))
-	_, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: "123456789"})
+	_, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: "123456789"})
 	var ve *ValidationError
 	if !errors.As(err, &ve) {
 		t.Fatalf("err = %v", err)
@@ -161,12 +163,12 @@ func TestCreate_QueryLength(t *testing.T) {
 
 func TestCreate_BusyDeletesRow(t *testing.T) {
 	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom("", stubSearch{}))
-	first, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery})
+	first, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.cancelAndWait(t, "u1", first.ID)
-	_, err = f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery})
+	_, err = f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery})
 	var busy *ErrUserBusy
 	if !errors.As(err, &busy) || busy.ReportID != first.ID {
 		t.Fatalf("err = %v", err)
@@ -183,7 +185,7 @@ func TestCreate_OllamaGetsNumCtx(t *testing.T) {
 		got <- req
 		return okResult(), nil
 	}
-	if _, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery, Provider: "ollama", Preset: "quick"}); err != nil {
+	if _, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery, Provider: "ollama", Preset: "quick"}); err != nil {
 		t.Fatal(err)
 	}
 	req := <-got
@@ -194,7 +196,7 @@ func TestCreate_OllamaGetsNumCtx(t *testing.T) {
 
 func TestGet_OtherUserIsNotFound(t *testing.T) {
 	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom("", stubSearch{}))
-	rep, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery})
+	rep, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +247,7 @@ func (f svcFixture) cancelAndWait(t *testing.T, user, id string) {
 
 func TestCreate_UnknownPresetListsKeys(t *testing.T) {
 	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom("", stubSearch{}))
-	_, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery, Preset: "huge"})
+	_, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery, Preset: "huge"})
 	var ve *ValidationError
 	if !errors.As(err, &ve) || ve.Msg != "Unknown preset (use one of: quick, standard)" {
 		t.Fatalf("err = %v", err)
@@ -254,7 +256,7 @@ func TestCreate_UnknownPresetListsKeys(t *testing.T) {
 
 func TestCreate_ReturnsTimestamps(t *testing.T) {
 	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom("", stubSearch{}))
-	rep, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery})
+	rep, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,14 +268,47 @@ func TestCreate_ReturnsTimestamps(t *testing.T) {
 
 func TestCreate_ModelTooLong(t *testing.T) {
 	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom("", stubSearch{}))
-	_, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery, Model: strings.Repeat("m", 101)})
+	_, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery, Model: strings.Repeat("m", 101)})
 	var ve *ValidationError
 	if !errors.As(err, &ve) || f.repo.count() != 0 {
 		t.Fatalf("err = %v rows=%d", err, f.repo.count())
 	}
-	rep, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery, Model: strings.Repeat("é", 100)})
+	rep, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery, Model: strings.Repeat("é", 100)})
 	if err != nil {
 		t.Fatalf("100 characters must be accepted: %v", err)
+	}
+	f.cancelAndWait(t, "u1", rep.ID)
+}
+
+type namedSearch struct{ id string }
+
+func (n namedSearch) ID() string   { return n.id }
+func (n namedSearch) Name() string { return n.id }
+func (namedSearch) Search(context.Context, string, websearch.Options) ([]websearch.Result, error) {
+	return nil, nil
+}
+
+// The engine chosen from the user's registry in ctx reaches the run request.
+func TestCreate_PassesChosenEngineToRun(t *testing.T) {
+	reg := websearch.NewRegistryFrom("", namedSearch{"tavily"}, namedSearch{"serpapi"})
+	f := newSvc(t, []string{"openai"}, reg)
+	got := make(chan string, 1)
+	f.pipe.fn = func(ctx context.Context, req Request, em Emitter) (*Result, error) {
+		got <- req.Web.(websearch.Provider).ID()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	rep, err := f.svc.Create(userCtx(reg), "u1", CreateInput{Query: goodQuery, SearchProvider: "serpapi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case id := <-got:
+		if id != "serpapi" {
+			t.Fatalf("engine = %q", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run never started")
 	}
 	f.cancelAndWait(t, "u1", rep.ID)
 }

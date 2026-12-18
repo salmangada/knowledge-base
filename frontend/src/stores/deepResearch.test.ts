@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { nextTick } from 'vue'
 
 vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {}, removeItem: () => {} })
 
@@ -20,7 +21,12 @@ vi.mock('../api/deepResearch', async (orig) => {
   }
 })
 
+vi.mock('../api/documents', () => ({}))
+vi.mock('../api/settings', () => ({ getSettings: vi.fn(), updateSettings: vi.fn() }))
+vi.mock('../api/auth', () => ({ login: vi.fn(), register: vi.fn(), getMe: vi.fn() }))
+
 import { useDeepResearchStore, LOAD_FAILED, LOST_CONNECTION } from './deepResearch'
+import { useAuthStore } from './auth'
 
 const rep = (id: string, status = 'running') => ({ id, status, error: '' })
 const flush = () => new Promise((r) => setTimeout(r, 0))
@@ -179,5 +185,61 @@ describe('deepResearch store', () => {
     st.kbIds = ['a', 'gone', 'b']
     st.pruneKbIds(['a', 'b', 'c'])
     expect(st.kbIds).toEqual(['a', 'b'])
+  })
+
+  it('reset closes the stream and clears reports, current and live', async () => {
+    getReport.mockResolvedValue(rep('A'))
+    listReports.mockResolvedValue([rep('A')])
+    const st = useDeepResearchStore()
+    await st.fetchReports()
+    await st.open('A')
+    st.live.sections = [{ heading: 'x' } as any]
+    expect(streams[0].closed).toBe(false)
+    st.reset()
+    expect(streams[0].closed).toBe(true)
+    expect(st.reports).toEqual([])
+    expect(st.current).toBeNull()
+    expect(st.live.sections).toEqual([])
+    expect(st.loading).toBe(false)
+  })
+
+  it('logout resets the deep research store', async () => {
+    getReport.mockResolvedValue(rep('A'))
+    listReports.mockResolvedValue([rep('A')])
+    const st = useDeepResearchStore()
+    await st.fetchReports()
+    await st.open('A')
+    useAuthStore().logout()
+    expect(streams[0].closed).toBe(true)
+    expect(st.reports).toEqual([])
+    expect(st.current).toBeNull()
+  })
+
+  it('a source mode forced to kb is not saved, and the choice returns with an engine', async () => {
+    const setItem = vi.spyOn(localStorage, 'setItem')
+    const st = useDeepResearchStore()
+    st.sourcesMode = 'both'
+    await nextTick()
+    expect(setItem).toHaveBeenCalledWith('kb.research.sourcesMode', '"both"')
+    setItem.mockClear()
+
+    st.setWebAvailable(false)
+    await nextTick()
+    expect(st.sourcesMode).toBe('kb')
+    expect(setItem).not.toHaveBeenCalledWith('kb.research.sourcesMode', '"kb"')
+
+    st.setWebAvailable(true)
+    await nextTick()
+    expect(st.sourcesMode).toBe('both')
+    setItem.mockRestore()
+  })
+
+  it('a kb choice made by the user is kept when an engine appears', async () => {
+    const st = useDeepResearchStore()
+    st.sourcesMode = 'kb'
+    st.setWebAvailable(false)
+    st.setWebAvailable(true)
+    await nextTick()
+    expect(st.sourcesMode).toBe('kb')
   })
 })

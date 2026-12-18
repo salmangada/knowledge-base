@@ -611,3 +611,54 @@ func TestCleanSnippet(t *testing.T) {
 		t.Errorf("not clipped: %q", got)
 	}
 }
+
+// Chunks of one document are one source (one chip, one reference) with a
+// passage per chunk, even when a later query finds more of its chunks.
+func TestGather_GroupsKBChunksByDocument(t *testing.T) {
+	kb := &fakeKB{hits: []KBHit{
+		{ChunkID: "c1", DocumentID: "d1", KBID: "k1", DocumentTitle: "Guide", KBName: "KB", Content: "first part"},
+		{ChunkID: "c2", DocumentID: "d1", KBID: "k1", DocumentTitle: "Guide", KBName: "KB", Content: "second part"},
+		{ChunkID: "c3", DocumentID: "d2", KBID: "k1", DocumentTitle: "Notes", KBName: "KB", Content: "other doc"},
+	}}
+	p := sectionPipeline(nil)
+	p.KB = kb
+	em := &recEmitter{}
+	st := testState(newFakeLLM(nil), em, "kb", nil)
+	st.req.Preset.PassagesPerSection = 10
+	pages := 6
+	ps := p.gather(context.Background(), st, 0, "goal", []string{"q1", "q2"}, &pages)
+
+	var srcs []Source
+	for _, e := range em.all(EvSource) {
+		srcs = append(srcs, e.(Source))
+	}
+	if len(srcs) != 2 || srcs[0].Title != "Guide" || srcs[1].Title != "Notes" {
+		t.Fatalf("want one source per document, got %+v", srcs)
+	}
+	// Both queries return the same chunks: each chunk counts once.
+	texts := map[string]int{}
+	for _, p := range ps {
+		texts[p.Text] = p.SourceID
+	}
+	if len(ps) != 3 || texts["first part"] != 1 || texts["second part"] != 1 || texts["other doc"] != 2 {
+		t.Fatalf("passages=%+v", ps)
+	}
+}
+
+func TestGather_LaterSectionAddsNewChunksOfKnownDocument(t *testing.T) {
+	kb := &fakeKB{hits: []KBHit{{ChunkID: "c1", DocumentID: "d1", KBID: "k1", DocumentTitle: "Guide", Content: "first part"}}}
+	p := sectionPipeline(nil)
+	p.KB = kb
+	em := &recEmitter{}
+	st := testState(newFakeLLM(nil), em, "kb", nil)
+	pages := 6
+	p.gather(context.Background(), st, 0, "goal", []string{"q"}, &pages)
+	kb.hits = []KBHit{{ChunkID: "c9", DocumentID: "d1", KBID: "k1", DocumentTitle: "Guide", Content: "later part"}}
+	ps := p.gather(context.Background(), st, 1, "goal", []string{"q"}, &pages)
+	if len(ps) != 1 || ps[0].SourceID != 1 || ps[0].Text != "later part" {
+		t.Fatalf("passages=%+v", ps)
+	}
+	if n := len(em.all(EvSource)); n != 1 {
+		t.Fatalf("source events=%d, want 1", n)
+	}
+}

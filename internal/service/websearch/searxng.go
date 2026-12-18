@@ -46,8 +46,8 @@ func (s *SearXNG) Search(ctx context.Context, query string, o Options) ([]Result
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("searxng error (status %d): %s", resp.StatusCode, string(body))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+		return nil, &StatusError{Provider: "searxng", Status: resp.StatusCode}
 	}
 
 	var result searxngResponse

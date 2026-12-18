@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDocumentStore } from '../stores/documents'
+import { useSettingsStore } from '../stores/settings'
+import { useAuthStore } from '../stores/auth'
 import { errorMessage, useToastStore } from '../stores/toast'
 import FileUpload from '../components/FileUpload.vue'
 import DocumentRow from '../components/DocumentRow.vue'
@@ -15,6 +17,8 @@ import type { Document, KnowledgeBase } from '../types'
 
 const store = useDocumentStore()
 const toast = useToastStore()
+const settings = useSettingsStore()
+const auth = useAuthStore()
 const router = useRouter()
 
 const sidebarOpen = ref(false)
@@ -31,6 +35,7 @@ const confirmKB = ref<KnowledgeBase | null>(null)
 const deleting = ref(false)
 
 onMounted(async () => {
+  if (auth.isAuthenticated) settings.fetch()
   await store.fetchKnowledgeBases()
   if (!store.selectedKB && store.knowledgeBases.length > 0) {
     store.selectKB(store.knowledgeBases[0])
@@ -101,6 +106,19 @@ const counts = computed(() => {
     bytes: docs.reduce((n, d) => n + (d.file_size || 0), 0),
   }
 })
+
+const embeddingReady = computed(() => !!settings.readiness?.embedding)
+const waitingCount = computed(() => store.documents.filter((d) => d.status === 'awaiting_key').length)
+const startingAll = ref(false)
+async function startAll() {
+  if (!store.selectedKB || startingAll.value) return
+  startingAll.value = true
+  try {
+    await store.processPending(store.selectedKB.id)
+  } finally {
+    startingAll.value = false
+  }
+}
 
 const visibleDocs = computed(() => {
   const q = docFilter.value.trim().toLowerCase()
@@ -325,6 +343,25 @@ function startChat() {
           </div>
         </div>
 
+        <!-- Documents waiting for an embedding key -->
+        <div
+          v-if="waitingCount > 0"
+          class="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"
+        >
+          <span v-if="!embeddingReady">
+            {{ waitingCount }} document{{ waitingCount === 1 ? '' : 's' }} waiting for an embedding key
+          </span>
+          <span v-else>{{ waitingCount }} document{{ waitingCount === 1 ? '' : 's' }} waiting</span>
+          <router-link
+            v-if="!embeddingReady"
+            to="/settings#embeddings"
+            class="shrink-0 font-medium text-amber-900 underline hover:no-underline"
+          >
+            Add key
+          </router-link>
+          <BaseButton v-else :disabled="startingAll" @click="startAll">Start processing</BaseButton>
+        </div>
+
         <CandidateProfiles v-if="store.selectedKB.type === 'resume' && store.profiles.length" :profiles="store.profiles" />
 
         <!-- Upload -->
@@ -433,6 +470,9 @@ function startChat() {
               v-for="doc in visibleDocs"
               :key="doc.id"
               :document="doc"
+              :embedding-ready="embeddingReady"
+              :busy="store.processingIds.includes(doc.id)"
+              @process="store.process(doc.id)"
               @open="viewing = doc"
               @delete="confirmDoc = doc"
             />

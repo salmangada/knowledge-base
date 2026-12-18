@@ -12,6 +12,8 @@ const (
 	DocStatusProcessing DocumentStatus = "processing"
 	DocStatusReady      DocumentStatus = "ready"
 	DocStatusFailed     DocumentStatus = "failed"
+	// DocStatusAwaitingKey marks an upload that is waiting for the owner to add an embedding key.
+	DocStatusAwaitingKey DocumentStatus = "awaiting_key"
 )
 
 type Document struct {

@@ -7,7 +7,8 @@ import (
 type clientsContextKey struct{}
 
 // WithClients attaches a set of provider clients to the context so downstream
-// services can use per-user API keys while falling back to server defaults.
+// services can use the user's own API keys. The server-level clients hold only
+// the server's Ollama; no paid key comes from the environment.
 func WithClients(ctx context.Context, clients map[Provider]Client) context.Context {
 	if len(clients) == 0 {
 		return ctx

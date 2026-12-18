@@ -20,15 +20,20 @@ func (f *fakeSettingsRepo) Upsert(_ context.Context, s *models.UserSettings) err
 }
 
 func TestPersonalProviders(t *testing.T) {
+	svc := NewSettingsService(nil, &config.Config{}, EmbeddingInfo{})
+	blob, err := svc.encrypt("sk-user")
+	if err != nil {
+		t.Fatal(err)
+	}
 	repo := &fakeSettingsRepo{s: &models.UserSettings{
 		UserID: "u1",
 		Providers: map[string]models.ProviderSettings{
-			"openai": {APIKey: "encrypted-blob"},
+			"openai": {APIKey: blob},
 			"ollama": {BaseURL: "http://my-box:11434"},
 			"claude": {Model: "x"},
 		},
 	}}
-	svc := NewSettingsService(repo, &config.Config{})
+	svc = NewSettingsService(repo, &config.Config{}, EmbeddingInfo{})
 
 	got, err := svc.PersonalProviders(context.Background(), "u1")
 	if err != nil {
@@ -63,7 +68,7 @@ func TestPersonalProviders_ServerOllamaNotPersonal(t *testing.T) {
 	}
 	for _, c := range cases {
 		repo := &fakeSettingsRepo{s: &models.UserSettings{UserID: "u", Providers: map[string]models.ProviderSettings{"ollama": c.p}}}
-		svc := NewSettingsService(repo, cfg)
+		svc := NewSettingsService(repo, cfg, EmbeddingInfo{})
 		got, err := svc.PersonalProviders(context.Background(), "u")
 		if err != nil {
 			t.Fatal(err)

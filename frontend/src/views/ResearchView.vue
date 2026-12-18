@@ -7,7 +7,9 @@ import { useAuthStore } from '../stores/auth'
 import { useSettingsStore } from '../stores/settings'
 import { errorMessage, useToastStore } from '../stores/toast'
 import ChatWorkspace from '../components/chat/ChatWorkspace.vue'
-import { listSearchProviders } from '../api/research'
+import { listSearchProviders, type Availability } from '../api/research'
+import SetupChecklist from '../components/SetupChecklist.vue'
+import { blocksSetup, firstMissing, NEED_MESSAGES, optionalItem, setupItems, type Need } from '../components/setup'
 import PillDropdown, { type PillOption } from '../components/chat/PillDropdown.vue'
 import DeepResearchControls from '../components/research/DeepResearchControls.vue'
 import ReportArea from '../components/research/ReportArea.vue'
@@ -27,27 +29,40 @@ const provider = ref('')
 const model = ref('')
 const searchProvider = ref('')
 
-const engines = ref<{ id: string; name: string }[]>([])
+const engines = ref<Availability[]>([])
 const enginesState = ref<'loading' | 'ok' | 'failed'>('loading')
-// Web search counts as unavailable only after a successful, empty answer; a failed
-// fetch doesn't block (the server will answer).
-const webUnavailable = computed(() => enginesState.value === 'ok' && engines.value.length === 0)
+// No engine is usable only after a successful answer; a failed fetch doesn't
+// block (the server will answer).
+const noEngine = computed(() => enginesState.value === 'ok' && !engines.value.some((e) => e.available))
 
 const searchProviders = computed<PillOption[]>(() => [
-  { value: '', label: 'Auto', description: 'Server default search engine' },
-  ...engines.value.map((e) => ({ value: e.id, label: e.name })),
+  { value: '', label: 'Auto', description: 'First available search engine' },
+  ...engines.value.map((e) => ({
+    value: e.id,
+    label: e.name,
+    disabled: !e.available,
+    description: e.available ? undefined : e.reason === 'no_key' ? 'Add key in Settings' : 'Not set up on this server',
+  })),
 ])
+
+// A choice that isn't usable (or no longer listed) goes back to Auto.
+watch(
+  [engines, searchProvider],
+  () => {
+    if (!searchProvider.value || enginesState.value !== 'ok') return
+    const e = engines.value.find((x) => x.id === searchProvider.value)
+    if (!e || !e.available) searchProvider.value = ''
+  },
+  { immediate: true },
+)
 
 const isReportRoute = computed(() => route.name === 'research-report')
 const reportId = computed(() => (isReportRoute.value && typeof route.params.id === 'string' ? route.params.id : ''))
 const isDeep = computed(() => auth.isAuthenticated && deep.mode === 'deep')
 const showEngine = computed(() => !isDeep.value || deep.sourcesMode !== 'kb')
 
-const hasPersonalKey = computed(() => {
-  const s = settingsStore.settings
-  if (!s) return true // not loaded yet: don't block
-  return Object.values(s.providers ?? {}).some((p) => p.personal)
-})
+// Not loaded yet (null): don't block.
+const hasPersonalKey = computed(() => settingsStore.readiness?.personal_model ?? true)
 
 // Deep research runs only on the user's own key; without one it can't be picked.
 watch(
@@ -92,9 +107,13 @@ watch(
 
 onMounted(async () => {
   if (auth.isAuthenticated) {
-    if (!settingsStore.settings && !settingsStore.loading) void settingsStore.fetch()
+    void settingsStore.fetch()
     deep.startPolling()
     void deep.fetchReports()
+  } else {
+    // Research needs a login; guests don't call the research API.
+    enginesState.value = 'failed'
+    return
   }
   try {
     engines.value = await listSearchProviders()
@@ -163,12 +182,31 @@ async function send(text: string) {
   }
 }
 
+const needs = computed<Need[]>(() => {
+  if (!isDeep.value) return ['model', 'search']
+  const n: Need[] = ['personal_model']
+  if (deep.sourcesMode !== 'kb' && !noEngine.value) n.push('search')
+  if (deep.sourcesMode !== 'web') n.push('embedding')
+  return n
+})
+// Deep research without any search engine still runs on knowledge bases;
+// point the user to Search without blocking the run.
+const searchHint = computed(() => isDeep.value && noEngine.value)
+const checklist = computed(() => {
+  const items = setupItems(settingsStore.readiness, needs.value)
+  if (searchHint.value) items.push(optionalItem('search', 'Add a search key to use web sources'))
+  return items
+})
+const setupMissing = computed(() => blocksSetup(checklist.value))
+
 const blockedReason = computed(() => {
+  if (!auth.isAuthenticated) return 'Sign in to use research'
+  const missing = firstMissing(settingsStore.readiness, needs.value)
+  if (missing) return NEED_MESSAGES[missing]
   if (isDeep.value) {
     if (deep.sourcesMode !== 'web' && deep.kbIds.length === 0) return 'Pick at least one knowledge base'
     return undefined
   }
-  if (webUnavailable.value) return "Web search isn't configured on this server"
   return store.busy && !store.streaming ? 'Another research thread is still running…' : undefined
 })
 
@@ -301,7 +339,7 @@ function dotClass(status: string) {
           </svg>
         </template>
       </PillDropdown>
-      <DeepResearchControls v-if="isDeep" :web-available="!webUnavailable" />
+      <DeepResearchControls v-if="isDeep" :web-available="!noEngine" />
       <PillDropdown v-if="showEngine" v-model="searchProvider" :options="searchProviders" heading="Search engine" prefix="Web">
         <template #icon>
           <svg class="w-3.5 h-3.5 text-sky-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -312,7 +350,23 @@ function dotClass(status: string) {
     </template>
 
     <template #empty="{ ask }">
-      <div class="pt-8 sm:pt-14 text-center">
+      <div v-if="!auth.isAuthenticated" class="pt-10 sm:pt-16 text-center animate-msg-in">
+        <h2 class="text-xl font-semibold text-gray-900">Sign in to use research</h2>
+        <p class="mt-1.5 text-sm text-gray-500">Research runs on your own keys, so it needs an account.</p>
+        <router-link :to="{ name: 'login' }" class="mt-4 inline-block rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700">
+          Sign in
+        </router-link>
+      </div>
+      <div v-else-if="setupMissing" class="pt-10 sm:pt-16">
+        <SetupChecklist title="Finish setup to start researching" :items="checklist" />
+      </div>
+      <div v-else class="pt-8 sm:pt-14 text-center">
+        <SetupChecklist
+          v-if="searchHint"
+          class="mb-6"
+          title="Optional: research the web too"
+          :items="checklist.filter((i) => i.optional)"
+        />
         <!-- Animated globe -->
         <div class="relative mx-auto mb-6 w-24 h-24 animate-msg-in">
           <div class="absolute inset-0 rounded-full bg-gradient-to-br from-sky-400/20 to-primary-500/20 blur-xl" />

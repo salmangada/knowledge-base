@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/salman/knowledge-base/internal/models"
+	"github.com/salman/knowledge-base/internal/service"
 	"github.com/salman/knowledge-base/internal/service/deepresearch"
 )
 
@@ -60,8 +61,11 @@ func (f *fakeDRService) Replay(context.Context, string, string, int) ([]deeprese
 
 type fakeClients struct{}
 
-func (fakeClients) WithClients(ctx context.Context, _ string) (context.Context, error) {
+func (fakeClients) WithUserKeys(ctx context.Context, _ string) (context.Context, error) {
 	return ctx, nil
+}
+func (fakeClients) Readiness(context.Context, string) (service.Readiness, error) {
+	return service.Readiness{Embedding: true, Model: true, PersonalModel: true, Search: true}, nil
 }
 
 func drRouter(f *fakeDRService, user string) *gin.Engine {
