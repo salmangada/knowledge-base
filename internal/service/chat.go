@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -80,6 +81,17 @@ type chatPipelineContext struct {
 	eventBus       *event.EventBus
 }
 
+// AuthorizeChat checks, before anything streams, that the session and every
+// requested knowledge base belong to userID. It returns the deduplicated KB
+// ids, or ErrSessionNotFound / ErrKBNotFound.
+func (s *ChatService) AuthorizeChat(ctx context.Context, userID, sessionID string, kbIDs []string) ([]string, error) {
+	if _, err := s.ownedSession(ctx, userID, sessionID); err != nil {
+		return nil, err
+	}
+	return RequireOwnedKBs(ctx, s.kbRepo, userID, kbIDs)
+}
+
+// StreamChat runs the chat pipeline. Callers must pass AuthorizeChat first.
 func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID string, eventBus *event.EventBus) error {
 	req.Provider, req.Model = applyPreferences(ctx, s.llmClients, req.Provider, req.Model)
 
@@ -155,6 +167,9 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 
 	// Stage 7: Stream LLM response
 	if err := s.streamGenerate(ctx, pCtx); err != nil {
+		if IsReadinessError(err) {
+			return err // short Settings hint, shown as is
+		}
 		return fmt.Errorf("generate: %w", err)
 	}
 
@@ -531,7 +546,7 @@ func (s *ChatService) buildResumeProfileSummary(pCtx *chatPipelineContext) strin
 func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineContext) error {
 	llmClient := s.getLLMClient(ctx, pCtx.request.Provider)
 	if llmClient == nil {
-		return fmt.Errorf("no LLM client available. Please configure OPENAI_API_KEY or ANTHROPIC_API_KEY")
+		return ErrNeedModelKey
 	}
 
 	// Select system prompt based on KB type
@@ -698,15 +713,33 @@ func (s *ChatService) ListSessions(ctx context.Context, userID string) ([]*model
 	return s.sessionRepo.ListByUserID(ctx, userID)
 }
 
-func (s *ChatService) GetMessages(ctx context.Context, sessionID string, limit int) ([]*models.Message, error) {
+// ownedSession returns ErrSessionNotFound unless the session exists and belongs to userID.
+func (s *ChatService) ownedSession(ctx context.Context, userID, sessionID string) (*models.Session, error) {
+	session, err := s.sessionRepo.GetByID(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrSessionNotFound
+		}
+		return nil, err
+	}
+	if session.UserID != userID {
+		return nil, ErrSessionNotFound
+	}
+	return session, nil
+}
+
+func (s *ChatService) GetMessages(ctx context.Context, userID, sessionID string, limit int) ([]*models.Message, error) {
+	if _, err := s.ownedSession(ctx, userID, sessionID); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 100
 	}
 	return s.messageRepo.GetRecentBySession(ctx, sessionID, limit)
 }
 
-func (s *ChatService) UpdateSession(ctx context.Context, sessionID, title string) (*models.Session, error) {
-	session, err := s.sessionRepo.GetByID(ctx, sessionID)
+func (s *ChatService) UpdateSession(ctx context.Context, userID, sessionID, title string) (*models.Session, error) {
+	session, err := s.ownedSession(ctx, userID, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -738,7 +771,10 @@ func concatNoOverlap(a, b string) string {
 	return a + "\n" + b
 }
 
-func (s *ChatService) DeleteSession(ctx context.Context, sessionID string) error {
+func (s *ChatService) DeleteSession(ctx context.Context, userID, sessionID string) error {
+	if _, err := s.ownedSession(ctx, userID, sessionID); err != nil {
+		return err
+	}
 	if err := s.messageRepo.DeleteBySessionID(ctx, sessionID); err != nil {
 		return err
 	}

@@ -38,6 +38,8 @@ func (r *userSettingsRepository) GetByUserID(ctx context.Context, userID string)
 		DefaultProvider string                             `json:"default_provider"`
 		DefaultModel    string                             `json:"default_model"`
 		Providers       map[string]models.ProviderSettings `json:"providers"`
+		Embedding       models.EmbeddingSettings           `json:"embedding"`
+		Search          map[string]models.SearchSettings   `json:"search"`
 	}
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		return nil, err
@@ -48,6 +50,8 @@ func (r *userSettingsRepository) GetByUserID(ctx context.Context, userID string)
 		DefaultProvider: parsed.DefaultProvider,
 		DefaultModel:    parsed.DefaultModel,
 		Providers:       parsed.Providers,
+		Embedding:       parsed.Embedding,
+		Search:          parsed.Search,
 	}, nil
 }
 
@@ -56,6 +60,8 @@ func (r *userSettingsRepository) Upsert(ctx context.Context, settings *models.Us
 		"default_provider": settings.DefaultProvider,
 		"default_model":    settings.DefaultModel,
 		"providers":        settings.Providers,
+		"embedding":        settings.Embedding,
+		"search":           settings.Search,
 	})
 	if err != nil {
 		return err

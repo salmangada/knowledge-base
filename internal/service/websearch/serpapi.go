@@ -7,15 +7,23 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
-type SerpAPISearcher struct {
-	apiKey string
+type SerpAPI struct {
+	apiKey  string
+	baseURL string
 }
 
-func NewSerpAPISearcher(apiKey string) *SerpAPISearcher {
-	return &SerpAPISearcher{apiKey: apiKey}
+func NewSerpAPI(apiKey, baseURL string) *SerpAPI {
+	if baseURL == "" {
+		baseURL = "https://serpapi.com"
+	}
+	return &SerpAPI{apiKey: apiKey, baseURL: strings.TrimRight(baseURL, "/")}
 }
+
+func (s *SerpAPI) ID() string   { return "serpapi" }
+func (s *SerpAPI) Name() string { return "SerpAPI" }
 
 type serpAPIResponse struct {
 	OrganicResults []struct {
@@ -25,28 +33,29 @@ type serpAPIResponse struct {
 	} `json:"organic_results"`
 }
 
-func (s *SerpAPISearcher) Search(ctx context.Context, query string, maxResults int) ([]Result, error) {
+// Search ignores o.IncludeRawContent; SerpAPI only returns snippets.
+func (s *SerpAPI) Search(ctx context.Context, query string, o Options) ([]Result, error) {
 	params := url.Values{
 		"api_key": {s.apiKey},
 		"q":       {query},
-		"num":     {fmt.Sprintf("%d", maxResults)},
+		"num":     {fmt.Sprintf("%d", o.MaxResults)},
 		"engine":  {"google"},
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://serpapi.com/search?"+params.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", s.baseURL+"/search?"+params.Encode(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("serpapi request: %w", err)
+		return nil, fmt.Errorf("serpapi request: %w", transportErr(err))
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("serpapi call: %w", err)
+		return nil, fmt.Errorf("serpapi call: %w", transportErr(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("serpapi error (status %d): %s", resp.StatusCode, string(body))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+		return nil, &StatusError{Provider: "serpapi", Status: resp.StatusCode}
 	}
 
 	var result serpAPIResponse
@@ -56,7 +65,7 @@ func (s *SerpAPISearcher) Search(ctx context.Context, query string, maxResults i
 
 	results := make([]Result, 0, len(result.OrganicResults))
 	for i, r := range result.OrganicResults {
-		if i >= maxResults {
+		if i >= o.MaxResults {
 			break
 		}
 		results = append(results, Result{

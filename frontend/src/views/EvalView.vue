@@ -180,7 +180,7 @@ function jobTone(status: EvalJob['status']) {
               <div class="text-sm font-medium text-gray-800 truncate">
                 {{ new Date(job.created_at).toLocaleString() }}
               </div>
-              <div class="text-xs text-gray-400 mt-0.5">{{ job.kb_ids ? job.kb_ids.split(',').length : 'All' }} KB(s)</div>
+              <div class="text-xs text-gray-400 mt-0.5">{{ job.kb_ids ? `${job.kb_ids.split(',').length} KB(s)` : 'All your knowledge bases' }}</div>
             </div>
             <BaseBadge :tone="jobTone(job.status)">{{ job.status }}</BaseBadge>
           </button>

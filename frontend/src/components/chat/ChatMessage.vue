@@ -3,8 +3,9 @@ import { computed, ref } from 'vue'
 import MarkdownContent from './MarkdownContent.vue'
 import ThinkingSteps from './ThinkingSteps.vue'
 import SourceList from './SourceList.vue'
+import CitationPopover from './CitationPopover.vue'
 import { splitFollowups } from './markdown'
-import type { ChatSource, UIMessage } from './types'
+import type { UIMessage } from './types'
 
 const props = defineProps<{
   message: UIMessage
@@ -26,18 +27,10 @@ const showSkeleton = computed(
 )
 
 // Citation hover preview
-const hover = ref<{ source: ChatSource; top: number; left: number } | null>(null)
+const popover = ref<InstanceType<typeof CitationPopover> | null>(null)
 function onCiteHover(n: number | null, el: HTMLElement | null) {
-  if (n === null || !el) {
-    hover.value = null
-    return
-  }
-  const source = sources.value.find((s) => s.n === n)
-  if (!source) return
-  const rect = el.getBoundingClientRect()
-  const width = 320
-  const left = Math.min(Math.max(8, rect.left + rect.width / 2 - width / 2), window.innerWidth - width - 8)
-  hover.value = { source, top: rect.bottom + 8, left }
+  if (n === null || !el) popover.value?.hide()
+  else popover.value?.show(n, el)
 }
 
 function onCite(n: number) {
@@ -164,27 +157,6 @@ async function copyAnswer() {
       </div>
     </div>
 
-    <!-- Citation preview -->
-    <Teleport to="body">
-      <Transition name="pop">
-        <div
-          v-if="hover"
-          class="fixed z-[60] w-80 rounded-xl border border-border bg-white p-3 shadow-elevated pointer-events-none"
-          :style="{ top: `${hover.top}px`, left: `${hover.left}px` }"
-        >
-          <div class="flex items-center gap-2">
-            <span
-              class="w-5 h-5 rounded-md flex items-center justify-center text-[10px] font-bold shrink-0"
-              :class="hover.source.kind === 'web' ? 'bg-sky-100 text-sky-700' : 'bg-primary-100 text-primary-700'"
-            >
-              {{ hover.source.n }}
-            </span>
-            <span class="text-xs font-semibold text-gray-900 truncate">{{ hover.source.title }}</span>
-          </div>
-          <div v-if="hover.source.subtitle" class="text-[11px] text-gray-400 mt-0.5 truncate">{{ hover.source.subtitle }}</div>
-          <p class="text-xs text-gray-600 mt-1.5 line-clamp-4 leading-relaxed">{{ hover.source.snippet }}</p>
-        </div>
-      </Transition>
-    </Teleport>
+    <CitationPopover ref="popover" :sources="sources" />
   </div>
 </template>

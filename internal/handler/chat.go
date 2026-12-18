@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"log"
 	"net/http"
 	"strconv"
 
@@ -11,10 +12,10 @@ import (
 
 type ChatHandler struct {
 	chatSvc     *service.ChatService
-	settingsSvc *service.SettingsService
+	settingsSvc userKeys
 }
 
-func NewChatHandler(chatSvc *service.ChatService, settingsSvc *service.SettingsService) *ChatHandler {
+func NewChatHandler(chatSvc *service.ChatService, settingsSvc userKeys) *ChatHandler {
 	return &ChatHandler{chatSvc: chatSvc, settingsSvc: settingsSvc}
 }
 
@@ -34,20 +35,21 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 
 	userID := c.GetString("userID")
 	sessionID := c.Param("session_id")
-	ctx := c.Request.Context()
-	if h.settingsSvc != nil {
-		var err error
-		ctx, err = h.settingsSvc.WithClients(ctx, userID)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
+	ctx, ok := requireKeys(c, h.settingsSvc, service.CapEmbedding, service.CapModel)
+	if !ok {
+		return
+	}
+
+	kbIDs, err := h.chatSvc.AuthorizeChat(ctx, userID, sessionID, req.KnowledgeBaseIDs)
+	if err != nil {
+		writeChatError(c, err)
+		return
 	}
 
 	chatReq := &service.ChatRequest{
 		SessionID:        sessionID,
 		Query:            req.Query,
-		KnowledgeBaseIDs: req.KnowledgeBaseIDs,
+		KnowledgeBaseIDs: kbIDs,
 		Model:            req.Model,
 		Provider:         req.Provider,
 	}
@@ -109,9 +111,9 @@ func (h *ChatHandler) GetMessages(c *gin.Context) {
 		limit = l
 	}
 
-	messages, err := h.chatSvc.GetMessages(c.Request.Context(), sessionID, limit)
+	messages, err := h.chatSvc.GetMessages(c.Request.Context(), c.GetString("userID"), sessionID, limit)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeChatError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"messages": messages})
@@ -129,9 +131,9 @@ func (h *ChatHandler) UpdateSession(c *gin.Context) {
 		return
 	}
 
-	session, err := h.chatSvc.UpdateSession(c.Request.Context(), sessionID, req.Title)
+	session, err := h.chatSvc.UpdateSession(c.Request.Context(), c.GetString("userID"), sessionID, req.Title)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeChatError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, session)
@@ -139,9 +141,19 @@ func (h *ChatHandler) UpdateSession(c *gin.Context) {
 
 func (h *ChatHandler) DeleteSession(c *gin.Context) {
 	sessionID := c.Param("id")
-	if err := h.chatSvc.DeleteSession(c.Request.Context(), sessionID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if err := h.chatSvc.DeleteSession(c.Request.Context(), c.GetString("userID"), sessionID); err != nil {
+		writeChatError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "deleted"})
+}
+
+// writeChatError answers 404 for a session or knowledge base the caller does
+// not own, else 500 without internal detail.
+func writeChatError(c *gin.Context, err error) {
+	if writeNotFound(c, err) {
+		return
+	}
+	log.Printf("chat request failed: path=%s: %v", c.FullPath(), err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})
 }

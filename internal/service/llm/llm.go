@@ -7,7 +7,8 @@ import (
 type clientsContextKey struct{}
 
 // WithClients attaches a set of provider clients to the context so downstream
-// services can use per-user API keys while falling back to server defaults.
+// services can use the user's own API keys. The server-level clients hold only
+// the server's Ollama; no paid key comes from the environment.
 func WithClients(ctx context.Context, clients map[Provider]Client) context.Context {
 	if len(clients) == 0 {
 		return ctx
@@ -65,6 +66,7 @@ type Options struct {
 	Model       string  `json:"model,omitempty"`
 	Temperature float64 `json:"temperature,omitempty"`
 	MaxTokens   int     `json:"max_tokens,omitempty"`
+	NumCtx      int     `json:"num_ctx,omitempty"` // context window; honoured by Ollama only
 }
 
 // StreamChunk represents a single chunk from a streaming response.
@@ -128,4 +130,45 @@ func ResolveContext(ctx context.Context, base map[Provider]Client, provider stri
 		}
 	}
 	return nil
+}
+
+// ResolvePersonal picks a client using only the user's own clients from the
+// context; server-level clients are never considered. Only providers listed in
+// personal are eligible. A named provider that is not personal yields nil
+// rather than being swapped for another. With no provider (or "auto") the
+// preferences' default provider is tried, then DefaultFallbackOrder.
+func ResolvePersonal(ctx context.Context, personal []string, provider string) (Client, Provider) {
+	clients := ClientsFromContext(ctx)
+	isPersonal := func(name string) bool {
+		for _, p := range personal {
+			if p == name {
+				return true
+			}
+		}
+		return false
+	}
+	pick := func(name string) (Client, Provider) {
+		if !isPersonal(name) {
+			return nil, ""
+		}
+		if c, ok := clients[Provider(name)]; ok {
+			return c, Provider(name)
+		}
+		return nil, ""
+	}
+
+	if provider != "" && provider != "auto" {
+		return pick(provider)
+	}
+	if prefs, ok := PreferencesFromContext(ctx); ok && prefs.DefaultProvider != "" && prefs.DefaultProvider != "auto" {
+		if c, p := pick(prefs.DefaultProvider); c != nil {
+			return c, p
+		}
+	}
+	for _, p := range DefaultFallbackOrder {
+		if c, got := pick(string(p)); c != nil {
+			return c, got
+		}
+	}
+	return nil, ""
 }

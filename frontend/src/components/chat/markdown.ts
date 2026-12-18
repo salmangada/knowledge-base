@@ -1,4 +1,4 @@
-import { Marked, type Tokens } from 'marked'
+import { Marked, type Token, type Tokens } from 'marked'
 
 /** Must match FollowupsMarker in internal/service/chatutil.go. */
 export const FOLLOWUPS_MARKER = ':::followups'
@@ -51,8 +51,18 @@ function safeHref(href: string): string | null {
 const COPY_ICON =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>'
 
-/** One configured parser per source count, so citation chips know their range. */
-function createParser(sourceCount: number) {
+export interface RenderOptions {
+  /** Render images as plain links (no request is made to the image URL). */
+  noImages?: boolean
+}
+
+/** True when only spaces/tabs follow the last line break in the inline tokens before. */
+function atLineStart(tokens: Token[]): boolean {
+  return /(^|\n)[ \t]*$/.test(tokens.map((t) => t.raw).join(''))
+}
+
+/** One configured parser per source count and options, so citation chips know their range. */
+function createParser(sourceCount: number, opts: RenderOptions) {
   const marked = new Marked({ gfm: true, breaks: true })
 
   marked.use({
@@ -64,9 +74,12 @@ function createParser(sourceCount: number) {
           const m = src.match(/\[\d/)
           return m?.index
         },
-        tokenizer(src: string) {
-          const m = /^\[(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\](?![(:])/.exec(src)
+        tokenizer(src: string, tokens: Token[]) {
+          const m = /^\[(\d{1,3}(?:\s*[,–-]\s*\d{1,3})*)\](?!\()/.exec(src)
           if (!m) return undefined
+          // "[n]:" opening a line is a footnote/reference definition, not a citation
+          // (the backend applies the same rule when renumbering).
+          if (src[m[0].length] === ':' && atLineStart(tokens)) return undefined
           const nums = m[1].split(/\s*,\s*/).flatMap((part) => {
             const range = part.split(/\s*[–-]\s*/).map(Number)
             if (range.length === 2 && range[1] >= range[0] && range[1] - range[0] < 10) {
@@ -102,6 +115,10 @@ function createParser(sourceCount: number) {
       image(token: Tokens.Image) {
         const href = safeHref(token.href)
         if (!href) return escapeHtml(token.text)
+        if (opts.noImages) {
+          const label = escapeHtml(token.text || href)
+          return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`
+        }
         return `<img src="${escapeHtml(href)}" alt="${escapeHtml(token.text)}" loading="lazy" />`
       },
       code(token: Tokens.Code) {
@@ -126,13 +143,14 @@ function createParser(sourceCount: number) {
   return marked
 }
 
-const parsers = new Map<number, Marked>()
+const parsers = new Map<string, Marked>()
 
-export function renderMarkdown(src: string, sourceCount = 0): string {
-  let parser = parsers.get(sourceCount)
+export function renderMarkdown(src: string, sourceCount = 0, opts: RenderOptions = {}): string {
+  const key = `${sourceCount}:${opts.noImages ? 1 : 0}`
+  let parser = parsers.get(key)
   if (!parser) {
-    parser = createParser(sourceCount)
-    parsers.set(sourceCount, parser)
+    parser = createParser(sourceCount, opts)
+    parsers.set(key, parser)
   }
   try {
     return parser.parse(src, { async: false }) as string

@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -19,7 +21,17 @@ import (
 )
 
 func main() {
+	embKey := flag.String("embedding-key", "", "embedding API key (default: $OPENAI_API_KEY)")
+	llmKey := flag.String("llm-key", "", "OpenAI chat API key for reranking and rewriting (default: $OPENAI_API_KEY)")
+	flag.Parse()
+
 	godotenv.Load()
+	if *embKey == "" {
+		*embKey = os.Getenv("OPENAI_API_KEY")
+	}
+	if *llmKey == "" {
+		*llmKey = os.Getenv("OPENAI_API_KEY")
+	}
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -43,27 +55,31 @@ func main() {
 	}
 	defer qdrant.Close()
 
+	r := cfg.ResolveEmbedding()
 	embeddingCfg := service.EmbeddingConfig{
-		Model:     cfg.Embedding.Model,
-		Dimension: cfg.Embedding.Dimensions,
+		Model:     r.Model,
+		Dimension: r.Dimension,
 		BatchSize: cfg.Embedding.BatchSize,
 		Pool:      pool,
+		NeedsKey:  r.NeedsKey,
+		BaseURL:   r.BaseURL,
 	}
-	if cfg.Ollama.Enable && cfg.LLM.OpenAIKey == "" {
+	switch r.Provider {
+	case "ollama":
 		embeddingCfg.Provider = service.EmbeddingProviderOllama
-		embeddingCfg.OllamaBaseURL = cfg.Ollama.BaseURL
-		embeddingCfg.Model = cfg.Ollama.EmbeddingModel
+		embeddingCfg.OllamaBaseURL = r.BaseURL
+		embeddingCfg.BaseURL = ""
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if dim, err := service.DetectOllamaEmbeddingDimension(ctx, cfg.Ollama.BaseURL, cfg.Ollama.EmbeddingModel); err == nil && dim > 0 {
+		if dim, err := service.DetectOllamaEmbeddingDimension(ctx, r.BaseURL, r.Model); err == nil && dim > 0 {
 			embeddingCfg.Dimension = dim
 		} else {
 			embeddingCfg.Dimension = 768
 		}
 		cancel()
-	} else {
+	case "deepseek", "openai-compatible":
+		embeddingCfg.Provider = service.EmbeddingProviderOpenAICompatible
+	default:
 		embeddingCfg.Provider = service.EmbeddingProviderOpenAI
-		embeddingCfg.OpenAIKey = cfg.LLM.OpenAIKey
-		embeddingCfg.OpenAIBaseURL = cfg.LLM.OpenAIBaseURL
 	}
 	embeddingSvc := service.NewEmbeddingService(embeddingCfg)
 
@@ -85,7 +101,13 @@ func main() {
 
 	fallbackKBIDs, _ := kbRepo.ListAllIDs(context.Background())
 
-	report, err := service.RunEval(context.Background(), searchSvc, rerankSvc, dataset, 5, fallbackKBIDs)
+	evalCtx := service.WithEmbeddingKey(context.Background(), *embKey)
+	if *llmKey != "" {
+		evalCtx = llm.WithClients(evalCtx, map[llm.Provider]llm.Client{
+			llm.ProviderOpenAI: llm.NewOpenAIClient(*llmKey, cfg.LLM.OpenAIBaseURL),
+		})
+	}
+	report, err := service.RunEval(evalCtx, searchSvc, rerankSvc, dataset, 5, fallbackKBIDs)
 	if err != nil {
 		log.Fatalf("eval: %v", err)
 	}

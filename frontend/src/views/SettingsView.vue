@@ -1,29 +1,22 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { useSettingsStore } from '../stores/settings'
 import { useAuthStore } from '../stores/auth'
-import { errorMessage, useToastStore } from '../stores/toast'
-import type { SettingsUpdate } from '../api/settings'
+import { defaultsPatch, keyPatch, providerPatch, testKey } from '../api/settings'
+import type { SettingsUpdate, TestTarget } from '../api/settings'
 import BaseButton from '../components/ui/BaseButton.vue'
 import BaseInput from '../components/ui/BaseInput.vue'
-import BaseToggle from '../components/ui/BaseToggle.vue'
 import BaseSpinner from '../components/ui/BaseSpinner.vue'
+import KeyField from '../components/settings/KeyField.vue'
 
 const store = useSettingsStore()
 const auth = useAuthStore()
-const toast = useToastStore()
 const router = useRouter()
-
-interface ProviderForm {
-  api_key: string
-  base_url: string
-  model: string
-  clearKey: boolean
-}
+const route = useRoute()
 
 const providers = [
-  { key: 'openai', label: 'OpenAI', description: 'GPT chat models and embeddings', needsKey: true, tile: 'bg-gray-900 text-white', baseHint: 'https://api.openai.com/v1', docs: 'platform.openai.com' },
+  { key: 'openai', label: 'OpenAI', description: 'GPT chat models', needsKey: true, tile: 'bg-gray-900 text-white', baseHint: 'https://api.openai.com/v1', docs: 'platform.openai.com' },
   { key: 'claude', label: 'Anthropic Claude', description: 'Claude chat models', needsKey: true, tile: 'bg-orange-100 text-orange-700', baseHint: 'Default endpoint', docs: 'console.anthropic.com' },
   { key: 'deepseek', label: 'DeepSeek', description: 'DeepSeek chat models', needsKey: true, tile: 'bg-blue-100 text-blue-700', baseHint: 'https://api.deepseek.com', docs: 'platform.deepseek.com' },
   { key: 'ollama', label: 'Ollama', description: 'Local models — no API key needed', needsKey: false, tile: 'bg-primary-100 text-primary-700', baseHint: 'http://localhost:11434', docs: 'ollama.com' },
@@ -31,33 +24,111 @@ const providers = [
 
 const sections = [
   { id: 'account', label: 'Account' },
+  { id: 'embeddings', label: 'Embeddings' },
   { id: 'defaults', label: 'Default model' },
-  { id: 'providers', label: 'Providers' },
+  { id: 'providers', label: 'Model providers' },
+  { id: 'search', label: 'Search engines' },
 ]
 
-const form = reactive<{
-  default_provider: string
-  default_model: string
-  providers: Record<string, ProviderForm>
-}>({
-  default_provider: 'auto',
-  default_model: '',
-  providers: Object.fromEntries(providers.map((p) => [p.key, { api_key: '', base_url: '', model: '', clearKey: false }])),
-})
+const searchEngines: { key: 'tavily' | 'serpapi' | 'brave'; label: string; docs: string }[] = [
+  { key: 'tavily', label: 'Tavily', docs: 'tavily.com' },
+  { key: 'serpapi', label: 'SerpAPI', docs: 'serpapi.com' },
+  { key: 'brave', label: 'Brave', docs: 'brave.com/search/api' },
+]
 
-const snapshot = ref('')
+const providerLabels: Record<string, string> = { openai: 'OpenAI', deepseek: 'DeepSeek', claude: 'Claude', ollama: 'Ollama' }
+
+// Each card saves on its own. A save sends only that card's fields.
+async function apply(update: SettingsUpdate) {
+  await store.save(update)
+}
+const saveKey = (target: string) => (key: string) => apply(keyPatch(target, key))
+const runKeyTest = (target: TestTarget) => (key?: string) => testKey(target, key)
+
+// "Saved" flashes next to whatever was just saved, keyed by card.
+const flashed = reactive<Record<string, boolean>>({})
+const errors = reactive<Record<string, string>>({})
+const busy = reactive<Record<string, boolean>>({})
+const timers: Record<string, ReturnType<typeof setTimeout>> = {}
+function flash(id: string) {
+  flashed[id] = true
+  clearTimeout(timers[id])
+  timers[id] = setTimeout(() => (flashed[id] = false), 2500)
+}
+async function run(id: string, fn: () => Promise<void>) {
+  busy[id] = true
+  errors[id] = ''
+  try {
+    await fn()
+    flash(id)
+  } catch (err: any) {
+    errors[id] = err?.response?.data?.error || 'Could not save'
+  } finally {
+    busy[id] = false
+  }
+}
+
+// Default model: picking a tile saves at once; the model name has its own Save.
+const defaultModel = ref('')
+const savedDefaultModel = computed(() => store.settings?.default_model || '')
+const defaultModelChanged = computed(() => defaultModel.value.trim() !== savedDefaultModel.value)
+function pickDefault(provider: string) {
+  if (provider === store.settings?.default_provider) return
+  defaultModel.value = ''
+  run('defaults', () => apply(defaultsPatch(provider, '')))
+}
+function saveDefaultModel() {
+  if (!defaultModelChanged.value) return
+  run('defaults', () => apply(defaultsPatch(store.settings?.default_provider || 'auto', defaultModel.value)))
+}
+
+// Provider model / base URL, edited inside each provider card.
+const providerFields = reactive<Record<string, { model: string; base_url: string }>>({})
+function providerChanged(key: string) {
+  const view = store.settings?.providers?.[key]
+  const f = providerFields[key]
+  return !!f && (f.model.trim() !== (view?.model || '') || f.base_url.trim() !== (view?.base_url || ''))
+}
+function resetProvider(key: string) {
+  const view = store.settings?.providers?.[key]
+  providerFields[key] = { model: view?.model || '', base_url: view?.base_url || '' }
+}
+function saveProvider(key: string) {
+  run('provider-' + key, async () => {
+    await apply(providerPatch(key, providerFields[key]))
+    resetProvider(key)
+  })
+}
+
+function syncFromStore() {
+  defaultModel.value = store.settings?.default_model || ''
+  for (const p of providers) resetProvider(p.key)
+}
+
 const expanded = ref<string | null>(null)
-const showKey = reactive<Record<string, boolean>>({})
 const activeSection = ref('account')
 
-const dirty = computed(() => snapshot.value !== '' && JSON.stringify(form) !== snapshot.value)
+// Typed but unsaved keys or fields: ask before leaving the page.
+const dirtyKeys = reactive(new Set<string>())
+function markDirty(id: string, dirty: boolean) {
+  if (dirty) dirtyKeys.add(id)
+  else dirtyKeys.delete(id)
+}
+const hasUnsaved = computed(() => dirtyKeys.size > 0 || defaultModelChanged.value || providers.some((p) => providerChanged(p.key)))
+onBeforeRouteLeave(() => (hasUnsaved.value ? window.confirm('You have changes that are not saved. Leave anyway?') : true))
+function beforeUnload(e: BeforeUnloadEvent) {
+  if (hasUnsaved.value) e.preventDefault()
+}
 
 // Highlight the section nav entry for whatever is on screen.
 let observer: IntersectionObserver | null = null
 onMounted(async () => {
+  window.addEventListener('beforeunload', beforeUnload)
   await store.fetch()
-  hydrate()
+  syncFromStore()
   await nextTick() // sections render once settings have loaded
+  const hash = route.hash.replace(/^#/, '')
+  if (hash && sections.some((s) => s.id === hash)) scrollTo(hash)
   observer = new IntersectionObserver(
     (entries) => {
       const visible = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)
@@ -70,58 +141,30 @@ onMounted(async () => {
     if (el) observer.observe(el)
   }
 })
-onBeforeUnmount(() => observer?.disconnect())
-
-function hydrate() {
-  const s = store.settings
-  form.default_provider = s?.default_provider || 'auto'
-  form.default_model = s?.default_model || ''
-  for (const p of providers) {
-    const view = s?.providers?.[p.key]
-    form.providers[p.key] = { api_key: '', base_url: view?.base_url || '', model: view?.model || '', clearKey: false }
-  }
-  snapshot.value = JSON.stringify(form)
-}
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  window.removeEventListener('beforeunload', beforeUnload)
+  for (const t of Object.values(timers)) clearTimeout(t)
+})
 
 function status(key: string): { label: string; tone: 'user' | 'server' | 'off' } {
   const view = store.settings?.providers?.[key]
   if (view?.has_user_key) return { label: 'Your key', tone: 'user' }
-  if (view?.configured) return { label: key === 'ollama' ? 'Enabled' : 'Server key', tone: 'server' }
+  if (view?.configured) return { label: key === 'ollama' ? 'Enabled' : 'Ready', tone: 'server' }
   return { label: 'Not set up', tone: 'off' }
-}
-
-function isUsable(key: string) {
-  const view = store.settings?.providers?.[key]
-  return !!view?.configured || !!form.providers[key].api_key.trim()
 }
 
 const defaultOptions = computed(() => [
   { value: 'auto', label: 'Auto', description: 'First available provider', usable: true },
-  ...providers.map((p) => ({ value: p.key, label: p.label.replace('Anthropic ', ''), description: store.settings?.providers?.[p.key]?.model || '', usable: isUsable(p.key) })),
+  ...providers.map((p) => ({
+    value: p.key,
+    label: p.label.replace('Anthropic ', ''),
+    description: store.settings?.providers?.[p.key]?.model || '',
+    usable: !!store.settings?.providers?.[p.key]?.configured,
+  })),
 ])
 
-async function save() {
-  const payload: SettingsUpdate = {
-    default_provider: form.default_provider,
-    default_model: form.default_provider === 'auto' ? '' : form.default_model.trim(),
-    providers: {},
-  }
-  for (const p of providers) {
-    const f = form.providers[p.key]
-    payload.providers[p.key] = {
-      base_url: f.base_url.trim(),
-      model: f.model.trim(),
-      api_key: f.clearKey ? '' : f.api_key.trim() ? f.api_key.trim() : null,
-    }
-  }
-  try {
-    await store.save(payload)
-    hydrate()
-    toast.success('Settings saved', 'New chats will use these models.')
-  } catch (err) {
-    toast.error('Could not save settings', errorMessage(err))
-  }
-}
+const searchReady = computed(() => !!store.settings?.readiness?.search)
 
 function scrollTo(id: string) {
   activeSection.value = id
@@ -139,7 +182,7 @@ const memberSince = computed(() =>
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl px-4 sm:px-8 py-8 pb-32">
+  <div class="mx-auto max-w-6xl px-4 sm:px-8 py-8 pb-16">
     <header class="mb-8 animate-msg-in">
       <h1 class="text-2xl font-semibold tracking-tight text-gray-900">Settings</h1>
       <p class="mt-1 text-sm text-gray-500">Manage your account and the AI models used for chat and research.</p>
@@ -192,21 +235,71 @@ const memberSince = computed(() =>
           </div>
         </section>
 
+        <!-- Embeddings -->
+        <section id="embeddings" class="scroll-mt-20 animate-source-in" style="animation-delay: 30ms">
+          <div class="flex items-center justify-between gap-3">
+            <h2 class="text-sm font-semibold text-gray-900">Embeddings</h2>
+            <span
+              v-if="store.settings?.embedding"
+              :class="[
+                'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium',
+                !store.settings.embedding.needs_key ? 'bg-sky-50 text-sky-700' : store.settings.embedding.has_key ? 'bg-primary-50 text-primary-700' : 'bg-amber-50 text-amber-700',
+              ]"
+            >
+              <span :class="['w-1.5 h-1.5 rounded-full', !store.settings.embedding.needs_key ? 'bg-sky-500' : store.settings.embedding.has_key ? 'bg-primary-500' : 'bg-amber-500']" />
+              {{ !store.settings.embedding.needs_key ? 'Server' : store.settings.embedding.has_key ? 'Ready' : 'Required' }}
+            </span>
+          </div>
+          <p class="mb-3 mt-0.5 text-xs text-gray-500">Used to index your documents and search them. Uploads wait until this is set.</p>
+          <div
+            v-if="store.settings?.embedding"
+            :class="[
+              'rounded-2xl border bg-white p-5 shadow-card',
+              store.settings.embedding.needs_key && !store.settings.embedding.has_key ? 'border-amber-200' : 'border-border',
+            ]"
+          >
+            <p class="mb-3 text-sm text-gray-700">
+              <span class="font-mono text-[0.8rem]">{{ store.settings.embedding.model }}</span>
+              · {{ providerLabels[store.settings.embedding.provider] || store.settings.embedding.provider }}
+              <span class="text-xs text-gray-400">(set by this server)</span>
+            </p>
+            <p v-if="!store.settings.embedding.needs_key" class="text-sm text-gray-500">Handled by this server</p>
+            <KeyField
+              v-else
+              :saved="store.settings.embedding.has_key"
+              :key-hint="store.settings.embedding.key_hint"
+              :docs="providerLabels[store.settings.embedding.provider] ? `your ${providerLabels[store.settings.embedding.provider]} account` : 'your embedding provider'"
+              remove-note="New uploads will wait and chat will stop until you add a key again."
+              :save="saveKey('embedding')"
+              :test="runKeyTest('embedding')"
+              @dirty="markDirty('embedding', $event)"
+            />
+          </div>
+        </section>
+
         <!-- Defaults -->
         <section id="defaults" class="scroll-mt-20 animate-source-in" style="animation-delay: 60ms">
-          <h2 class="text-sm font-semibold text-gray-900">Default model</h2>
-          <p class="mb-3 mt-0.5 text-xs text-gray-500">Used when the model picker in Chat or Research is left on <span class="font-medium text-gray-700">Auto</span>.</p>
+          <div class="flex items-center justify-between gap-3">
+            <h2 class="text-sm font-semibold text-gray-900">Default model</h2>
+            <Transition name="toast">
+              <span v-if="flashed['defaults']" class="inline-flex items-center gap-1 text-xs font-medium text-primary-700">
+                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7" /></svg>
+                Saved
+              </span>
+            </Transition>
+          </div>
+          <p class="mb-3 mt-0.5 text-xs text-gray-500">Used when the model picker in Chat or Research is left on <span class="font-medium text-gray-700">Auto</span>. Changes save as you pick.</p>
           <div class="rounded-2xl border border-border bg-white p-5 shadow-card">
             <div class="grid grid-cols-2 gap-2 sm:grid-cols-5">
               <button
                 v-for="opt in defaultOptions"
                 :key="opt.value"
                 type="button"
-                :disabled="!opt.usable"
-                @click="form.default_provider = opt.value"
+                :disabled="!opt.usable || busy['defaults']"
+                @click="pickDefault(opt.value)"
                 :class="[
                   'relative rounded-xl border p-3 text-left transition-all',
-                  form.default_provider === opt.value
+                  (store.settings?.default_provider || 'auto') === opt.value
                     ? 'border-primary-500 bg-primary-50/60 ring-2 ring-primary-500/20'
                     : 'border-border hover:border-gray-300 hover:bg-surface-secondary',
                   !opt.usable && 'opacity-45 cursor-not-allowed hover:bg-transparent hover:border-border',
@@ -215,7 +308,7 @@ const memberSince = computed(() =>
               >
                 <span class="block text-sm font-medium text-gray-900">{{ opt.label }}</span>
                 <span class="block truncate text-[11px] text-gray-500">{{ opt.usable ? opt.description || ' ' : 'Not set up' }}</span>
-                <span v-if="form.default_provider === opt.value" class="absolute right-2 top-2 w-4 h-4 rounded-full bg-primary-600 text-white flex items-center justify-center">
+                <span v-if="(store.settings?.default_provider || 'auto') === opt.value" class="absolute right-2 top-2 w-4 h-4 rounded-full bg-primary-600 text-white flex items-center justify-center">
                   <svg class="w-2.5 h-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5" d="M5 13l4 4L19 7" />
                   </svg>
@@ -223,23 +316,31 @@ const memberSince = computed(() =>
               </button>
             </div>
             <Transition name="slide-fade">
-              <div v-if="form.default_provider !== 'auto'" class="mt-4 max-w-sm">
-                <BaseInput
-                  v-model="form.default_model"
-                  label="Model"
-                  mono
-                  :placeholder="store.settings?.providers?.[form.default_provider]?.model || 'Provider default'"
-                  hint="Leave blank to use this provider's model below"
-                />
+              <div v-if="(store.settings?.default_provider || 'auto') !== 'auto'" class="mt-4 flex max-w-lg items-end gap-2">
+                <div class="min-w-0 flex-1">
+                  <BaseInput
+                    v-model="defaultModel"
+                    label="Model"
+                    mono
+                    :placeholder="store.settings?.providers?.[store.settings?.default_provider || '']?.model || 'Provider default'"
+                    hint="Leave blank to use this provider's model"
+                    @enter="saveDefaultModel"
+                  />
+                </div>
+                <BaseButton v-if="defaultModelChanged" class="mb-5" :disabled="busy['defaults']" @click="saveDefaultModel">
+                  <BaseSpinner v-if="busy['defaults']" size="sm" />
+                  Save
+                </BaseButton>
               </div>
             </Transition>
+            <p v-if="errors['defaults']" class="mt-2 text-xs text-red-600" role="alert">{{ errors['defaults'] }}</p>
           </div>
         </section>
 
         <!-- Providers -->
         <section id="providers" class="scroll-mt-20 animate-source-in" style="animation-delay: 120ms">
-          <h2 class="text-sm font-semibold text-gray-900">Providers</h2>
-          <p class="mb-3 mt-0.5 text-xs text-gray-500">Your own keys override the server's and are stored encrypted. Leave a field blank to keep the current value.</p>
+          <h2 class="text-sm font-semibold text-gray-900">Model providers</h2>
+          <p class="mb-3 mt-0.5 text-xs text-gray-500">Add a key for at least one provider to chat. Keys are stored encrypted and used only for your account.</p>
 
           <div class="space-y-3">
             <article
@@ -281,72 +382,80 @@ const memberSince = computed(() =>
               </button>
 
               <Transition name="slide-fade">
-                <div v-if="expanded === p.key" class="border-t border-border px-4 py-5 sm:px-5">
-                  <div class="grid gap-5 md:grid-cols-2">
-                    <div v-if="p.needsKey" class="md:col-span-2">
-                      <BaseInput
-                        v-model="form.providers[p.key].api_key"
-                        :type="showKey[p.key] ? 'text' : 'password'"
-                        label="API key"
-                        mono
-                        :disabled="form.providers[p.key].clearKey"
-                        :placeholder="store.settings?.providers?.[p.key]?.key_hint || 'Paste your API key'"
-                        :hint="store.settings?.providers?.[p.key]?.has_user_key ? 'A key is saved. Paste a new one to replace it.' : `Get a key from ${p.docs}`"
-                      >
-                        <template #suffix>
-                          <button
-                            type="button"
-                            @click.prevent="showKey[p.key] = !showKey[p.key]"
-                            class="rounded-md p-1 text-gray-400 hover:text-gray-700"
-                            :aria-label="showKey[p.key] ? 'Hide key' : 'Show key'"
-                          >
-                            <svg v-if="!showKey[p.key]" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.036 12.322a1.012 1.012 0 010-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178z" />
-                              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                            </svg>
-                            <svg v-else class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3.98 8.223A10.477 10.477 0 001.934 12C3.226 16.338 7.244 19.5 12 19.5c.993 0 1.953-.138 2.863-.395M6.228 6.228A10.45 10.45 0 0112 4.5c4.756 0 8.773 3.162 10.065 7.498a10.523 10.523 0 01-4.293 5.774M6.228 6.228L3 3m3.228 3.228l3.65 3.65m7.894 7.894L21 21m-3.228-3.228l-3.65-3.65m0 0a3 3 0 10-4.243-4.243m4.242 4.242L9.88 9.88" />
-                            </svg>
-                          </button>
-                        </template>
-                      </BaseInput>
-                      <div v-if="store.settings?.providers?.[p.key]?.has_user_key" class="mt-3 rounded-lg bg-surface-secondary px-3 py-2.5">
-                        <BaseToggle
-                          v-model="form.providers[p.key].clearKey"
-                          label="Remove my saved key"
-                          description="Falls back to the server's key, if it has one"
-                        />
-                      </div>
+                <div v-if="expanded === p.key" class="space-y-5 border-t border-border px-4 py-5 sm:px-5">
+                  <div v-if="p.needsKey">
+                    <p class="mb-1.5 text-sm font-medium text-gray-700">API key</p>
+                    <KeyField
+                      :saved="!!store.settings?.providers?.[p.key]?.has_user_key"
+                      :key-hint="store.settings?.providers?.[p.key]?.key_hint"
+                      :docs="p.docs"
+                      remove-note="You won't be able to use this provider until you add a key again."
+                      :save="saveKey(p.key)"
+                      @dirty="markDirty('provider-' + p.key, $event)"
+                    />
+                  </div>
+                  <div v-if="providerFields[p.key]" class="rounded-xl bg-surface-secondary/60 p-4">
+                    <div class="grid gap-4 md:grid-cols-2">
+                      <BaseInput v-model="providerFields[p.key].model" label="Model" mono placeholder="Provider default" hint="The model ID to call" @enter="saveProvider(p.key)" />
+                      <BaseInput v-model="providerFields[p.key].base_url" label="Base URL" mono :placeholder="p.baseHint" hint="Only change for proxies or self-hosted endpoints" @enter="saveProvider(p.key)" />
                     </div>
-                    <BaseInput v-model="form.providers[p.key].model" label="Model" mono placeholder="Provider default" hint="e.g. the model ID to call" />
-                    <BaseInput v-model="form.providers[p.key].base_url" label="Base URL" mono :placeholder="p.baseHint" hint="Only change for proxies or self-hosted endpoints" />
+                    <div class="mt-3 flex min-h-[2.25rem] items-center justify-end gap-2">
+                      <p v-if="errors['provider-' + p.key]" class="mr-auto text-xs text-red-600" role="alert">{{ errors['provider-' + p.key] }}</p>
+                      <Transition name="toast">
+                        <span v-if="flashed['provider-' + p.key] && !providerChanged(p.key)" class="inline-flex items-center gap-1 text-xs font-medium text-primary-700">
+                          <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7" /></svg>
+                          Saved
+                        </span>
+                      </Transition>
+                      <template v-if="providerChanged(p.key)">
+                        <BaseButton variant="ghost" size="sm" :disabled="busy['provider-' + p.key]" @click="resetProvider(p.key)">Undo</BaseButton>
+                        <BaseButton size="sm" :disabled="busy['provider-' + p.key]" @click="saveProvider(p.key)">
+                          <BaseSpinner v-if="busy['provider-' + p.key]" size="sm" />
+                          Save
+                        </BaseButton>
+                      </template>
+                    </div>
                   </div>
                 </div>
               </Transition>
             </article>
           </div>
         </section>
+
+        <!-- Search engines -->
+        <section id="search" class="scroll-mt-20 animate-source-in" style="animation-delay: 180ms">
+          <div class="flex items-center justify-between gap-3">
+            <h2 class="text-sm font-semibold text-gray-900">Search engines</h2>
+            <span
+              v-if="store.settings"
+              :class="['inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium', searchReady ? 'bg-primary-50 text-primary-700' : 'bg-gray-100 text-gray-500']"
+            >
+              <span :class="['w-1.5 h-1.5 rounded-full', searchReady ? 'bg-primary-500' : 'bg-gray-400']" />
+              {{ searchReady ? 'Ready' : 'Needed for research' }}
+            </span>
+          </div>
+          <p class="mb-3 mt-0.5 text-xs text-gray-500">Needed for Quick and Deep research. One key is enough.</p>
+          <div class="divide-y divide-border rounded-2xl border border-border bg-white shadow-card">
+            <div v-for="e in searchEngines" :key="e.key" class="p-5">
+              <h3 class="mb-2.5 text-sm font-semibold text-gray-900">{{ e.label }}</h3>
+              <KeyField
+                :saved="!!store.settings?.search?.[e.key]?.has_key"
+                :key-hint="store.settings?.search?.[e.key]?.key_hint"
+                :docs="e.docs"
+                test-label="Test (uses 1 search)"
+                remove-note="Research will use another engine, if you have one."
+                :save="saveKey(e.key)"
+                :test="runKeyTest(e.key)"
+                @dirty="markDirty('search-' + e.key, $event)"
+              />
+            </div>
+            <div class="flex items-center justify-between gap-3 p-5">
+              <h3 class="text-sm font-semibold text-gray-900">SearXNG</h3>
+              <span class="text-sm text-gray-500">{{ store.settings?.search?.searxng?.configured ? 'Provided by this server' : 'Not set up on this server' }}</span>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
-
-    <!-- Unsaved changes bar -->
-    <Transition name="toast">
-      <div v-if="dirty" class="fixed inset-x-0 bottom-5 z-40 flex justify-center px-4">
-        <div class="flex w-full max-w-xl items-center gap-3 rounded-2xl border border-border bg-gray-900 px-4 py-3 text-white shadow-elevated">
-          <span class="w-2 h-2 shrink-0 rounded-full bg-amber-400 animate-pulse" />
-          <span class="flex-1 text-sm">You have unsaved changes</span>
-          <button type="button" @click="hydrate" class="rounded-lg px-3 py-1.5 text-sm text-gray-300 hover:bg-white/10 hover:text-white">Discard</button>
-          <button
-            type="button"
-            @click="save"
-            :disabled="store.saving"
-            class="inline-flex items-center gap-2 rounded-lg bg-primary-500 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-primary-400 disabled:opacity-60"
-          >
-            <BaseSpinner v-if="store.saving" size="sm" class="!text-white" />
-            Save changes
-          </button>
-        </div>
-      </div>
-    </Transition>
   </div>
 </template>

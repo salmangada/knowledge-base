@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import * as settingsApi from '../api/settings'
 import type { Settings, SettingsUpdate } from '../api/settings'
 
@@ -8,18 +8,31 @@ export const useSettingsStore = defineStore('settings', () => {
   const loading = ref(false)
   const saving = ref(false)
   const error = ref('')
+  const readiness = computed(() => settings.value?.readiness ?? null)
+
+  // Bumped by reset() so a fetch that started before it can't repopulate stale data.
+  let epoch = 0
 
   async function fetch() {
+    const mine = epoch
     loading.value = true
     error.value = ''
     try {
       const { data } = await settingsApi.getSettings()
-      settings.value = data
+      if (mine === epoch) settings.value = data
     } catch (err: any) {
-      error.value = err.response?.data?.error || 'Failed to load settings'
+      if (mine === epoch) error.value = err.response?.data?.error || 'Failed to load settings'
     } finally {
-      loading.value = false
+      if (mine === epoch) loading.value = false
     }
+  }
+
+  // Forget the signed-in user's settings (on logout).
+  function reset() {
+    epoch++
+    settings.value = null
+    error.value = ''
+    loading.value = false
   }
 
   async function save(payload: SettingsUpdate) {
@@ -37,5 +50,5 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  return { settings, loading, saving, error, fetch, save }
+  return { settings, readiness, loading, saving, error, fetch, save, reset }
 })

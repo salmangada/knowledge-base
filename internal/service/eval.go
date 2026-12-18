@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"sync"
 	"unicode"
 
 	"github.com/salman/knowledge-base/internal/evaldata"
+	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
@@ -41,6 +43,56 @@ type EvalReport struct {
 	Retrieval    EvalMetrics       `json:"retrieval"`
 	Reranked     *EvalMetrics      `json:"reranked,omitempty"`
 	Results      []EvalQueryResult `json:"results"`
+}
+
+// ErrNoEvalKBs means an evaluation is left with no knowledge base the caller owns.
+var ErrNoEvalKBs = errors.New("No knowledge bases selected")
+
+// ScopeEval restricts an evaluation to userID's own knowledge bases. Ids the
+// user does not own are dropped silently from the requested ids, the dataset
+// default and every query. With no requested ids the fallback is all of the
+// user's knowledge bases. ErrNoEvalKBs means no query can reach any.
+func ScopeEval(ctx context.Context, kbs repository.KnowledgeBaseRepository, userID string, dataset evaldata.Dataset, requested []string) (evaldata.Dataset, []string, error) {
+	all := append(append([]string{}, requested...), dataset.DefaultKBIDs...)
+	for _, q := range dataset.Queries {
+		all = append(all, q.KnowledgeBaseIDs...)
+	}
+	owned, err := OwnedKBIDs(ctx, kbs, userID, all)
+	if err != nil {
+		return evaldata.Dataset{}, nil, err
+	}
+	isOwned := make(map[string]bool, len(owned))
+	for _, id := range owned {
+		isOwned[id] = true
+	}
+	keep := func(ids []string) []string {
+		var out []string
+		for _, id := range uniqueIDs(ids) {
+			if isOwned[id] {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+
+	scoped := evaldata.Dataset{DefaultKBIDs: keep(dataset.DefaultKBIDs), Queries: make([]evaldata.EvalQuery, len(dataset.Queries))}
+	reachable := len(scoped.DefaultKBIDs) > 0
+	for i, q := range dataset.Queries {
+		q.KnowledgeBaseIDs = keep(q.KnowledgeBaseIDs)
+		scoped.Queries[i] = q
+		reachable = reachable || len(q.KnowledgeBaseIDs) > 0
+	}
+
+	var fallback []string
+	if len(uniqueIDs(requested)) > 0 {
+		fallback = keep(requested)
+	} else if fallback, err = UserKBIDs(ctx, kbs, userID); err != nil {
+		return evaldata.Dataset{}, nil, err
+	}
+	if !reachable && len(fallback) == 0 {
+		return evaldata.Dataset{}, nil, ErrNoEvalKBs
+	}
+	return scoped, fallback, nil
 }
 
 // RunEval runs the golden dataset through retrieval and, optionally, reranking.

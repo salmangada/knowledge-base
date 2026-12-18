@@ -41,6 +41,12 @@ export const getDocument = (id: string) =>
 export const getDocumentChunks = (id: string) =>
   api.get<{ chunks: Chunk[] }>(`/documents/${id}/chunks`)
 
+export const processDocument = (id: string) =>
+  api.post<Document>(`/documents/${id}/process`)
+
+export const processPending = (kbId?: string) =>
+  api.post<{ started: number }>('/documents/process-pending', kbId ? { knowledge_base_id: kbId } : {})
+
 export const deleteDocument = (id: string) =>
   api.delete(`/documents/${id}`)
 

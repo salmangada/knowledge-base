@@ -1,4 +1,5 @@
 import type { SSEEvent } from '../types'
+import api from './client'
 
 export interface ResearchRequest {
   query: string
@@ -62,7 +63,7 @@ export const streamResearch = (
         callbacks.onError(
           error.error ||
             (response.status === 404
-              ? 'Research is not enabled on this server (set TAVILY_API_KEY or SERPAPI_KEY).'
+              ? 'Add a search key in Settings'
               : `Research request failed (${response.status})`)
         )
         return
@@ -122,4 +123,16 @@ export const streamResearch = (
     })
 
   return controller
+}
+
+export interface Availability {
+  id: string
+  name: string
+  available: boolean
+  reason?: 'no_key' | 'not_configured'
+}
+
+export const listSearchProviders = async (): Promise<Availability[]> => {
+  const { data } = await api.get<Availability[]>('/research/providers')
+  return Array.isArray(data) ? data : []
 }

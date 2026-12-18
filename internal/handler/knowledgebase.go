@@ -69,11 +69,20 @@ func (h *KnowledgeBaseHandler) List(c *gin.Context) {
 	c.JSON(http.StatusOK, kbs)
 }
 
-func (h *KnowledgeBaseHandler) Get(c *gin.Context) {
-	id := c.Param("id")
+// ownedKB loads a knowledge base the caller owns; otherwise it answers 404
+// (never 403) and returns nil.
+func (h *KnowledgeBaseHandler) ownedKB(c *gin.Context, id string) *models.KnowledgeBase {
 	kb, err := h.kbRepo.GetByID(c.Request.Context(), id)
-	if err != nil {
+	if err != nil || kb.UserID != c.GetString("userID") {
 		c.JSON(http.StatusNotFound, gin.H{"error": "knowledge base not found"})
+		return nil
+	}
+	return kb
+}
+
+func (h *KnowledgeBaseHandler) Get(c *gin.Context) {
+	kb := h.ownedKB(c, c.Param("id"))
+	if kb == nil {
 		return
 	}
 	c.JSON(http.StatusOK, kb)
@@ -87,9 +96,8 @@ func (h *KnowledgeBaseHandler) Update(c *gin.Context) {
 		return
 	}
 
-	kb, err := h.kbRepo.GetByID(c.Request.Context(), id)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "knowledge base not found"})
+	kb := h.ownedKB(c, id)
+	if kb == nil {
 		return
 	}
 
@@ -113,6 +121,9 @@ func (h *KnowledgeBaseHandler) Update(c *gin.Context) {
 
 func (h *KnowledgeBaseHandler) Delete(c *gin.Context) {
 	id := c.Param("id")
+	if h.ownedKB(c, id) == nil {
+		return
+	}
 	if err := h.kbRepo.Delete(c.Request.Context(), id); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete knowledge base"})
 		return
@@ -125,9 +136,8 @@ func (h *KnowledgeBaseHandler) ListProfiles(c *gin.Context) {
 	kbID := c.Param("id")
 
 	// Verify the KB exists and is resume type
-	kb, err := h.kbRepo.GetByID(c.Request.Context(), kbID)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "knowledge base not found"})
+	kb := h.ownedKB(c, kbID)
+	if kb == nil {
 		return
 	}
 	if kb.Type != "resume" {
@@ -150,6 +160,13 @@ func (h *KnowledgeBaseHandler) GetDocumentProfile(c *gin.Context) {
 
 	profile, err := h.profileRepo.GetByDocumentID(c.Request.Context(), docID)
 	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "resume profile not found"})
+		return
+	}
+	// The profile belongs to a document in a knowledge base; the caller must own
+	// that knowledge base. A mismatch answers the same 404 as a missing profile.
+	kb, err := h.kbRepo.GetByID(c.Request.Context(), profile.KnowledgeBaseID)
+	if err != nil || kb.UserID != c.GetString("userID") {
 		c.JSON(http.StatusNotFound, gin.H{"error": "resume profile not found"})
 		return
 	}

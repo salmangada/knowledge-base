@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/viper"
@@ -25,6 +27,78 @@ type Config struct {
 	Storage       StorageConfig
 	Embedding     EmbeddingConfig
 	Research      ResearchConfig
+	DeepResearch  DeepResearchConfig `mapstructure:"deep_research"`
+}
+
+type DeepResearchPreset struct {
+	Sections           int `mapstructure:"sections"`
+	QueriesPerSection  int `mapstructure:"queries_per_section"`
+	WebResultsPerQuery int `mapstructure:"web_results_per_query"`
+	KBResultsPerQuery  int `mapstructure:"kb_results_per_query"`
+	PagesPerSection    int `mapstructure:"pages_per_section"`
+	PassagesPerSection int `mapstructure:"passages_per_section"`
+	GapQueries         int `mapstructure:"gap_queries"`
+	WordsPerSection    int `mapstructure:"words_per_section"`
+}
+
+type DeepResearchConfig struct {
+	Presets               map[string]DeepResearchPreset `mapstructure:"presets"`
+	MaxConcurrentRuns     int                           `mapstructure:"max_concurrent_runs"`
+	RunTimeout            time.Duration                 `mapstructure:"run_timeout"`
+	MaxLLMCalls           int                           `mapstructure:"max_llm_calls"`
+	MaxWebSearches        int                           `mapstructure:"max_web_searches"`
+	MaxKBSearches         int                           `mapstructure:"max_kb_searches"`
+	MaxPages              int                           `mapstructure:"max_pages"`
+	MaxConcurrentSections int                           `mapstructure:"max_concurrent_sections"`
+	MaxConcurrentFetches  int                           `mapstructure:"max_concurrent_fetches"`
+	OllamaNumCtx          int                           `mapstructure:"ollama_num_ctx"`
+}
+
+// Warnings lists deep research settings that look wrong (missing presets,
+// zero counts or limits). Startup logs them; they are not fatal.
+func (d DeepResearchConfig) Warnings() []string {
+	var out []string
+	if len(d.Presets) == 0 {
+		out = append(out, "deep_research.presets is empty: every deep research request will be rejected")
+	}
+	for _, name := range []string{"quick", "standard", "deep"} {
+		p, ok := d.Presets[name]
+		if !ok {
+			if len(d.Presets) > 0 {
+				out = append(out, fmt.Sprintf("deep_research.presets.%s is missing", name))
+			}
+			continue
+		}
+		for _, f := range []struct {
+			key string
+			v   int
+		}{
+			{"sections", p.Sections}, {"queries_per_section", p.QueriesPerSection},
+			{"web_results_per_query", p.WebResultsPerQuery}, {"kb_results_per_query", p.KBResultsPerQuery},
+			{"passages_per_section", p.PassagesPerSection}, {"words_per_section", p.WordsPerSection},
+		} {
+			if f.v <= 0 {
+				out = append(out, fmt.Sprintf("deep_research.presets.%s.%s is %d", name, f.key, f.v))
+			}
+		}
+	}
+	for _, f := range []struct {
+		key string
+		v   int
+	}{
+		{"max_concurrent_runs", d.MaxConcurrentRuns}, {"max_llm_calls", d.MaxLLMCalls},
+		{"max_web_searches", d.MaxWebSearches}, {"max_kb_searches", d.MaxKBSearches},
+		{"max_pages", d.MaxPages}, {"max_concurrent_sections", d.MaxConcurrentSections},
+		{"max_concurrent_fetches", d.MaxConcurrentFetches},
+	} {
+		if f.v <= 0 {
+			out = append(out, fmt.Sprintf("deep_research.%s is %d", f.key, f.v))
+		}
+	}
+	if d.RunTimeout <= 0 {
+		out = append(out, "deep_research.run_timeout is not set (the 15m default is used)")
+	}
+	return out
 }
 
 type ServerConfig struct {
@@ -60,13 +134,16 @@ type PromptsConfig struct {
 	ResumeContextTemplate string `mapstructure:"resume_context_template"`
 	ResearchSystem        string `mapstructure:"research_system"`
 	ResearchContext       string `mapstructure:"research_context"`
+	DRPlan                string `mapstructure:"dr_plan"`
+	DRNotes               string `mapstructure:"dr_notes"`
+	DRGap                 string `mapstructure:"dr_gap"`
+	DRSection             string `mapstructure:"dr_section"`
+	DRAssemble            string `mapstructure:"dr_assemble"`
 }
 
 type ResearchConfig struct {
-	SearchProvider string
-	TavilyAPIKey   string
-	SerpAPIKey     string
-	MaxResults     int
+	SearXNGURL string
+	MaxResults int
 }
 
 type DBConfig struct {
@@ -99,9 +176,7 @@ type RerankerConfig struct {
 }
 
 type LLMConfig struct {
-	OpenAIKey     string
 	OpenAIBaseURL string
-	AnthropicKey  string
 	ChatModel     string
 	OllamaBaseURL string
 	OllamaModel   string
@@ -115,7 +190,6 @@ type OllamaConfig struct {
 }
 
 type DeepSeekConfig struct {
-	APIKey    string
 	BaseURL   string
 	ChatModel string
 }
@@ -128,6 +202,18 @@ type JWTConfig struct {
 type StorageConfig struct {
 	UploadDir     string
 	MaxFileSizeMB int
+	// Backend is "local" (files in UploadDir) or "minio" (any S3-compatible store).
+	Backend string
+	S3      S3StorageConfig
+}
+
+type S3StorageConfig struct {
+	Endpoint  string
+	AccessKey string
+	SecretKey string
+	Bucket    string
+	UseSSL    bool
+	Region    string
 }
 
 type EmbeddingConfig struct {
@@ -137,7 +223,8 @@ type EmbeddingConfig struct {
 	BatchSize       int
 	ConcurrencyPool int
 	BaseURL         string
-	APIKey          string
+	// RequiresKey is honoured only for the openai-compatible provider.
+	RequiresKey bool
 }
 
 func Load() (*Config, error) {
@@ -185,9 +272,7 @@ func Load() (*Config, error) {
 	}
 
 	cfg.LLM = LLMConfig{
-		OpenAIKey:     getEnv("OPENAI_API_KEY", ""),
 		OpenAIBaseURL: getEnv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-		AnthropicKey:  getEnv("ANTHROPIC_API_KEY", ""),
 		ChatModel:     getEnv("CHAT_MODEL", "gpt-4o-mini"),
 	}
 
@@ -203,6 +288,15 @@ func Load() (*Config, error) {
 	cfg.Storage = StorageConfig{
 		UploadDir:     getEnv("UPLOAD_DIR", "./uploads"),
 		MaxFileSizeMB: getEnvInt("MAX_FILE_SIZE_MB", 50),
+		Backend:       strings.ToLower(strings.TrimSpace(getEnv("STORAGE_BACKEND", "local"))),
+		S3: S3StorageConfig{
+			Endpoint:  getEnv("MINIO_ENDPOINT", ""),
+			AccessKey: getEnv("MINIO_ACCESS_KEY", ""),
+			SecretKey: getEnv("MINIO_SECRET_KEY", ""),
+			Bucket:    getEnv("MINIO_BUCKET", "documents"),
+			UseSSL:    envBool("MINIO_USE_SSL", false),
+			Region:    getEnv("MINIO_REGION", ""),
+		},
 	}
 
 	cfg.Embedding = EmbeddingConfig{
@@ -212,7 +306,7 @@ func Load() (*Config, error) {
 		BatchSize:       getEnvInt("BATCH_EMBED_SIZE", 5),
 		ConcurrencyPool: getEnvInt("CONCURRENCY_POOL_SIZE", 5),
 		BaseURL:         getEnv("EMBEDDING_BASE_URL", ""),
-		APIKey:          getEnv("EMBEDDING_API_KEY", ""),
+		RequiresKey:     envBool("EMBEDDING_REQUIRES_KEY", true),
 	}
 
 	cfg.Ollama = OllamaConfig{
@@ -223,16 +317,13 @@ func Load() (*Config, error) {
 	}
 
 	cfg.DeepSeek = DeepSeekConfig{
-		APIKey:    getEnv("DEEPSEEK_API_KEY", ""),
 		BaseURL:   getEnv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
 		ChatModel: getEnv("DEEPSEEK_CHAT_MODEL", "deepseek-chat"),
 	}
 
 	cfg.Research = ResearchConfig{
-		SearchProvider: getEnv("RESEARCH_SEARCH_PROVIDER", "tavily"),
-		TavilyAPIKey:   getEnv("TAVILY_API_KEY", ""),
-		SerpAPIKey:     getEnv("SERPAPI_KEY", ""),
-		MaxResults:     getEnvInt("RESEARCH_MAX_RESULTS", 5),
+		SearXNGURL: getEnv("SEARXNG_URL", ""),
+		MaxResults: getEnvInt("RESEARCH_MAX_RESULTS", 5),
 	}
 
 	if cfg.Server.Port == 0 {
@@ -252,6 +343,39 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
+// envBool parses a boolean env var case-insensitively; empty or invalid
+// values yield the fallback.
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return fallback
+	}
+	return b
+}
+
+// DeprecatedKeyVars are environment variables that used to carry server-wide
+// API keys. They are no longer read: keys are saved per user in Settings.
+var DeprecatedKeyVars = []string{
+	"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "EMBEDDING_API_KEY",
+	"TAVILY_API_KEY", "SERPAPI_KEY", "BRAVE_API_KEY", "RESEARCH_SEARCH_PROVIDER",
+}
+
+// DeprecatedKeyWarnings returns one warning per deprecated variable that is
+// set. It never includes the values.
+func DeprecatedKeyWarnings(getenv func(string) string) []string {
+	var out []string
+	for _, name := range DeprecatedKeyVars {
+		if getenv(name) != "" {
+			out = append(out, name+" is ignored: keys are now saved per user in Settings")
+		}
+	}
+	return out
+}
+
 func getEnvInt(key string, fallback int) int {
 	if v := os.Getenv(key); v != "" {
 		if i, err := strconv.Atoi(v); err == nil {
@@ -259,4 +383,52 @@ func getEnvInt(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+// EmbeddingWarnings returns startup warnings about the embedding setup: with
+// Ollama enabled, "auto" (or empty) no longer picks Ollama for embeddings.
+func (c *Config) EmbeddingWarnings() []string {
+	p := strings.ToLower(strings.TrimSpace(c.Embedding.Provider))
+	if (p == "" || p == "auto") && c.Ollama.Enable {
+		return []string{"EMBEDDING_PROVIDER=auto now means openai; set EMBEDDING_PROVIDER=ollama if you embed with Ollama"}
+	}
+	return nil
+}
+
+// ResolvedEmbedding is the deployment's embedding setup after applying the
+// provider rules. It never carries a key: keys are per user.
+type ResolvedEmbedding struct {
+	Provider  string
+	Model     string
+	BaseURL   string
+	Dimension int
+	NeedsKey  bool
+}
+
+// ResolveEmbedding maps EMBEDDING_PROVIDER to a concrete setup. "auto" and an
+// empty value mean openai, so deployments keep their existing vector model.
+func (c *Config) ResolveEmbedding() ResolvedEmbedding {
+	r := ResolvedEmbedding{
+		Model:     c.Embedding.Model,
+		Dimension: c.Embedding.Dimensions,
+		NeedsKey:  true,
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Embedding.Provider)) {
+	case "ollama":
+		r.Provider = "ollama"
+		r.Model = c.Ollama.EmbeddingModel
+		r.BaseURL = c.Ollama.BaseURL
+		r.NeedsKey = false
+	case "deepseek":
+		r.Provider = "deepseek"
+		r.BaseURL = "https://api.deepseek.com/v1"
+	case "openai-compatible":
+		r.Provider = "openai-compatible"
+		r.BaseURL = c.Embedding.BaseURL
+		r.NeedsKey = c.Embedding.RequiresKey
+	default:
+		r.Provider = "openai"
+		r.BaseURL = c.LLM.OpenAIBaseURL
+	}
+	return r
 }

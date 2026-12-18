@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -13,23 +14,17 @@ import (
 )
 
 type ResearchService struct {
-	searchers       map[string]websearch.Searcher
-	defaultProvider string
-	llmClients      map[llm.Provider]llm.Client
-	config          *config.Config
+	llmClients map[llm.Provider]llm.Client
+	config     *config.Config
 }
 
 func NewResearchService(
-	searchers map[string]websearch.Searcher,
-	defaultProvider string,
 	llmClients map[llm.Provider]llm.Client,
 	cfg *config.Config,
 ) *ResearchService {
 	return &ResearchService{
-		searchers:       searchers,
-		defaultProvider: defaultProvider,
-		llmClients:      llmClients,
-		config:          cfg,
+		llmClients: llmClients,
+		config:     cfg,
 	}
 }
 
@@ -79,15 +74,15 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 	}
 
 	// Stage 2: Web search
-	searcher := s.resolveSearcher(req.SearchProvider)
+	searcher := websearch.RegistryFrom(ctx).Get(req.SearchProvider)
 	if searcher == nil {
 		return fmt.Errorf("no web search provider available")
 	}
 	emitThinking(ctx, eventBus, fmt.Sprintf("Searching the web for “%s”", truncate(pCtx.searchQuery, 80)))
-	results, err := searcher.Search(ctx, pCtx.searchQuery, s.config.Research.MaxResults)
+	results, err := searcher.Search(ctx, pCtx.searchQuery, websearch.Options{MaxResults: s.config.Research.MaxResults})
 	if err != nil {
-		log.Printf("Web search failed: %v", err)
-		return fmt.Errorf("web search: %w", err)
+		log.Printf("Web search failed: engine=%s: %v", searcher.ID(), safeSearchErr(err))
+		return errors.New(websearch.FailureMessage(searcher.Name(), err))
 	}
 	pCtx.searchResults = results
 
@@ -119,21 +114,6 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 		return fmt.Errorf("generate: %w", err)
 	}
 
-	return nil
-}
-
-func (s *ResearchService) resolveSearcher(provider string) websearch.Searcher {
-	if provider != "" {
-		if searcher, ok := s.searchers[provider]; ok {
-			return searcher
-		}
-	}
-	if searcher, ok := s.searchers[s.defaultProvider]; ok {
-		return searcher
-	}
-	for _, searcher := range s.searchers {
-		return searcher
-	}
 	return nil
 }
 
@@ -266,4 +246,14 @@ func sanitizeHistory(history []llm.Message) []llm.Message {
 
 func (s *ResearchService) getLLMClient(ctx context.Context, provider string) llm.Client {
 	return llm.ResolveContext(ctx, s.llmClients, provider)
+}
+
+// safeSearchErr is loggable: status errors carry no body; other errors are
+// reduced to a generic label.
+func safeSearchErr(err error) string {
+	var se *websearch.StatusError
+	if errors.As(err, &se) {
+		return se.Error()
+	}
+	return "transport error"
 }

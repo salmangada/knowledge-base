@@ -1,6 +1,10 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import * as authApi from '../api/auth'
+import { useSettingsStore } from './settings'
+import { useDocumentStore } from './documents'
+import { useChatStore } from './chat'
+import { useDeepResearchStore } from './deepResearch'
 import type { User } from '../types'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -37,6 +41,10 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = null
     token.value = ''
     localStorage.removeItem('token')
+    useSettingsStore().reset()
+    useDocumentStore().reset()
+    useChatStore().reset()
+    useDeepResearchStore().reset()
   }
 
   return { user, token, isAuthenticated, login, register, fetchUser, logout }

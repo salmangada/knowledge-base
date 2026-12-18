@@ -1,28 +1,46 @@
+"""Cross-encoder reranker on ONNX Runtime (fastembed): no PyTorch, CPU only.
+
+POST /rerank {"query": str, "documents": [str]} -> {"scores": [float]}
+Scores are 0..1 (sigmoid of the model's logit), matching what the Go
+service expects from a cross-encoder.
+"""
+
+import math
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastembed.rerank.cross_encoder import TextCrossEncoder
 from pydantic import BaseModel
-from sentence_transformers import CrossEncoder
 
-MODEL_NAME = os.environ.get(
-    "RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"
-)
-MAX_LENGTH = int(os.environ.get("RERANKER_MAX_LENGTH", "512"))
+MODEL_NAME = os.environ.get("RERANKER_MODEL", "jinaai/jina-reranker-v2-base-multilingual")
+CACHE_DIR = os.environ.get("RERANKER_CACHE_DIR", "/models")
+THREADS = int(os.environ.get("RERANKER_THREADS", "0")) or None  # None = all cores
+BATCH_SIZE = int(os.environ.get("RERANKER_BATCH_SIZE", "16"))
+# Passages arrive already cut to ~700 characters; this guards against callers
+# that send whole documents, which would only cost time.
+MAX_CHARS = int(os.environ.get("RERANKER_MAX_CHARS", "2000"))
 
-_model = None
+_model: TextCrossEncoder | None = None
 
 
-def get_model() -> CrossEncoder:
+def get_model() -> TextCrossEncoder:
     global _model
     if _model is None:
-        _model = CrossEncoder(MODEL_NAME, max_length=MAX_LENGTH)
+        _model = TextCrossEncoder(model_name=MODEL_NAME, cache_dir=CACHE_DIR, threads=THREADS)
     return _model
+
+
+def sigmoid(x: float) -> float:
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x))
+    z = math.exp(x)
+    return z / (1.0 + z)
 
 
 @asynccontextmanager
 async def lifespan(app):
-    # Warm up the model at startup so the first request is fast.
+    # Load (and on first start, download) the model before serving.
     get_model()
     yield
 
@@ -37,15 +55,21 @@ class RerankRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model": MODEL_NAME}
+    return {"status": "ok", "model": MODEL_NAME, "runtime": "onnx"}
+
+
+@app.get("/models")
+def models():
+    return {"supported": [m["model"] for m in TextCrossEncoder.list_supported_models()]}
 
 
 @app.post("/rerank")
 def rerank(request: RerankRequest):
-    model = get_model()
-    pairs = [[request.query, doc] for doc in request.documents]
-    scores = model.predict(pairs)
-    if scores.ndim > 1 and scores.shape[-1] > 1:
-        # Some cross-encoders return [batch, num_labels]; take the relevant class.
-        scores = scores[:, -1]
-    return {"scores": [float(score) for score in scores]}
+    if not request.documents:
+        return {"scores": []}
+    docs = [d[:MAX_CHARS] for d in request.documents]
+    try:
+        logits = list(get_model().rerank(request.query, docs, batch_size=BATCH_SIZE))
+    except Exception as exc:  # surface model errors as 500 with a short reason
+        raise HTTPException(status_code=500, detail=f"rerank failed: {type(exc).__name__}") from exc
+    return {"scores": [sigmoid(float(s)) for s in logits]}

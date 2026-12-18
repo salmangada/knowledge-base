@@ -15,10 +15,12 @@ Knowledge Base system, accurate to the current implementation.
 8. [Reciprocal Rank Fusion (RRF)](#reciprocal-rank-fusion-rrf)
 9. [Re-ranking](#re-ranking)
 10. [Chat Pipeline](#chat-pipeline)
-11. [Model Settings](#model-settings)
-12. [Evaluation Harness](#evaluation-harness)
-13. [Configuration Reference](#configuration-reference)
-14. [Key Fixes & Upgrades](#key-fixes--upgrades)
+11. [Deep Research](#deep-research)
+12. [Keys](#keys)
+13. [Model Settings](#model-settings)
+14. [Evaluation Harness](#evaluation-harness)
+15. [Configuration Reference](#configuration-reference)
+16. [Key Fixes & Upgrades](#key-fixes--upgrades)
 
 ---
 
@@ -206,8 +208,9 @@ non-contiguous (e.g. image captions interleaved with text).
 | Ollama | `nomic-embed-text` | 768 (auto-detected at startup) |
 | OpenAI-compatible | `EMBEDDING_MODEL` | `EMBEDDING_DIMENSIONS` |
 
-Provider selection: if `OLLAMA_ENABLE=true` and no OpenAI key → Ollama;
-otherwise OpenAI. Can be overridden with `EMBEDDING_PROVIDER`.
+Provider selection: `EMBEDDING_PROVIDER` (`auto` or empty means OpenAI; set
+`ollama` explicitly for Ollama). The deployment fixes the model and dimension;
+the API key is the user's own (see [Keys](#keys)).
 
 ### Contextual enrichment
 
@@ -501,6 +504,101 @@ the research endpoint also serves signed-out users.
 
 ---
 
+## Deep Research
+
+`internal/service/deepresearch` produces a long, cited Markdown report from a
+question, using the web, the user's knowledge bases, or both. It is a background
+job, not a chat turn: `POST /api/v1/research/reports` returns `202` and the
+browser watches the run over SSE. Presets (`quick`, `standard`, `deep`) and the
+hard per-run caps live under `deep_research:` in `config/config.yaml`.
+
+```
+ question, KBs, engine, preset
+        ▼
+   Scout ──▶ Plan            outline JSON: title, sections, queries
+                │  one worker per section, at most 3 at once
+     ┌──────────┼──────────┐
+     ▼          ▼          ▼
+  Section 1  Section 2  Section n
+   gather     gather     gather    search web + KB, read pages, rank passages
+   notes      notes      notes     atomic claims that cite source ids
+   gap?       gap?       gap?      at most one extra round (not in quick)
+   write      write      write     markdown with inline [n] citations
+     └──────────┼──────────┘
+                ▼
+            Assemble             intro + conclusion (streamed), citations
+                ▼                renumbered, reference list built in code
+        saved report (Markdown)
+```
+
+- **Citations.** The model only ever cites source ids it was given. Citations
+  are renumbered in order of appearance and the reference list is built in
+  code, so the model cannot invent a source.
+- **Page reading.** Web pages are read through an SSRF-guarded fetcher
+  (private, loopback, link-local, CGNAT, NAT64 and other special-purpose
+  ranges are blocked at dial time, 10 s timeout, 2 MB cap, at most 3
+  redirects). At most 60k characters of each source are split into passages,
+  and BM25 picks at most 150 of them for the cross-encoder. If the search provider already returns full page
+  text (Tavily `raw_content`), that is used instead of fetching. Both count
+  toward `pages_read`; only fetches count against `max_pages`.
+- **Who pays.** Deep research runs only on the user's **own** model key (a key
+  saved in Settings, or their own Ollama URL). It never falls back to the
+  server's Ollama: `POST /reports` answers `400` "Deep research uses your own
+  API key. Add one in Settings." when none resolves, and the runner resolves
+  the client once at start. Web search uses the user's own search keys
+  (Tavily, SerpAPI, Brave; or the deployment's `SEARXNG_URL`), capped by
+  `max_web_searches`. Runs over knowledge bases also need the user's embedding
+  key. KB-only runs make no paid search calls.
+- **Limits.** One active run per user, `max_concurrent_runs` (2) server-wide,
+  `run_timeout` 15m ("Took too long").
+- **Single instance.** The runner keeps live runs and their SSE subscribers in
+  process memory, and enforces the per-user and server-wide limits with
+  in-process state. Run one app instance. Scaling out needs a shared lock and
+  event fan-out first. On startup, any report still `queued` or `running` is
+  marked `failed` with "Interrupted by a server restart"; runs are not resumed.
+  On a graceful shutdown (SIGINT/SIGTERM) active runs are cancelled first and
+  marked `failed` with "Interrupted by a server shutdown", with an `error`
+  event so open streams end.
+- **No evidence, no prose.** A section whose notes come back empty (after one
+  retry of unparseable notes JSON) is written as "Not enough sources were found
+  for this section." without calling the writer. If no section ends with
+  notes (each is that placeholder or failed), the run fails with "Couldn't
+  gather enough sources to write a report" and nothing is assembled. If every
+  search in a run failed, the run fails with "Web search failed" (or
+  "Knowledge base search failed") instead of completing; when a provider
+  refused the key it says so instead: "<Engine> rejected your key" (the same
+  wording as quick research) or "Embedding key was rejected".
+
+---
+
+## Keys
+
+No paid API key lives in `.env`. Each user saves their own in Settings
+(embeddings, model providers, search engines), encrypted with AES-GCM. At the
+start of a request `SettingsService.WithUserKeys` decrypts them and carries
+them in the request context (`llm.WithClients`, an embedding key, a search
+registry); services read only from the context, never from config.
+
+| Capability | Ready when |
+|---|---|
+| `embedding` | user saved an embedding key, or the deployment's embeddings need no key (Ollama, keyless openai-compatible) |
+| `model` | personal model key, personal Ollama URL, or the server's Ollama is enabled |
+| `personal_model` | as `model`, but the server's Ollama does not count |
+| `search` | user saved a search key, or `SEARXNG_URL` is set |
+
+Chat needs `embedding` and `model`; quick research `model` and `search`; deep
+research `personal_model` plus `search` (web) and/or `embedding` (KBs).
+
+Document status flow:
+
+```
+upload ─┬─ embedding ready ──▶ pending ─▶ processing ─▶ ready | failed
+        └─ not ready ────────▶ awaiting_key
+awaiting_key | failed ── Process ──▶ pending ─▶ …
+```
+
+---
+
 ## Model Settings
 
 `internal/service/settings.go` + `internal/handler/settings.go`:
@@ -509,8 +607,8 @@ the research endpoint also serves signed-out users.
   key hints, models, and base URLs — never the raw keys.
 - `PUT /api/v1/settings` stores keys encrypted with **AES-GCM** (key derived
   from `JWT_SECRET`) and the default provider/model.
-- Chat/research attach per-user clients via context (`llm.WithClients` +
-  `ResolveContext`), falling back to server env keys.
+- Chat/research attach per-user clients via context (`SettingsService.WithUserKeys`
+  → `llm.WithClients`). There is no fallback to server env keys.
 
 Providers: OpenAI, Anthropic Claude, DeepSeek, Ollama.
 

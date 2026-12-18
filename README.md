@@ -31,7 +31,7 @@ Prerequisites: Go 1.24+, Node.js 20+, Docker & Docker Compose.
 ```bash
 # 1. Configure environment
 cp .env.example .env
-# edit .env: add API keys, or enable Ollama for local-only
+# edit .env as needed (API keys are added per user in Settings, not here)
 
 # 2. Start infrastructure (Postgres, Qdrant, DocReader)
 make dev-infra
@@ -47,7 +47,7 @@ The database auto-migrates on backend startup.
 
 ## Local-only with Ollama
 
-No API keys required:
+No API keys required (embeddings run on Ollama when `EMBEDDING_PROVIDER=ollama`):
 
 ```bash
 ollama pull nomic-embed-text
@@ -58,8 +58,7 @@ In `.env`:
 
 ```bash
 OLLAMA_ENABLE=true
-OPENAI_API_KEY=
-ANTHROPIC_API_KEY=
+EMBEDDING_PROVIDER=ollama
 ```
 
 The embedding dimension is auto-detected at startup.
@@ -89,17 +88,29 @@ make setup            # first-time setup
 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | PostgreSQL connection |
 | `QDRANT_HOST`, `QDRANT_PORT`, `QDRANT_COLLECTION` | Qdrant connection |
 | `DOCREADER_ADDR` | DocReader gRPC address |
-| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | OpenAI chat + embeddings |
-| `ANTHROPIC_API_KEY` | Claude chat |
-| `DEEPSEEK_API_KEY`, `DEEPSEEK_CHAT_MODEL` | DeepSeek chat |
+| `OPENAI_BASE_URL` | OpenAI endpoint (keys are saved per user in Settings) |
+| `DEEPSEEK_BASE_URL`, `DEEPSEEK_CHAT_MODEL` | DeepSeek endpoint and model |
 | `OLLAMA_ENABLE`, `OLLAMA_BASE_URL`, `OLLAMA_EMBEDDING_MODEL`, `OLLAMA_CHAT_MODEL` | Local models |
-| `EMBEDDING_PROVIDER` | `auto`, `openai`, `ollama`, `deepseek`, or `openai-compatible` |
+| `EMBEDDING_PROVIDER` | `auto` (means `openai`), `openai`, `ollama`, `deepseek`, or `openai-compatible` |
+| `EMBEDDING_REQUIRES_KEY` | `openai-compatible` only: `false` if the endpoint needs no key (default `true`) |
 | `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS` | Embedding model + dimension |
 | `NEO4J_ENABLE`, `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | Optional graph |
 | `JWT_SECRET` | Auth token signing secret |
-| `TAVILY_API_KEY`, `SERPAPI_KEY`, `RESEARCH_SEARCH_PROVIDER` | Web research |
+| `SEARXNG_URL` | Self-hosted SearXNG engine (e.g. `http://searxng:8080`) |
+| `STORAGE_BACKEND` | Where uploaded files go: `minio` (S3-compatible) or `local` (`UPLOAD_DIR`). Files saved before a switch stay readable |
+| `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET`, `MINIO_USE_SSL` | Object storage; the bucket is created at startup. Console: http://localhost:9001 |
+| `RERANKER_MODEL` | Cross-encoder for the reranker (ONNX on CPU, downloaded on first start). Default `jinaai/jina-reranker-v1-turbo-en`; list with `curl localhost:8001/models` |
 
-See `.env.example` for the full list.
+See `.env.example` for the full list. API keys (OpenAI, Anthropic, DeepSeek, embeddings, Tavily, SerpAPI, Brave) are not environment variables: each user saves their own in Settings.
+
+## Upgrading: keys moved to Settings
+
+- After upgrading, every user (including the admin) adds their keys in Settings. Existing indexed documents keep working: same model, same vectors.
+- Remove the old key lines from `.env` (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `EMBEDDING_API_KEY`, `TAVILY_API_KEY`, `SERPAPI_KEY`, `BRAVE_API_KEY`, `RESEARCH_SEARCH_PROVIDER`). They are ignored, and the server logs a warning at startup for each one still set.
+- Changing `JWT_SECRET` makes every saved key unreadable; users must re-enter them.
+- `EMBEDDING_PROVIDER=auto` now means OpenAI; set `ollama` explicitly if you embed with Ollama.
+
+The `deep_research:` block in `config/config.yaml` sets the `quick` / `standard` / `deep` presets (sections, queries, pages and passages per section, gap queries, words per section), the hard per-run caps (`max_llm_calls`, `max_web_searches`, `max_kb_searches`, `max_pages`), concurrency limits and `run_timeout`; the `dr_*` entries under `prompts:` hold its prompts. Deep research always uses the user's own model key (add it in Settings). Web runs also need a search key, or the server's SearXNG (`SEARXNG_URL`); knowledge-base-only runs need the embedding key and no search key; runs over both need both. It assumes a single app instance. See `ARCHITECTURE.md`.
 
 ## API Overview
 
@@ -124,6 +135,7 @@ See `.env.example` for the full list.
 ```bash
 docker compose -f docker-compose.dev.yml logs docreader   # parsing issues
 docker compose -f docker-compose.dev.yml logs qdrant      # vector issues
+docker compose -f docker-compose.dev.yml logs reranker    # first start downloads the model (can take a minute)
 curl http://localhost:11434/api/tags                       # Ollama models
 ```
 

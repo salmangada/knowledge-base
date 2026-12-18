@@ -7,35 +7,50 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
 
-type TavilySearcher struct {
-	apiKey string
+type Tavily struct {
+	apiKey  string
+	baseURL string
 }
 
-func NewTavilySearcher(apiKey string) *TavilySearcher {
-	return &TavilySearcher{apiKey: apiKey}
+func NewTavily(apiKey, baseURL string) *Tavily {
+	if baseURL == "" {
+		baseURL = "https://api.tavily.com"
+	}
+	return &Tavily{apiKey: apiKey, baseURL: strings.TrimRight(baseURL, "/")}
 }
+
+func (t *Tavily) ID() string   { return "tavily" }
+func (t *Tavily) Name() string { return "Tavily" }
 
 type tavilyRequest struct {
-	APIKey     string `json:"api_key"`
-	Query      string `json:"query"`
-	MaxResults int    `json:"max_results"`
+	APIKey            string `json:"api_key"`
+	Query             string `json:"query"`
+	MaxResults        int    `json:"max_results"`
+	IncludeRawContent bool   `json:"include_raw_content,omitempty"`
+	SearchDepth       string `json:"search_depth,omitempty"`
 }
 
 type tavilyResponse struct {
 	Results []struct {
-		Title   string `json:"title"`
-		URL     string `json:"url"`
-		Content string `json:"content"`
+		Title      string `json:"title"`
+		URL        string `json:"url"`
+		Content    string `json:"content"`
+		RawContent string `json:"raw_content"`
 	} `json:"results"`
 }
 
-func (t *TavilySearcher) Search(ctx context.Context, query string, maxResults int) ([]Result, error) {
+func (t *Tavily) Search(ctx context.Context, query string, o Options) ([]Result, error) {
 	reqBody := tavilyRequest{
 		APIKey:     t.apiKey,
 		Query:      query,
-		MaxResults: maxResults,
+		MaxResults: o.MaxResults,
+	}
+	if o.IncludeRawContent {
+		reqBody.IncludeRawContent = true
+		reqBody.SearchDepth = "advanced"
 	}
 
 	jsonData, err := json.Marshal(reqBody)
@@ -43,21 +58,21 @@ func (t *TavilySearcher) Search(ctx context.Context, query string, maxResults in
 		return nil, fmt.Errorf("tavily marshal: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://api.tavily.com/search", bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(ctx, "POST", t.baseURL+"/search", bytes.NewBuffer(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("tavily request: %w", err)
+		return nil, fmt.Errorf("tavily request: %w", transportErr(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("tavily call: %w", err)
+		return nil, fmt.Errorf("tavily call: %w", transportErr(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("tavily error (status %d): %s", resp.StatusCode, string(body))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+		return nil, &StatusError{Provider: "tavily", Status: resp.StatusCode}
 	}
 
 	var result tavilyResponse
@@ -68,9 +83,10 @@ func (t *TavilySearcher) Search(ctx context.Context, query string, maxResults in
 	results := make([]Result, 0, len(result.Results))
 	for _, r := range result.Results {
 		results = append(results, Result{
-			Title:   r.Title,
-			URL:     r.URL,
-			Content: r.Content,
+			Title:      r.Title,
+			URL:        r.URL,
+			Content:    r.Content,
+			RawContent: r.RawContent,
 		})
 	}
 	return results, nil

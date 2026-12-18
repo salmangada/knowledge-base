@@ -58,6 +58,16 @@ const (
 	DocUpdateChunkCount = `
 		UPDATE documents SET chunk_count = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`
 
+	DocSelectByUserAndStatus = `
+		SELECT * FROM documents WHERE user_id = $1 AND status = $2 AND ($3::text = '' OR knowledge_base_id = $3) AND deleted_at IS NULL ORDER BY created_at ASC`
+
+	// DocSetStatusIf is a single atomic compare-and-set on the status.
+	DocSetStatusIf = `
+		UPDATE documents SET status = $1, error_message = '', updated_at = $2 WHERE id = $3 AND status = ANY($4) AND deleted_at IS NULL`
+
+	DocMarkInterrupted = `
+		UPDATE documents SET status = 'failed', error_message = $1, updated_at = $2 WHERE status IN ('pending', 'processing') AND deleted_at IS NULL`
+
 	DocSoftDelete = `
 		UPDATE documents SET deleted_at = $1 WHERE id = $2`
 )

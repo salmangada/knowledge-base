@@ -38,7 +38,7 @@ export interface Document {
   file_name: string
   file_type: string
   file_size: number
-  status: 'pending' | 'processing' | 'ready' | 'failed'
+  status: 'awaiting_key' | 'pending' | 'processing' | 'ready' | 'failed'
   error_message?: string
   chunk_count: number
   created_at: string
