@@ -2,538 +2,493 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDocumentStore } from '../stores/documents'
-import { getDocumentChunks } from '../api/documents'
-import { marked } from 'marked'
+import { errorMessage, useToastStore } from '../stores/toast'
 import FileUpload from '../components/FileUpload.vue'
-import DocumentCard from '../components/DocumentCard.vue'
-import NewKnowledgeBaseModal from '../components/NewKnowledgeBaseModal.vue'
+import DocumentRow from '../components/DocumentRow.vue'
+import DocumentDrawer from '../components/DocumentDrawer.vue'
+import CandidateProfiles from '../components/CandidateProfiles.vue'
+import KnowledgeBaseFormModal, { type KBFormPayload } from '../components/KnowledgeBaseFormModal.vue'
+import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
 import BaseButton from '../components/ui/BaseButton.vue'
-import BaseEmptyState from '../components/ui/BaseEmptyState.vue'
-import type { Document, Chunk, ResumeProfile } from '../types'
+import BaseSpinner from '../components/ui/BaseSpinner.vue'
+import type { Document, KnowledgeBase } from '../types'
 
 const store = useDocumentStore()
+const toast = useToastStore()
 const router = useRouter()
-const showCreateKB = ref(false)
-const sidebarOpen = ref(false)
-const expandedProfile = ref<string | null>(null)
 
-// Content drawer state
-const drawerOpen = ref(false)
-const drawerDoc = ref<Document | null>(null)
-const drawerChunks = ref<Chunk[]>([])
-const drawerLoading = ref(false)
-const drawerView = ref<'document' | 'chunks'>('document')
-const refreshing = ref(false)
+const sidebarOpen = ref(false)
+const kbFilter = ref('')
+const docFilter = ref('')
+const statusFilter = ref<'all' | 'ready' | 'active' | 'failed'>('all')
+const sortBy = ref<'newest' | 'name' | 'size'>('newest')
+const viewing = ref<Document | null>(null)
+
+// Modals
+const kbForm = ref<{ open: boolean; kb: KnowledgeBase | null }>({ open: false, kb: null })
+const confirmDoc = ref<Document | null>(null)
+const confirmKB = ref<KnowledgeBase | null>(null)
+const deleting = ref(false)
 
 onMounted(async () => {
   await store.fetchKnowledgeBases()
   if (!store.selectedKB && store.knowledgeBases.length > 0) {
     store.selectKB(store.knowledgeBases[0])
+  } else if (store.selectedKB) {
+    store.refreshDocuments()
   }
 })
+onUnmounted(() => store.stopPolling())
 
-onUnmounted(() => {
-  if (pollInterval) {
-    clearInterval(pollInterval)
-    pollInterval = null
-  }
+// ---- Knowledge bases ---------------------------------------------------
+const visibleKBs = computed(() => {
+  const q = kbFilter.value.trim().toLowerCase()
+  return q ? store.knowledgeBases.filter((kb) => kb.name.toLowerCase().includes(q)) : store.knowledgeBases
 })
 
-async function handleCreated(payload: { name: string; description: string; type: string }) {
-  await store.createKnowledgeBase(payload.name, payload.description, payload.type)
-  showCreateKB.value = false
-}
-
-function toggleProfile(profileId: string) {
-  expandedProfile.value = expandedProfile.value === profileId ? null : profileId
-}
-
-function parseJSON(val: any): any[] {
-  if (Array.isArray(val)) return val
-  if (typeof val === 'string') {
-    try { return JSON.parse(val) } catch { return [] }
+function selectKB(kb: KnowledgeBase) {
+  if (store.selectedKB?.id !== kb.id) {
+    docFilter.value = ''
+    statusFilter.value = 'all'
+    store.selectKB(kb)
   }
-  return []
-}
-
-async function handleUpload(files: File[]) {
-  if (!store.selectedKB) return
-  for (const file of files) {
-    try {
-      await store.uploadDocument(store.selectedKB.id, file)
-    } catch (err: any) {
-      console.error('Upload failed:', err)
-    }
-  }
-}
-
-// Poll for document status updates
-let pollInterval: ReturnType<typeof setInterval> | null = null
-
-function startPolling() {
-  if (pollInterval) return
-  pollInterval = setInterval(() => {
-    const hasPending = store.documents.some(
-      (d) => d.status === 'pending' || d.status === 'processing'
-    )
-    if (hasPending) {
-      store.refreshDocuments()
-    } else if (pollInterval) {
-      clearInterval(pollInterval)
-      pollInterval = null
-    }
-  }, 3000)
-}
-
-function onKBSelected(kb: any) {
-  store.selectKB(kb)
   sidebarOpen.value = false
-  closeDrawer()
-  startPolling()
 }
 
-async function openDrawer(doc: Document) {
-  drawerDoc.value = doc
-  drawerOpen.value = true
-  drawerLoading.value = true
-  drawerChunks.value = []
+async function submitKB(payload: KBFormPayload) {
+  if (kbForm.value.kb) {
+    await store.updateKnowledgeBase(kbForm.value.kb.id, { name: payload.name, description: payload.description })
+    toast.success('Knowledge base updated')
+  } else {
+    const kb = await store.createKnowledgeBase(payload.name, payload.description, payload.type)
+    store.selectKB(kb)
+    toast.success('Knowledge base created', 'Add some documents to get started.')
+  }
+}
+
+async function confirmDeleteKB() {
+  const kb = confirmKB.value
+  if (!kb) return
+  deleting.value = true
   try {
-    const { data } = await getDocumentChunks(doc.id)
-    const chunks = data.chunks || []
-    // Ensure chunks are in correct order
-    chunks.sort((a: Chunk, b: Chunk) => a.chunk_index - b.chunk_index)
-    drawerChunks.value = chunks
-  } catch (err: any) {
-    console.error('Failed to fetch chunks:', err)
+    await store.deleteKnowledgeBase(kb.id)
+    toast.success(`Deleted “${kb.name}”`)
+    confirmKB.value = null
+  } catch (err) {
+    toast.error('Could not delete knowledge base', errorMessage(err))
   } finally {
-    drawerLoading.value = false
+    deleting.value = false
   }
 }
 
-function closeDrawer() {
-  drawerOpen.value = false
-  drawerDoc.value = null
-  drawerChunks.value = []
-  drawerView.value = 'document'
+function kbColor(kb: KnowledgeBase) {
+  if (kb.type === 'resume') return 'from-amber-300 to-amber-500'
+  const palette = ['from-primary-400 to-primary-600', 'from-sky-400 to-sky-600', 'from-violet-400 to-violet-600', 'from-rose-400 to-rose-500', 'from-teal-400 to-teal-600']
+  let h = 0
+  for (const c of kb.id) h = (h * 31 + c.charCodeAt(0)) >>> 0
+  return palette[h % palette.length]
 }
 
-function chunkMeta(chunk: Chunk) {
+// ---- Documents ---------------------------------------------------------
+const counts = computed(() => {
+  const docs = store.documents
+  return {
+    all: docs.length,
+    ready: docs.filter((d) => d.status === 'ready').length,
+    active: docs.filter((d) => d.status === 'pending' || d.status === 'processing').length,
+    failed: docs.filter((d) => d.status === 'failed').length,
+    chunks: docs.reduce((n, d) => n + (d.chunk_count || 0), 0),
+    bytes: docs.reduce((n, d) => n + (d.file_size || 0), 0),
+  }
+})
+
+const visibleDocs = computed(() => {
+  const q = docFilter.value.trim().toLowerCase()
+  let docs = store.documents.filter((d) => {
+    if (statusFilter.value === 'ready' && d.status !== 'ready') return false
+    if (statusFilter.value === 'failed' && d.status !== 'failed') return false
+    if (statusFilter.value === 'active' && d.status !== 'pending' && d.status !== 'processing') return false
+    return !q || d.title.toLowerCase().includes(q) || d.file_name.toLowerCase().includes(q)
+  })
+  docs = [...docs]
+  if (sortBy.value === 'name') docs.sort((a, b) => a.title.localeCompare(b.title))
+  else if (sortBy.value === 'size') docs.sort((a, b) => b.file_size - a.file_size)
+  else docs.sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at))
+  return docs
+})
+
+const statusTabs = computed(() => [
+  { value: 'all' as const, label: 'All', count: counts.value.all },
+  { value: 'ready' as const, label: 'Ready', count: counts.value.ready },
+  { value: 'active' as const, label: 'Indexing', count: counts.value.active },
+  { value: 'failed' as const, label: 'Failed', count: counts.value.failed },
+])
+
+function onUpload(files: File[]) {
+  if (store.selectedKB) store.uploadFiles(store.selectedKB.id, files)
+}
+
+function onRejected(reasons: string[]) {
+  toast.error(`${reasons.length} file${reasons.length === 1 ? '' : 's'} skipped`, reasons.slice(0, 3).join('\n'))
+}
+
+async function confirmDeleteDoc() {
+  const doc = confirmDoc.value
+  if (!doc) return
+  deleting.value = true
   try {
-    return JSON.parse(chunk.metadata || '{}')
-  } catch {
-    return {}
+    await store.removeDocument(doc.id)
+    toast.success(`Deleted “${doc.title}”`)
+    confirmDoc.value = null
+  } catch (err) {
+    toast.error('Could not delete document', errorMessage(err))
+  } finally {
+    deleting.value = false
   }
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
 function startChat() {
-  if (store.selectedKB) {
-    router.push({ path: '/chat', query: { kb: store.selectedKB.id } })
-  }
+  if (store.selectedKB) router.push({ path: '/chat', query: { kb: store.selectedKB.id } })
 }
-
-async function refreshDocs() {
-  refreshing.value = true
-  try {
-    await store.refreshDocuments()
-    if (store.selectedKB?.type === 'resume') {
-      await store.fetchProfiles(store.selectedKB.id)
-    }
-  } finally {
-    refreshing.value = false
-  }
-}
-
-const renderedDocument = computed(() => {
-  if (drawerChunks.value.length === 0) return ''
-  const fullText = drawerChunks.value.map(c => c.content).join('\n\n')
-  try {
-    return marked(fullText, { breaks: true }) as string
-  } catch {
-    return fullText
-  }
-})
 </script>
 
 <template>
-  <div class="px-4 sm:px-6 lg:px-8 py-6">
-    <!-- Mobile sidebar toggle -->
-    <div class="lg:hidden mb-4 flex items-center justify-between">
-      <button
-        @click="sidebarOpen = true"
-        class="flex items-center space-x-2 text-sm font-medium text-gray-700 bg-white px-3 py-2 rounded-lg border border-border shadow-card hover:shadow-card-hover transition-shadow"
-      >
-        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h8m-8 6h16" />
-        </svg>
-        <span>{{ store.selectedKB?.name || 'Knowledge Bases' }}</span>
-      </button>
-      <button
-        @click="showCreateKB = true"
-        class="text-sm bg-primary-600 text-white px-3 py-1.5 rounded-lg hover:bg-primary-700 transition-colors"
-      >
-        + New KB
-      </button>
-    </div>
-
-    <div class="flex gap-6">
-      <!-- Mobile overlay backdrop -->
-      <Transition name="fade">
-        <div
-          v-if="sidebarOpen"
-          @click="sidebarOpen = false"
-          class="lg:hidden fixed inset-0 bg-black/20 backdrop-blur-sm z-40"
-        />
-      </Transition>
-
-      <!-- Sidebar -->
-      <aside
-        :class="[
-          'shrink-0 w-64 lg:w-56 xl:w-64',
-          'fixed inset-y-0 left-0 z-50 lg:relative lg:z-auto',
-          sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0',
-          'transition-transform duration-300 ease-in-out',
-          'bg-white lg:bg-transparent',
-          'border-r border-border lg:border-none',
-          'pt-14 lg:pt-0',
-        ]"
-      >
-        <div class="p-4 lg:p-0 h-full overflow-y-auto scrollbar-thin">
-          <!-- Mobile close -->
-          <div class="lg:hidden flex justify-between items-center mb-4">
-            <h2 class="text-xs font-semibold text-gray-500 uppercase tracking-wider">Knowledge Bases</h2>
-            <button @click="sidebarOpen = false" class="p-1 text-gray-400 hover:text-gray-600">
-              <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
-          </div>
-
-          <!-- Desktop header -->
-          <div class="hidden lg:flex justify-between items-center mb-3">
-            <h2 class="text-xs font-semibold text-gray-500 uppercase tracking-wider">Knowledge Bases</h2>
-            <button
-              @click="showCreateKB = true"
-              class="text-xs bg-primary-600 text-white px-2.5 py-1 rounded-md hover:bg-primary-700 transition-colors font-medium"
-            >
-              + New
-            </button>
-          </div>
-
-          <!-- KB list -->
-          <div class="space-y-1">
-            <div
-              v-for="kb in store.knowledgeBases"
-              :key="kb.id"
-              @click="onKBSelected(kb)"
-              :class="[
-                'px-3 py-2.5 rounded-lg cursor-pointer transition-all text-sm',
-                store.selectedKB?.id === kb.id
-                  ? 'bg-primary-50 text-primary-700 shadow-sm'
-                  : 'text-gray-700 hover:bg-gray-50',
-              ]"
-            >
-              <div class="flex items-center gap-1.5">
-                <span class="font-medium">{{ kb.name }}</span>
-                <span v-if="kb.type === 'resume'" class="text-[10px] bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded-full font-medium leading-none">Resume</span>
-              </div>
-              <div class="text-xs mt-0.5" :class="store.selectedKB?.id === kb.id ? 'text-primary-500' : 'text-gray-400'">
-                {{ kb.doc_count }} documents
-              </div>
-            </div>
-            <!-- Empty state -->
-            <div v-if="store.knowledgeBases.length === 0" class="text-center py-8 px-4">
-              <div class="w-10 h-10 mx-auto mb-3 rounded-full bg-gray-100 flex items-center justify-center">
-                <svg class="w-5 h-5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
-                </svg>
-              </div>
-              <p class="text-sm text-gray-500">No knowledge bases yet</p>
-              <button @click="showCreateKB = true" class="mt-2 text-xs text-primary-600 hover:text-primary-700 font-medium">
-                Create your first one
-              </button>
-            </div>
-          </div>
-        </div>
-      </aside>
-
-      <!-- Main content -->
-      <div class="flex-1 min-w-0">
-        <div v-if="store.selectedKB">
-          <div class="mb-6">
-            <div class="flex items-start justify-between gap-4">
-              <div class="min-w-0">
-                <div class="flex items-center gap-2">
-                  <h2 class="text-lg font-semibold text-gray-900 truncate">{{ store.selectedKB.name }}</h2>
-                  <span v-if="store.selectedKB.type === 'resume'" class="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full font-medium">Resume</span>
-                </div>
-                <p v-if="store.selectedKB.description" class="text-sm text-gray-500 mt-0.5">
-                  {{ store.selectedKB.description }}
-                </p>
-              </div>
-              <div class="flex items-center gap-2 shrink-0">
-                <BaseButton size="sm" variant="secondary" :loading="refreshing" @click="refreshDocs">
-                  <svg
-                    v-if="!refreshing"
-                    class="w-4 h-4"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
-                  >
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                  </svg>
-                  Refresh
-                </BaseButton>
-                <BaseButton size="sm" @click="startChat">
-                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-                  </svg>
-                  Chat
-                </BaseButton>
-                <BaseButton size="sm" variant="secondary" @click="showCreateKB = true">New KB</BaseButton>
-              </div>
-            </div>
-          </div>
-
-          <!-- Candidate Profiles Panel (resume KBs only) -->
-          <div v-if="store.selectedKB.type === 'resume' && store.profiles.length > 0" class="mb-6">
-            <h3 class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Candidates ({{ store.profiles.length }})</h3>
-            <div class="space-y-2">
-              <div
-                v-for="profile in store.profiles"
-                :key="profile.id"
-                class="bg-white border border-border rounded-lg overflow-hidden"
-              >
-                <!-- Candidate summary row -->
-                <div
-                  @click="toggleProfile(profile.id)"
-                  class="flex items-center justify-between px-4 py-3 cursor-pointer hover:bg-gray-50 transition-colors"
-                >
-                  <div class="min-w-0">
-                    <div class="font-medium text-sm text-gray-900">{{ profile.candidate_name || 'Unknown' }}</div>
-                    <div class="text-xs text-gray-400 mt-0.5">
-                      <span v-if="profile.email">{{ profile.email }}</span>
-                      <span v-if="profile.email && parseJSON(profile.skills).length"> · </span>
-                      <span v-if="parseJSON(profile.skills).length">{{ parseJSON(profile.skills).length }} skills</span>
-                      <span v-if="parseJSON(profile.experience).length"> · {{ parseJSON(profile.experience).length }} roles</span>
-                    </div>
-                  </div>
-                  <svg
-                    :class="['w-4 h-4 text-gray-400 transition-transform', expandedProfile === profile.id && 'rotate-180']"
-                    fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                  >
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-                  </svg>
-                </div>
-
-                <!-- Expanded profile detail -->
-                <div v-if="expandedProfile === profile.id" class="px-4 pb-4 border-t border-border bg-gray-50/50">
-                  <p v-if="profile.summary" class="text-sm text-gray-600 mt-3 mb-3">{{ profile.summary }}</p>
-
-                  <!-- Skills -->
-                  <div v-if="parseJSON(profile.skills).length" class="mb-3">
-                    <div class="text-xs font-semibold text-gray-500 uppercase mb-1">Skills</div>
-                    <div class="flex flex-wrap gap-1">
-                      <span
-                        v-for="skill in parseJSON(profile.skills)"
-                        :key="skill"
-                        class="text-xs bg-primary-50 text-primary-700 px-2 py-0.5 rounded-full"
-                      >{{ skill }}</span>
-                    </div>
-                  </div>
-
-                  <!-- Experience -->
-                  <div v-if="parseJSON(profile.experience).length" class="mb-3">
-                    <div class="text-xs font-semibold text-gray-500 uppercase mb-1">Experience</div>
-                    <div class="space-y-1.5">
-                      <div v-for="(exp, i) in parseJSON(profile.experience)" :key="i" class="text-sm">
-                        <span class="font-medium text-gray-900">{{ exp.role }}</span>
-                        <span class="text-gray-500"> at {{ exp.company }}</span>
-                        <span v-if="exp.duration" class="text-gray-400 text-xs ml-1">({{ exp.duration }})</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <!-- Education -->
-                  <div v-if="parseJSON(profile.education).length" class="mb-3">
-                    <div class="text-xs font-semibold text-gray-500 uppercase mb-1">Education</div>
-                    <div class="space-y-1.5">
-                      <div v-for="(edu, i) in parseJSON(profile.education)" :key="i" class="text-sm">
-                        <span class="font-medium text-gray-900">{{ edu.degree }}</span>
-                        <span class="text-gray-500"> — {{ edu.institution }}</span>
-                        <span v-if="edu.year" class="text-gray-400 text-xs ml-1">({{ edu.year }})</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <!-- Certifications -->
-                  <div v-if="parseJSON(profile.certifications).length">
-                    <div class="text-xs font-semibold text-gray-500 uppercase mb-1">Certifications</div>
-                    <div class="flex flex-wrap gap-1">
-                      <span
-                        v-for="cert in parseJSON(profile.certifications)"
-                        :key="cert"
-                        class="text-xs bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-full"
-                      >{{ cert }}</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <FileUpload @upload="handleUpload" class="mb-6" />
-
-          <div class="space-y-2">
-            <DocumentCard
-              v-for="doc in store.documents"
-              :key="doc.id"
-              :document="doc"
-              @delete="store.removeDocument(doc.id)"
-              @select="openDrawer(doc)"
-            />
-            <BaseEmptyState
-              v-if="store.documents.length === 0 && !store.loading"
-              title="No documents yet"
-              description="Upload files using the drag & drop area above"
-            >
-              <template #icon>
-                <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 13h6m-3-3v6m5 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                </svg>
-              </template>
-            </BaseEmptyState>
-          </div>
-        </div>
-
-        <!-- No KB selected -->
-        <BaseEmptyState
-          v-else
-          title="Select a knowledge base"
-          description="Choose one from the sidebar, or create a new one to get started"
-        >
-          <template #icon>
-            <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />
-            </svg>
-          </template>
-          <BaseButton @click="showCreateKB = true">Create a knowledge base</BaseButton>
-        </BaseEmptyState>
-      </div>
-    </div>
-
-    <!-- Content Drawer Backdrop -->
+  <div class="flex h-[calc(100dvh-3.5rem)] bg-white">
+    <!-- Mobile backdrop -->
     <Transition name="fade">
-      <div
-        v-if="drawerOpen"
-        @click="closeDrawer"
-        class="fixed inset-0 bg-black/20 backdrop-blur-sm z-50"
-      />
+      <div v-if="sidebarOpen" @click="sidebarOpen = false" class="lg:hidden fixed inset-0 bg-black/20 backdrop-blur-sm z-40" />
     </Transition>
 
-    <!-- Content Drawer -->
+    <!-- Knowledge base sidebar -->
     <aside
       :class="[
-        'fixed inset-y-0 right-0 z-50 w-full sm:w-[480px] lg:w-[540px]',
-        'bg-white shadow-elevated border-l border-border',
-        'transition-transform duration-300 ease-in-out',
-        drawerOpen ? 'translate-x-0' : 'translate-x-full',
+        'w-72 bg-white border-r border-border flex flex-col shrink-0',
+        'fixed inset-y-0 left-0 z-50 pt-14 lg:pt-0 lg:static lg:z-auto',
+        'transition-transform duration-300 ease-out',
+        sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0',
       ]"
     >
-      <div class="flex flex-col h-full">
-        <!-- Drawer header -->
-        <div class="flex items-center justify-between px-5 py-4 border-b border-border shrink-0">
-          <div class="min-w-0 mr-3">
-            <h3 class="text-sm font-semibold text-gray-900 truncate">
-              {{ drawerDoc?.title }}
-            </h3>
-            <p class="text-xs text-gray-400 mt-0.5 truncate">
-              {{ drawerDoc?.file_name }}
-              <span v-if="drawerDoc?.chunk_count"> &middot; {{ drawerDoc.chunk_count }} chunks</span>
-            </p>
-          </div>
-          <div class="flex rounded-lg border border-border overflow-hidden shrink-0 mr-2">
-            <button
-              @click="drawerView = 'document'"
-              :class="[
-                'px-2.5 py-1 text-xs font-medium transition-colors',
-                drawerView === 'document' ? 'bg-primary-600 text-white' : 'text-gray-500 hover:bg-surface-secondary',
-              ]"
-            >
-              Document
-            </button>
-            <button
-              @click="drawerView = 'chunks'"
-              :class="[
-                'px-2.5 py-1 text-xs font-medium transition-colors border-l border-border',
-                drawerView === 'chunks' ? 'bg-primary-600 text-white' : 'text-gray-500 hover:bg-surface-secondary',
-              ]"
-            >
-              Chunks
-            </button>
-          </div>
-          <button
-            @click="closeDrawer"
-            class="shrink-0 p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors"
-          >
-            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
+      <div class="p-3 space-y-2.5">
+        <div class="flex items-center justify-between px-1">
+          <h2 class="text-sm font-semibold text-gray-900">Knowledge bases</h2>
+          <span class="text-[11px] text-gray-400">{{ store.knowledgeBases.length }}</span>
         </div>
-
-        <!-- Drawer body -->
-        <div class="flex-1 overflow-y-auto scrollbar-thin">
-          <!-- Loading state -->
-          <div v-if="drawerLoading" class="flex flex-col items-center justify-center py-20">
-            <svg class="animate-spin h-6 w-6 text-primary-600 mb-3" fill="none" viewBox="0 0 24 24">
-              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
-              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-            </svg>
-            <p class="text-sm text-gray-500">Loading content...</p>
-          </div>
-
-          <!-- Empty state -->
-          <div v-else-if="drawerChunks.length === 0" class="flex flex-col items-center justify-center py-20">
-            <div class="w-12 h-12 rounded-full bg-gray-100 flex items-center justify-center mb-3">
-              <svg class="w-6 h-6 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-              </svg>
-            </div>
-            <p class="text-sm text-gray-500">No content extracted</p>
-          </div>
-
-          <!-- Chunk view with metadata -->
-          <div v-else-if="drawerView === 'chunks'" class="p-4 space-y-3">
-            <div
-              v-for="chunk in drawerChunks"
-              :key="chunk.id"
-              class="bg-surface-secondary border border-border rounded-lg p-3"
-            >
-              <div class="flex items-center gap-2 mb-2">
-                <span class="text-xs font-semibold text-gray-500">#{{ chunk.chunk_index }}</span>
-                <span v-if="chunkMeta(chunk).page" class="text-xs bg-white border border-border text-gray-500 px-1.5 py-0.5 rounded">
-                  Page {{ chunkMeta(chunk).page }}
-                </span>
-                <span v-if="chunkMeta(chunk).section" class="text-xs text-primary-700 truncate">
-                  {{ chunkMeta(chunk).section }}
-                </span>
-              </div>
-              <p class="text-sm text-gray-700 leading-relaxed whitespace-pre-wrap">{{ chunk.content }}</p>
-            </div>
-          </div>
-
-          <!-- Document content (rendered as continuous page) -->
-          <div v-else class="p-6">
-            <div class="prose prose-sm max-w-none text-gray-800" v-html="renderedDocument" />
-          </div>
+        <button
+          type="button"
+          @click="kbForm = { open: true, kb: null }"
+          class="w-full flex items-center justify-center gap-2 rounded-xl bg-primary-600 px-4 py-2 text-sm font-medium text-white shadow-card hover:bg-primary-700"
+        >
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
+          </svg>
+          New knowledge base
+        </button>
+        <div v-if="store.knowledgeBases.length > 5" class="relative">
+          <svg class="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+          </svg>
+          <input
+            v-model="kbFilter"
+            placeholder="Find a knowledge base"
+            class="w-full rounded-lg border border-border bg-surface-secondary pl-8 pr-2.5 py-1.5 text-xs outline-none focus:bg-white focus:border-primary-400"
+          />
         </div>
       </div>
+
+      <nav class="flex-1 overflow-y-auto scrollbar-thin px-2 pb-3">
+        <TransitionGroup name="list-stagger" tag="div" class="space-y-0.5">
+          <div
+            v-for="kb in visibleKBs"
+            :key="kb.id"
+            role="button"
+            tabindex="0"
+            @click="selectKB(kb)"
+            @keydown.enter="selectKB(kb)"
+            :class="[
+              'group relative flex items-center gap-3 rounded-xl px-2.5 py-2 cursor-pointer transition-colors',
+              store.selectedKB?.id === kb.id ? 'bg-primary-50' : 'hover:bg-surface-secondary',
+            ]"
+          >
+            <span :class="['w-8 h-8 shrink-0 rounded-lg bg-gradient-to-br text-white flex items-center justify-center text-xs font-semibold shadow-card', kbColor(kb)]">
+              {{ kb.name.charAt(0).toUpperCase() }}
+            </span>
+            <span class="min-w-0 flex-1">
+              <span class="flex items-center gap-1.5">
+                <span :class="['truncate text-sm font-medium', store.selectedKB?.id === kb.id ? 'text-primary-800' : 'text-gray-800']">{{ kb.name }}</span>
+                <span v-if="kb.type === 'resume'" class="shrink-0 rounded-full bg-amber-100 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wide text-amber-700">Resume</span>
+              </span>
+              <span class="block text-[11px] text-gray-400">{{ kb.doc_count }} document{{ kb.doc_count === 1 ? '' : 's' }}</span>
+            </span>
+          </div>
+        </TransitionGroup>
+
+        <div v-if="store.knowledgeBases.length === 0" class="px-4 py-10 text-center">
+          <p class="text-sm text-gray-500">No knowledge bases yet</p>
+          <p class="mt-1 text-xs text-gray-400">Create one to start adding documents.</p>
+        </div>
+        <p v-else-if="visibleKBs.length === 0" class="px-3 py-8 text-center text-xs text-gray-400">No matches</p>
+      </nav>
     </aside>
 
-    <NewKnowledgeBaseModal
-      :open="showCreateKB"
-      @close="showCreateKB = false"
-      @created="handleCreated"
+    <!-- Main -->
+    <div class="flex-1 min-w-0 overflow-y-auto scrollbar-thin bg-gradient-to-b from-surface-secondary/60 to-white">
+      <!-- Mobile bar -->
+      <div class="lg:hidden sticky top-0 z-10 flex items-center gap-2 border-b border-border bg-white/90 px-3 py-2 backdrop-blur">
+        <button
+          type="button"
+          @click="sidebarOpen = true"
+          class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium text-gray-700 hover:bg-surface-tertiary"
+        >
+          <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h10M4 18h16" />
+          </svg>
+          <span class="truncate max-w-[14rem]">{{ store.selectedKB?.name || 'Knowledge bases' }}</span>
+        </button>
+      </div>
+
+      <div v-if="store.selectedKB" :key="store.selectedKB.id" class="mx-auto max-w-5xl px-4 sm:px-8 py-8 space-y-6 animate-msg-in">
+        <!-- Header -->
+        <header class="flex flex-col gap-4 sm:flex-row sm:items-start">
+          <span :class="['hidden sm:flex w-14 h-14 shrink-0 rounded-2xl bg-gradient-to-br text-white items-center justify-center text-xl font-semibold shadow-elevated', kbColor(store.selectedKB)]">
+            {{ store.selectedKB.name.charAt(0).toUpperCase() }}
+          </span>
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <h1 class="truncate text-2xl font-semibold tracking-tight text-gray-900">{{ store.selectedKB.name }}</h1>
+              <span v-if="store.selectedKB.type === 'resume'" class="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-700">Resume</span>
+            </div>
+            <p v-if="store.selectedKB.description" class="mt-1 text-sm text-gray-500">{{ store.selectedKB.description }}</p>
+            <button
+              v-else
+              type="button"
+              @click="kbForm = { open: true, kb: store.selectedKB }"
+              class="mt-1 text-sm text-gray-400 hover:text-primary-700"
+            >
+              + Add a description
+            </button>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              @click="kbForm = { open: true, kb: store.selectedKB }"
+              class="rounded-lg border border-border bg-white p-2 text-gray-500 hover:text-gray-900 hover:bg-surface-secondary"
+              title="Edit knowledge base"
+            >
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931z" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              @click="confirmKB = store.selectedKB"
+              class="rounded-lg border border-border bg-white p-2 text-gray-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50"
+              title="Delete knowledge base"
+            >
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+              </svg>
+            </button>
+            <BaseButton :disabled="counts.ready === 0" @click="startChat">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+              </svg>
+              Chat with it
+            </BaseButton>
+          </div>
+        </header>
+
+        <!-- Stats -->
+        <div class="grid grid-cols-2 gap-3 md:grid-cols-4">
+          <div v-for="(stat, i) in [
+              { label: 'Documents', value: counts.all, sub: formatBytes(counts.bytes) },
+              { label: 'Chunks indexed', value: counts.chunks.toLocaleString(), sub: 'searchable passages' },
+              { label: 'Indexing', value: counts.active, sub: counts.active ? 'in progress…' : 'all caught up', live: counts.active > 0 },
+              { label: 'Failed', value: counts.failed, sub: counts.failed ? 'need attention' : 'no errors', bad: counts.failed > 0 },
+            ]"
+            :key="stat.label"
+            :style="{ animationDelay: `${i * 50}ms` }"
+            class="animate-source-in rounded-xl border border-border bg-white p-4"
+          >
+            <p class="text-xs font-medium text-gray-500">{{ stat.label }}</p>
+            <p :class="['mt-1 text-2xl font-semibold tabular-nums', stat.bad ? 'text-red-600' : 'text-gray-900']">
+              {{ stat.value }}
+            </p>
+            <p class="mt-0.5 flex items-center gap-1.5 text-[11px] text-gray-400">
+              <span v-if="stat.live" class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+              {{ stat.sub }}
+            </p>
+          </div>
+        </div>
+
+        <CandidateProfiles v-if="store.selectedKB.type === 'resume' && store.profiles.length" :profiles="store.profiles" />
+
+        <!-- Upload -->
+        <div class="space-y-2">
+          <FileUpload :compact="store.documents.length > 0" @upload="onUpload" @rejected="onRejected" />
+          <TransitionGroup name="list-stagger" tag="div" class="space-y-2">
+            <div
+              v-for="u in store.uploads"
+              :key="u.id"
+              :class="['flex items-center gap-3 rounded-xl border bg-white px-4 py-2.5', u.status === 'error' ? 'border-red-200' : 'border-border']"
+            >
+              <span
+                :class="[
+                  'w-7 h-7 shrink-0 rounded-lg flex items-center justify-center',
+                  u.status === 'error' ? 'bg-red-50 text-red-600' : u.status === 'done' ? 'bg-primary-100 text-primary-700' : 'bg-sky-50 text-sky-600',
+                ]"
+              >
+                <svg v-if="u.status === 'done'" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" />
+                </svg>
+                <svg v-else-if="u.status === 'error'" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M12 8v4m0 4h.01" />
+                </svg>
+                <BaseSpinner v-else size="sm" />
+              </span>
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center justify-between gap-2 text-sm">
+                  <span class="truncate text-gray-800">{{ u.name }}</span>
+                  <span class="shrink-0 text-xs text-gray-400 tabular-nums">
+                    {{ u.status === 'error' ? 'Failed' : u.status === 'done' ? 'Uploaded' : `${Math.round(u.progress * 100)}%` }}
+                  </span>
+                </div>
+                <p v-if="u.error" class="text-xs text-red-600">{{ u.error }}</p>
+                <div v-else class="mt-1.5 h-1 overflow-hidden rounded-full bg-surface-tertiary">
+                  <div class="h-full rounded-full bg-primary-500 transition-all duration-300" :style="{ width: `${u.progress * 100}%` }" />
+                </div>
+              </div>
+              <button
+                v-if="u.status === 'error'"
+                type="button"
+                @click="store.removeUpload(u.id)"
+                class="shrink-0 rounded p-1 text-gray-400 hover:text-gray-700"
+                aria-label="Dismiss"
+              >
+                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+          </TransitionGroup>
+        </div>
+
+        <!-- Documents -->
+        <section v-if="store.documents.length > 0 || store.loading">
+          <div class="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+            <div class="inline-flex rounded-lg bg-surface-tertiary p-0.5 self-start">
+              <button
+                v-for="tab in statusTabs"
+                :key="tab.value"
+                type="button"
+                @click="statusFilter = tab.value"
+                :class="[
+                  'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-all',
+                  statusFilter === tab.value ? 'bg-white text-gray-900 shadow-card' : 'text-gray-500 hover:text-gray-800',
+                ]"
+              >
+                {{ tab.label }}
+                <span :class="['tabular-nums', statusFilter === tab.value ? 'text-primary-700' : 'text-gray-400']">{{ tab.count }}</span>
+              </button>
+            </div>
+            <div class="flex flex-1 items-center gap-2 sm:justify-end">
+              <div class="relative flex-1 sm:max-w-xs">
+                <svg class="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                </svg>
+                <input
+                  v-model="docFilter"
+                  placeholder="Search documents"
+                  class="w-full rounded-lg border border-border bg-white py-1.5 pl-8 pr-2.5 text-sm outline-none focus:border-primary-400 focus:ring-2 focus:ring-primary-500/10"
+                />
+              </div>
+              <select
+                v-model="sortBy"
+                class="rounded-lg border border-border bg-white px-2 py-1.5 text-xs text-gray-600 outline-none focus:border-primary-400"
+                aria-label="Sort documents"
+              >
+                <option value="newest">Newest</option>
+                <option value="name">Name</option>
+                <option value="size">Largest</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="store.loading && store.documents.length === 0" class="space-y-2">
+            <div v-for="i in 3" :key="i" class="flex items-center gap-3 rounded-xl border border-border bg-white px-4 py-3">
+              <div class="skeleton-line w-10 h-10 !rounded-xl" />
+              <div class="flex-1 space-y-2">
+                <div class="skeleton-line h-3 w-1/3" />
+                <div class="skeleton-line h-2.5 w-1/2" />
+              </div>
+            </div>
+          </div>
+
+          <TransitionGroup v-else name="list-stagger" tag="div" class="space-y-2">
+            <DocumentRow
+              v-for="doc in visibleDocs"
+              :key="doc.id"
+              :document="doc"
+              @open="viewing = doc"
+              @delete="confirmDoc = doc"
+            />
+          </TransitionGroup>
+
+          <p v-if="!store.loading && visibleDocs.length === 0" class="py-10 text-center text-sm text-gray-500">
+            No documents match your filters.
+            <button type="button" class="text-primary-700 hover:underline" @click="docFilter = ''; statusFilter = 'all'">Clear filters</button>
+          </p>
+          <p v-if="store.totalDocs > store.documents.length" class="mt-3 text-center text-xs text-gray-400">
+            Showing {{ store.documents.length }} of {{ store.totalDocs }} documents
+          </p>
+        </section>
+      </div>
+
+      <!-- No knowledge base at all -->
+      <div v-else class="mx-auto max-w-md px-6 pt-24 text-center animate-msg-in">
+        <div class="mx-auto mb-5 w-16 h-16 rounded-2xl bg-gradient-to-br from-primary-500 to-primary-700 text-white flex items-center justify-center shadow-elevated">
+          <svg class="w-8 h-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 5.625c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125" />
+          </svg>
+        </div>
+        <h1 class="text-xl font-semibold text-gray-900">Build your first knowledge base</h1>
+        <p class="mt-2 text-sm text-gray-500">Group related documents together, then chat with them and get cited answers.</p>
+        <div class="mt-6">
+          <BaseButton @click="kbForm = { open: true, kb: null }">Create a knowledge base</BaseButton>
+        </div>
+      </div>
+    </div>
+
+    <DocumentDrawer :document="viewing" @close="viewing = null" />
+
+    <KnowledgeBaseFormModal
+      :open="kbForm.open"
+      :kb="kbForm.kb"
+      :submit="submitKB"
+      @close="kbForm.open = false"
+    />
+
+    <ConfirmDialog
+      :open="!!confirmDoc"
+      title="Delete document?"
+      :description="confirmDoc ? `“${confirmDoc.title}” and its indexed chunks will be removed.` : ''"
+      :loading="deleting"
+      @close="confirmDoc = null"
+      @confirm="confirmDeleteDoc"
+    />
+
+    <ConfirmDialog
+      :open="!!confirmKB"
+      title="Delete knowledge base?"
+      :description="confirmKB ? `“${confirmKB.name}” and its ${confirmKB.doc_count} document${confirmKB.doc_count === 1 ? '' : 's'} will no longer be available to chat.` : ''"
+      confirm-label="Delete knowledge base"
+      :loading="deleting"
+      @close="confirmKB = null"
+      @confirm="confirmDeleteKB"
     />
   </div>
 </template>

@@ -79,17 +79,6 @@ export interface Chunk {
   created_at: string
 }
 
-export interface SearchResult {
-  id: string
-  content: string
-  score: number
-  document_id: string
-  knowledge_base_id: string
-  chunk_id: string
-  chunk_index: number
-  match_type: string
-}
-
 export interface SSEEvent {
   type: 'stream' | 'references' | 'thinking' | 'complete' | 'error' | 'web_sources'
   data: any
@@ -98,6 +87,10 @@ export interface SSEEvent {
 export interface ReferenceItem {
   content: string
   document_id: string
+  document_title?: string
+  knowledge_base_id?: string
   chunk_id: string
+  chunk_index?: number
+  match_type?: string
   score: number
 }

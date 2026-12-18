@@ -1,22 +1,54 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import * as chatApi from '../api/chat'
 import type { Session, ReferenceItem } from '../types'
+import { finishSteps, newId, pushStep, type ChatSource, type UIMessage } from '../components/chat/types'
 
-interface ChatMessage {
-  role: 'user' | 'assistant'
-  content: string
-  references?: ReferenceItem[]
+export function referencesToSources(refs: ReferenceItem[] | undefined): ChatSource[] {
+  return (refs ?? []).map((r, i) => ({
+    n: i + 1,
+    kind: 'document',
+    title: r.document_title || (r.document_id ? `Document ${r.document_id.slice(0, 8)}` : 'Conversation context'),
+    subtitle: [
+      typeof r.chunk_index === 'number' ? `Chunk ${r.chunk_index}` : null,
+      r.match_type && r.match_type !== 'vector' ? r.match_type : null,
+    ]
+      .filter(Boolean)
+      .join(' · ') || undefined,
+    snippet: r.content,
+    score: typeof r.score === 'number' ? r.score : undefined,
+  }))
+}
+
+function parseReferences(raw: unknown): ReferenceItem[] | undefined {
+  if (!raw) return undefined
+  if (Array.isArray(raw)) return raw as ReferenceItem[]
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : undefined
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
 }
 
 export const useChatStore = defineStore('chat', () => {
   const sessions = ref<Session[]>([])
   const currentSession = ref<Session | null>(null)
-  const messages = ref<ChatMessage[]>([])
-  const streaming = ref(false)
+  const messages = ref<UIMessage[]>([])
   const loadingMessages = ref(false)
-  const currentReferences = ref<ReferenceItem[]>([])
+  /** Session whose answer is currently streaming (if any). */
+  const streamingSessionId = ref<string | null>(null)
   let abortController: AbortController | null = null
+
+  /** True while the current session's answer streams in. */
+  const streaming = computed(
+    () => !!streamingSessionId.value && streamingSessionId.value === currentSession.value?.id
+  )
+  /** True while any session is streaming; only one answer runs at a time. */
+  const busy = computed(() => !!streamingSessionId.value)
 
   async function fetchSessions() {
     try {
@@ -36,25 +68,34 @@ export const useChatStore = defineStore('chat', () => {
     return data
   }
 
+  /** Clears the thread; a session is created lazily on the first message. */
+  function startNewChat() {
+    currentSession.value = null
+    messages.value = []
+  }
+
   async function selectSession(session: Session) {
+    if (currentSession.value?.id === session.id && messages.value.length > 0) return
     currentSession.value = session
     messages.value = []
-    currentReferences.value = []
 
-    // Load messages from backend
     loadingMessages.value = true
     try {
       const { data } = await chatApi.getSessionMessages(session.id)
-      const msgs = data.messages || []
-      messages.value = msgs.map((m: any) => ({
-        role: m.role,
-        content: m.content,
-        references: m.references ? (typeof m.references === 'string' ? JSON.parse(m.references) : m.references) : undefined,
-      }))
+      if (currentSession.value?.id !== session.id) return // switched again meanwhile
+      messages.value = (data.messages || []).map((m: any) => {
+        const refs = parseReferences(m.references)
+        return {
+          id: m.id || newId(),
+          role: m.role,
+          content: m.content,
+          sources: refs && refs.length ? referencesToSources(refs) : undefined,
+        }
+      })
     } catch (err) {
       console.error('Failed to load messages:', err)
     } finally {
-      loadingMessages.value = false
+      if (currentSession.value?.id === session.id) loadingMessages.value = false
     }
   }
 
@@ -62,18 +103,15 @@ export const useChatStore = defineStore('chat', () => {
     try {
       const { data } = await chatApi.updateSession(id, title)
       const idx = sessions.value.findIndex((s) => s.id === id)
-      if (idx !== -1) {
-        sessions.value[idx] = data
-      }
-      if (currentSession.value?.id === id) {
-        currentSession.value = data
-      }
+      if (idx !== -1) sessions.value[idx] = data
+      if (currentSession.value?.id === id) currentSession.value = data
     } catch (err) {
       console.error('Failed to rename session:', err)
     }
   }
 
   async function deleteSessionById(id: string) {
+    if (streamingSessionId.value === id) stopStreaming()
     await chatApi.deleteSession(id)
     sessions.value = sessions.value.filter((s) => s.id !== id)
     if (currentSession.value?.id === id) {
@@ -82,44 +120,53 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  function touchSession(id: string) {
+    const idx = sessions.value.findIndex((s) => s.id === id)
+    if (idx === -1) return
+    const [s] = sessions.value.splice(idx, 1)
+    s.updated_at = new Date().toISOString()
+    sessions.value.unshift(s)
+  }
+
   function sendMessage(query: string, kbIds: string[], model?: string, provider?: string) {
-    if (!currentSession.value || streaming.value) return
-
-    const isFirstMessage = messages.value.length === 0
-
-    // Add user message
-    messages.value.push({ role: 'user', content: query })
-
-    // Add placeholder for assistant
-    messages.value.push({ role: 'assistant', content: '' })
-    const assistantIdx = messages.value.length - 1
-
-    streaming.value = true
-    currentReferences.value = []
+    if (!currentSession.value || busy.value) return
 
     const sessionId = currentSession.value.id
+    const isFirstMessage = messages.value.length === 0
+
+    messages.value.push({ id: newId(), role: 'user', content: query })
+    messages.value.push({ id: newId(), role: 'assistant', content: '', steps: [] })
+    // Keep the reactive proxy: if the user switches chats mid-answer, updates
+    // land on this (now detached) message instead of the other chat's thread.
+    const assistant = messages.value[messages.value.length - 1]
+
+    streamingSessionId.value = sessionId
+    touchSession(sessionId)
+
+    const done = () => {
+      finishSteps(assistant)
+      if (streamingSessionId.value === sessionId) streamingSessionId.value = null
+      abortController = null
+    }
 
     abortController = chatApi.streamChat(
       sessionId,
       { query, knowledge_base_ids: kbIds, model, provider },
       {
-        onStream: (content: string) => {
-          messages.value[assistantIdx].content += content
+        onThinking: (label) => label && pushStep(assistant, label),
+        onStream: (content) => {
+          assistant.content += content
         },
-        onReferences: (data: any) => {
-          currentReferences.value = data.references || []
-          messages.value[assistantIdx].references = currentReferences.value
+        onReferences: (data) => {
+          assistant.sources = referencesToSources(data.references)
         },
         onComplete: () => {
-          streaming.value = false
-          // Refresh session title after first message (auto-titled by backend)
-          if (isFirstMessage) {
-            refreshSessionTitle(sessionId)
-          }
+          done()
+          if (isFirstMessage) refreshSessionTitle(sessionId)
         },
-        onError: (error: string) => {
-          messages.value[assistantIdx].content += `\n\n**Error:** ${error}`
-          streaming.value = false
+        onError: (error) => {
+          assistant.error = error
+          done()
         },
       }
     )
@@ -127,10 +174,13 @@ export const useChatStore = defineStore('chat', () => {
 
   async function refreshSessionTitle(sessionId: string) {
     try {
-      await fetchSessions()
-      const updated = sessions.value.find((s) => s.id === sessionId)
-      if (updated && currentSession.value?.id === sessionId) {
-        currentSession.value = updated
+      const { data } = await chatApi.listSessions()
+      const updated = (data || []).find((s) => s.id === sessionId)
+      if (!updated) return
+      const idx = sessions.value.findIndex((s) => s.id === sessionId)
+      if (idx !== -1) sessions.value[idx] = { ...sessions.value[idx], title: updated.title }
+      if (currentSession.value?.id === sessionId) {
+        currentSession.value = { ...currentSession.value, title: updated.title }
       }
     } catch {
       // ignore
@@ -141,8 +191,10 @@ export const useChatStore = defineStore('chat', () => {
     if (abortController) {
       abortController.abort()
       abortController = null
-      streaming.value = false
     }
+    const last = messages.value[messages.value.length - 1]
+    if (last && streaming.value) finishSteps(last)
+    streamingSessionId.value = null
   }
 
   return {
@@ -150,10 +202,11 @@ export const useChatStore = defineStore('chat', () => {
     currentSession,
     messages,
     streaming,
+    busy,
     loadingMessages,
-    currentReferences,
     fetchSessions,
     createSession,
+    startNewChat,
     selectSession,
     renameSession,
     deleteSessionById,

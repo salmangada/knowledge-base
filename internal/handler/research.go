@@ -6,6 +6,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/salman/knowledge-base/internal/event"
 	"github.com/salman/knowledge-base/internal/service"
+	"github.com/salman/knowledge-base/internal/service/llm"
 )
 
 type ResearchHandler struct {
@@ -18,10 +19,11 @@ func NewResearchHandler(researchSvc *service.ResearchService, settingsSvc *servi
 }
 
 type researchChatRequest struct {
-	Query          string `json:"query" binding:"required"`
-	Model          string `json:"model,omitempty"`
-	Provider       string `json:"provider,omitempty"`
-	SearchProvider string `json:"search_provider,omitempty"`
+	Query          string        `json:"query" binding:"required"`
+	Model          string        `json:"model,omitempty"`
+	Provider       string        `json:"provider,omitempty"`
+	SearchProvider string        `json:"search_provider,omitempty"`
+	History        []llm.Message `json:"history,omitempty"`
 }
 
 func (h *ResearchHandler) Chat(c *gin.Context) {
@@ -47,6 +49,7 @@ func (h *ResearchHandler) Chat(c *gin.Context) {
 		Model:          req.Model,
 		Provider:       req.Provider,
 		SearchProvider: req.SearchProvider,
+		History:        req.History,
 	}
 
 	eventBus := event.NewEventBus()

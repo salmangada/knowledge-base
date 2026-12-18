@@ -1,376 +1,135 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, nextTick, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useChatStore } from '../stores/chat'
 import { useDocumentStore } from '../stores/documents'
-import ChatMessage from '../components/ChatMessage.vue'
+import ChatWorkspace from '../components/chat/ChatWorkspace.vue'
 import KBSelector from '../components/KBSelector.vue'
-import BaseEmptyState from '../components/ui/BaseEmptyState.vue'
-import BaseSpinner from '../components/ui/BaseSpinner.vue'
 
 const chatStore = useChatStore()
 const docStore = useDocumentStore()
 const route = useRoute()
 
-const query = ref('')
 const selectedKBs = ref<string[]>([])
-const selectedModel = ref('')
-const selectedProvider = ref('')
-const messagesContainer = ref<HTMLElement | null>(null)
-const textareaRef = ref<HTMLTextAreaElement | null>(null)
-const sidebarOpen = ref(false)
+const provider = ref('')
+const model = ref('')
 
-// Rename state
-const renamingSessionId = ref<string | null>(null)
-const renameInput = ref('')
+const kbNames = computed(() =>
+  docStore.knowledgeBases.filter((kb) => selectedKBs.value.includes(kb.id)).map((kb) => kb.name)
+)
 
-const providers = [
-  { value: '', label: 'Auto' },
-  { value: 'openai', label: 'OpenAI' },
-  { value: 'claude', label: 'Claude' },
-  { value: 'deepseek', label: 'DeepSeek' },
-  { value: 'ollama', label: 'Ollama' },
+const suggestions = [
+  'Summarize the key points across my documents',
+  'What are the main topics covered?',
+  'List any dates, deadlines or numbers mentioned',
 ]
 
+function selectAllKBs() {
+  selectedKBs.value = docStore.knowledgeBases.map((kb) => kb.id)
+}
 
 onMounted(async () => {
   await Promise.all([chatStore.fetchSessions(), docStore.fetchKnowledgeBases()])
   const kbParam = typeof route.query.kb === 'string' ? route.query.kb : ''
-  const targetKB = docStore.knowledgeBases.find((kb: any) => kb.id === kbParam)
-  if (targetKB) {
-    selectedKBs.value = [targetKB.id]
-  } else if (docStore.knowledgeBases && docStore.knowledgeBases.length > 0) {
-    selectedKBs.value = docStore.knowledgeBases.map((kb: any) => kb.id)
+  if (docStore.knowledgeBases.some((kb) => kb.id === kbParam)) {
+    selectedKBs.value = [kbParam]
+  } else if (chatStore.currentSession?.knowledge_base_id) {
+    selectedKBs.value = [chatStore.currentSession.knowledge_base_id]
+  } else {
+    selectAllKBs()
   }
 })
 
-onUnmounted(() => {
-  chatStore.stopStreaming()
-})
-
 watch(
-  () => chatStore.currentSession,
-  (session) => {
-    if (session?.knowledge_base_id) {
-      selectedKBs.value = [session.knowledge_base_id]
-    } else if (docStore.knowledgeBases && docStore.knowledgeBases.length > 0) {
-      selectedKBs.value = docStore.knowledgeBases.map((kb: any) => kb.id)
-    }
+  () => chatStore.currentSession?.id,
+  () => {
+    const kbId = chatStore.currentSession?.knowledge_base_id
+    if (kbId && docStore.knowledgeBases.some((kb) => kb.id === kbId)) selectedKBs.value = [kbId]
   }
 )
 
-watch(
-  () => chatStore.messages.length,
-  async () => {
-    await nextTick()
-    scrollToBottom()
-  }
-)
-
-watch(
-  () => chatStore.messages[chatStore.messages.length - 1]?.content,
-  async () => {
-    await nextTick()
-    scrollToBottom()
-  }
-)
-
-function scrollToBottom() {
-  if (messagesContainer.value) {
-    messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
-  }
-}
-
-async function createNewSession() {
-  await chatStore.createSession('New Chat', selectedKBs.value[0])
-}
-
-async function sendMessage() {
-  if (!query.value.trim() || chatStore.streaming) return
+async function send(text: string) {
   if (!chatStore.currentSession) {
-    await createNewSession()
+    await chatStore.createSession('New Chat', selectedKBs.value[0])
   }
-
-  const q = query.value
-  query.value = ''
-  // Reset textarea height
-  if (textareaRef.value) {
-    textareaRef.value.style.height = 'auto'
-  }
-  chatStore.sendMessage(q, selectedKBs.value, selectedModel.value || undefined, selectedProvider.value || undefined)
+  chatStore.sendMessage(text, selectedKBs.value, model.value || undefined, provider.value || undefined)
 }
 
-function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Enter' && !e.shiftKey) {
-    e.preventDefault()
-    sendMessage()
-  }
+function select(id: string) {
+  const session = chatStore.sessions.find((s) => s.id === id)
+  if (session) chatStore.selectSession(session)
 }
 
-function autoResize() {
-  const el = textareaRef.value
-  if (!el) return
-  el.style.height = 'auto'
-  el.style.height = Math.min(el.scrollHeight, 200) + 'px'
-}
-
-watch(query, () => {
-  nextTick(autoResize)
+const blockedReason = computed(() => {
+  if (chatStore.busy && !chatStore.streaming) return 'Another chat is still answering…'
+  return undefined
 })
-
-function startRename(session: any) {
-  renamingSessionId.value = session.id
-  renameInput.value = session.title || ''
-}
-
-async function submitRename() {
-  if (renamingSessionId.value && renameInput.value.trim()) {
-    await chatStore.renameSession(renamingSessionId.value, renameInput.value.trim())
-  }
-  renamingSessionId.value = null
-}
-
-function cancelRename() {
-  renamingSessionId.value = null
-}
-
-function handleRenameKeydown(e: KeyboardEvent) {
-  if (e.key === 'Enter') {
-    e.preventDefault()
-    submitRename()
-  } else if (e.key === 'Escape') {
-    cancelRename()
-  }
-}
 </script>
 
 <template>
-  <div class="flex h-[calc(100vh-3.5rem)]">
-    <!-- Mobile sidebar backdrop -->
-    <Transition name="fade">
-      <div
-        v-if="sidebarOpen"
-        @click="sidebarOpen = false"
-        class="lg:hidden fixed inset-0 bg-black/20 backdrop-blur-sm z-40"
-      />
-    </Transition>
+  <ChatWorkspace
+    heading="Chats"
+    :sessions="chatStore.sessions"
+    :current-id="chatStore.currentSession?.id"
+    :title="chatStore.currentSession?.title"
+    :messages="chatStore.messages"
+    :streaming="chatStore.streaming"
+    :loading="chatStore.loadingMessages"
+    :blocked-reason="blockedReason"
+    placeholder="Ask your knowledge base…"
+    v-model:provider="provider"
+    v-model:model="model"
+    @new="chatStore.startNewChat()"
+    @select="select"
+    @rename="chatStore.renameSession"
+    @delete="chatStore.deleteSessionById"
+    @send="send"
+    @stop="chatStore.stopStreaming()"
+  >
+    <template #header-extra>
+      <span
+        v-if="kbNames.length"
+        class="hidden md:inline-flex items-center gap-1.5 rounded-full bg-primary-50 px-2.5 py-1 text-[11px] font-medium text-primary-700 max-w-xs truncate"
+        :title="kbNames.join(', ')"
+      >
+        <span class="w-1.5 h-1.5 rounded-full bg-primary-500" />
+        {{ kbNames.length === 1 ? kbNames[0] : `${kbNames.length} knowledge bases` }}
+      </span>
+    </template>
 
-    <!-- Sessions sidebar -->
-    <aside
-      :class="[
-        'w-64 bg-white border-r border-border flex flex-col shrink-0',
-        'fixed inset-y-0 left-0 z-50 pt-14 lg:pt-0 lg:relative lg:z-auto',
-        'transition-transform duration-300',
-        sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0',
-      ]"
-    >
-      <div class="p-3 border-b border-border">
-        <button
-          @click="createNewSession"
-          class="w-full flex items-center justify-center space-x-2 bg-primary-600 text-white py-2 px-4 rounded-lg text-sm font-medium hover:bg-primary-700 transition-colors"
-        >
-          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
+    <template #tools>
+      <KBSelector v-model="selectedKBs" :knowledge-bases="docStore.knowledgeBases" compact />
+    </template>
+
+    <template #empty="{ ask }">
+      <div class="pt-10 sm:pt-16 text-center animate-msg-in">
+        <div class="mx-auto mb-5 w-14 h-14 rounded-2xl bg-gradient-to-br from-primary-500 to-primary-700 text-white flex items-center justify-center shadow-elevated">
+          <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M8.625 12a.375.375 0 11-.75 0 .375.375 0 01.75 0zm4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zM2.25 12.76c0 1.6 1.123 2.994 2.707 3.227 1.087.16 2.185.283 3.293.369V21l4.184-4.183a1.14 1.14 0 01.778-.332 48.294 48.294 0 005.83-.498c1.585-.233 2.708-1.626 2.708-3.228V6.741c0-1.602-1.123-2.995-2.707-3.228A48.394 48.394 0 0012 3c-2.392 0-4.744.175-7.043.513C3.373 3.746 2.25 5.14 2.25 6.741v6.018z" />
           </svg>
-          <span>New Chat</span>
-        </button>
-      </div>
-      <div class="flex-1 overflow-y-auto scrollbar-thin">
-        <div
-          v-for="session in chatStore.sessions"
-          :key="session.id"
-          @click="chatStore.selectSession(session); sidebarOpen = false"
-          :class="[
-            'px-3 py-2.5 mx-2 my-0.5 cursor-pointer rounded-lg text-sm transition-colors group relative',
-            chatStore.currentSession?.id === session.id
-              ? 'bg-primary-50 text-primary-700'
-              : 'text-gray-600 hover:bg-gray-50',
-          ]"
-        >
-          <!-- Rename mode -->
-          <div v-if="renamingSessionId === session.id" @click.stop>
-            <input
-              v-model="renameInput"
-              @keydown="handleRenameKeydown"
-              @blur="submitRename"
-              class="w-full px-2 py-1 text-sm border border-primary-300 rounded-md bg-white outline-none focus:ring-1 focus:ring-primary-500"
-              autofocus
-            />
-          </div>
-          <!-- Normal mode -->
-          <template v-else>
-            <div class="font-medium truncate pr-12">{{ session.title || 'New Chat' }}</div>
-            <div class="text-xs mt-0.5" :class="chatStore.currentSession?.id === session.id ? 'text-primary-400' : 'text-gray-400'">
-              {{ new Date(session.created_at).toLocaleDateString() }}
-            </div>
-            <!-- Action buttons -->
-            <div class="absolute right-2 top-1/2 -translate-y-1/2 hidden group-hover:flex items-center space-x-0.5">
-              <button
-                @click.stop="startRename(session)"
-                class="p-1 text-gray-400 hover:text-gray-600 rounded"
-                title="Rename"
-              >
-                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                </svg>
-              </button>
-              <button
-                @click.stop="chatStore.deleteSessionById(session.id)"
-                class="p-1 text-gray-400 hover:text-red-500 rounded"
-                title="Delete"
-              >
-                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                </svg>
-              </button>
-            </div>
+        </div>
+        <h2 class="text-xl font-semibold text-gray-900">Ask your knowledge base</h2>
+        <p class="mt-1.5 text-sm text-gray-500">
+          <template v-if="selectedKBs.length === 0">
+            Pick a knowledge base in the input bar below to get started.
           </template>
-        </div>
-      </div>
-    </aside>
-
-    <!-- Main chat area -->
-    <div class="flex-1 flex flex-col min-w-0 relative">
-      <!-- Messages area (full height, padding at bottom for floating input) -->
-      <div ref="messagesContainer" class="flex-1 overflow-y-auto scrollbar-thin">
-        <!-- Top bar: KB selector + provider + model -->
-        <div class="sticky top-0 z-10 bg-white/80 backdrop-blur-lg border-b border-border px-4 py-2 flex items-center gap-3 text-sm">
+          <template v-else>
+            Answers cite the passages they come from — hover a <span class="inline-flex items-center justify-center w-4 h-4 rounded-full bg-primary-100 text-primary-800 text-[10px] font-semibold align-middle">1</span> to preview it.
+          </template>
+        </p>
+        <div v-if="selectedKBs.length > 0" class="mt-8 grid gap-2 sm:grid-cols-3 text-left">
           <button
-            @click="sidebarOpen = true"
-            class="lg:hidden p-1.5 rounded-md text-gray-500 hover:text-gray-700 hover:bg-gray-100 shrink-0"
+            v-for="(s, i) in suggestions"
+            :key="s"
+            type="button"
+            @click="ask(s)"
+            :style="{ animationDelay: `${120 + i * 70}ms` }"
+            class="animate-source-in rounded-xl border border-border bg-white p-3 text-sm text-gray-700 hover:border-primary-300 hover:shadow-card-hover hover-lift"
           >
-            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h8m-8 6h16" />
-            </svg>
+            {{ s }}
           </button>
-
-          <KBSelector v-model="selectedKBs" :knowledge-bases="docStore.knowledgeBases" />
-        </div>
-
-        <div class="max-w-3xl mx-auto px-4 py-6 pb-48 space-y-4">
-          <!-- Loading messages -->
-          <div v-if="chatStore.loadingMessages" class="flex flex-col items-center justify-center pt-20 gap-3">
-            <BaseSpinner size="lg" />
-            <p class="text-sm text-gray-500">Loading messages...</p>
-          </div>
-
-          <!-- Empty state -->
-          <BaseEmptyState
-            v-else-if="chatStore.messages.length === 0"
-            :title="selectedKBs.length === 0 ? 'No knowledge base selected' : 'Start a conversation'"
-            :description="
-              selectedKBs.length === 0
-                ? 'Select a knowledge base above to begin'
-                : `${selectedKBs.length} knowledge base${selectedKBs.length === 1 ? '' : 's'} selected — ask a question below`
-            "
-          >
-            <template #icon>
-              <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-              </svg>
-            </template>
-          </BaseEmptyState>
-
-          <ChatMessage
-            v-for="(msg, idx) in chatStore.messages"
-            :key="idx"
-            :message="msg"
-            :streaming="chatStore.streaming && idx === chatStore.messages.length - 1 && msg.role === 'assistant'"
-          />
         </div>
       </div>
-
-      <!-- Floating input area -->
-      <div class="absolute bottom-0 left-0 right-0 z-20">
-        <!-- References (inline above input) -->
-        <Transition name="slide-fade">
-        <div
-          v-if="chatStore.currentReferences.length > 0"
-          class="max-w-3xl mx-auto px-4 sm:px-6 mb-1"
-        >
-          <div class="bg-white/90 backdrop-blur-sm rounded-xl border border-border shadow-card px-3 py-2 max-h-28 overflow-y-auto scrollbar-thin">
-            <div class="text-[10px] font-semibold text-gray-400 uppercase tracking-wider mb-1">Sources</div>
-            <div class="flex flex-wrap gap-1">
-              <div
-                v-for="(ref, idx) in chatStore.currentReferences"
-                :key="idx"
-                class="text-[11px] text-gray-600 bg-surface-secondary px-2 py-1 rounded-md border border-border"
-              >
-                <span class="font-medium text-primary-600">{{ ref.score.toFixed(2) }}</span>
-                <span class="mx-1 text-gray-300">|</span>
-                {{ ref.content.slice(0, 80) }}...
-              </div>
-            </div>
-          </div>
-        </div>
-        </Transition>
-
-        <!-- Input -->
-        <div class="bg-gradient-to-t from-white via-white to-white/80 px-4 sm:px-6 pb-4 pt-2">
-          <div class="max-w-3xl mx-auto">
-            <!-- Model & provider controls -->
-            <div class="flex items-center gap-2 mb-2">
-              <span class="text-xs text-gray-400 shrink-0">Provider</span>
-              <div class="flex rounded-lg border border-border bg-white overflow-hidden">
-                <button
-                  v-for="p in providers"
-                  :key="p.value"
-                  @click="selectedProvider = p.value"
-                  :class="[
-                    'px-2.5 py-1 text-xs font-medium transition-colors',
-                    selectedProvider === p.value
-                      ? 'bg-primary-600 text-white'
-                      : 'text-gray-500 hover:bg-surface-secondary',
-                  ]"
-                >
-                  {{ p.label }}
-                </button>
-              </div>
-              <input
-                v-model="selectedModel"
-                placeholder="model (auto)"
-                class="border border-border rounded-lg px-2.5 py-1 text-xs w-32 bg-white hover:border-gray-300 outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/20 transition-colors"
-              />
-            </div>
-
-            <div class="relative flex items-end border border-border rounded-2xl bg-white shadow-card focus-within:border-primary-500 focus-within:ring-2 focus-within:ring-primary-500/20 focus-within:shadow-card-hover transition-all">
-              <textarea
-                ref="textareaRef"
-                v-model="query"
-                @keydown="handleKeydown"
-                placeholder="Ask a question..."
-                rows="1"
-                class="flex-1 resize-none bg-transparent px-4 py-3 text-sm outline-none min-h-[44px] max-h-[200px] scrollbar-thin"
-              />
-              <div class="flex items-center pr-2 pb-2 shrink-0">
-                <button
-                  v-if="chatStore.streaming"
-                  @click="chatStore.stopStreaming()"
-                  class="p-2 bg-red-600 text-white rounded-xl hover:bg-red-700 transition-colors"
-                >
-                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-                  </svg>
-                </button>
-                <button
-                  v-else
-                  @click="sendMessage"
-                  :disabled="!query.trim()"
-                  class="p-2 bg-primary-600 text-white rounded-xl hover:bg-primary-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                >
-                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14M12 5l7 7-7 7" />
-                  </svg>
-                </button>
-              </div>
-            </div>
-            <p class="text-[11px] text-gray-400 mt-1.5 text-center">
-              <kbd class="px-1 py-0.5 bg-gray-100 rounded text-[10px] font-mono">Enter</kbd> to send,
-              <kbd class="px-1 py-0.5 bg-gray-100 rounded text-[10px] font-mono">Shift+Enter</kbd> for new line
-            </p>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
+    </template>
+  </ChatWorkspace>
 </template>

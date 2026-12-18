@@ -1,5 +1,5 @@
 import api from './client'
-import type { Session, Message, ChatRequest, SSEEvent } from '../types'
+import type { Session, Message, ChatRequest, SSEEvent, ReferenceItem } from '../types'
 
 // Sessions
 export const createSession = (title: string, knowledgeBaseId?: string) =>
@@ -21,15 +21,31 @@ export const getSessionMessages = (id: string, limit = 100) =>
 export const streamChat = (
   sessionId: string,
   request: ChatRequest,
-  callbacks: {
+  cb: {
     onStream: (content: string) => void
-    onReferences: (refs: any) => void
+    onReferences: (refs: { references?: ReferenceItem[] }) => void
+    onThinking?: (label: string) => void
     onComplete: () => void
     onError: (error: string) => void
   }
 ): AbortController => {
   const controller = new AbortController()
   const token = localStorage.getItem('token')
+  // complete/error must fire exactly once, however the stream ends.
+  let finished = false
+  const callbacks = {
+    ...cb,
+    onComplete: () => {
+      if (finished) return
+      finished = true
+      cb.onComplete()
+    },
+    onError: (error: string) => {
+      if (finished) return
+      finished = true
+      cb.onError(error)
+    },
+  }
 
   fetch(`/api/v1/chat/${sessionId}`, {
     method: 'POST',
@@ -42,8 +58,8 @@ export const streamChat = (
   })
     .then(async (response) => {
       if (!response.ok) {
-        const error = await response.json()
-        callbacks.onError(error.error || 'Chat request failed')
+        const error = await response.json().catch(() => ({}))
+        callbacks.onError(error.error || `Chat request failed (${response.status})`)
         return
       }
 
@@ -75,6 +91,9 @@ export const streamChat = (
                 case 'references':
                   callbacks.onReferences(event.data)
                   break
+                case 'thinking':
+                  callbacks.onThinking?.(event.data.content || '')
+                  break
                 case 'complete':
                   callbacks.onComplete()
                   break
@@ -100,6 +119,3 @@ export const streamChat = (
   return controller
 }
 
-// Search
-export const searchKnowledge = (query: string, knowledgeBaseIds: string[], topK?: number) =>
-  api.post('/search', { query, knowledge_base_ids: knowledgeBaseIds, top_k: topK })

@@ -1,11 +1,21 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { KnowledgeBase } from '../types'
 
 const props = defineProps<{
   modelValue: string[]
   knowledgeBases: KnowledgeBase[]
+  /** Pill-style trigger that opens upward and hides the chips (for the chat composer). */
+  compact?: boolean
 }>()
+
+const compactLabel = computed(() => {
+  const n = props.modelValue.length
+  if (n === 0) return 'No knowledge base'
+  if (n === props.knowledgeBases.length && n > 1) return 'All knowledge bases'
+  if (n === 1) return getName(props.modelValue[0])
+  return `${n} knowledge bases`
+})
 
 const emit = defineEmits<{
   'update:modelValue': [value: string[]]
@@ -54,6 +64,25 @@ function getName(kbId: string): string {
 <template>
   <div ref="root" class="relative inline-flex items-center gap-2">
     <button
+      v-if="compact"
+      type="button"
+      @click="open = !open"
+      :class="[
+        'inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition-colors',
+        open ? 'bg-surface-tertiary text-gray-900' : 'text-gray-600 hover:bg-surface-tertiary hover:text-gray-900',
+        modelValue.length === 0 && 'text-amber-700',
+      ]"
+    >
+      <svg class="w-3.5 h-3.5 text-primary-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 5.625c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125" />
+      </svg>
+      <span class="max-w-[10rem] truncate">{{ compactLabel }}</span>
+      <svg :class="['w-3 h-3 text-gray-400 chevron-rotate', !open && 'open']" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+      </svg>
+    </button>
+    <button
+      v-else
       type="button"
       @click="open = !open"
       class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-white text-sm hover:border-gray-300 transition-colors"
@@ -76,7 +105,10 @@ function getName(kbId: string): string {
     <Transition name="pop">
       <div
         v-if="open"
-        class="absolute top-full left-0 mt-1.5 w-72 bg-white rounded-xl shadow-elevated border border-border z-50 overflow-hidden"
+        :class="[
+          'absolute left-0 w-72 bg-white rounded-xl shadow-elevated border border-border z-50 overflow-hidden',
+          compact ? 'bottom-full mb-2 origin-bottom-left' : 'top-full mt-1.5',
+        ]"
       >
         <div class="flex items-center justify-between px-3 py-2 border-b border-border bg-surface-secondary">
           <span class="text-xs font-semibold text-gray-500 uppercase tracking-wider">
@@ -119,7 +151,7 @@ function getName(kbId: string): string {
     </Transition>
 
     <span
-      v-for="kbId in modelValue"
+      v-for="kbId in compact ? [] : modelValue"
       :key="kbId"
       class="inline-flex items-center bg-primary-50 text-primary-700 text-xs font-medium px-2 py-0.5 rounded-full"
     >

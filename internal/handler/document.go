@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -28,6 +29,10 @@ func (h *DocumentHandler) Upload(c *gin.Context) {
 	defer file.Close()
 
 	doc, err := h.docSvc.Upload(c.Request.Context(), userID, kbID, file, header)
+	if errors.Is(err, service.ErrInvalidUpload) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

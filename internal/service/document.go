@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -58,7 +59,17 @@ func NewDocumentService(
 	}
 }
 
+// ErrInvalidUpload marks uploads rejected before any processing (bad type or size).
+var ErrInvalidUpload = errors.New("invalid upload")
+
 func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file multipart.File, header *multipart.FileHeader) (*models.Document, error) {
+	if detectFileType(header.Filename) == "unknown" {
+		return nil, fmt.Errorf("%w: unsupported file type %q", ErrInvalidUpload, filepath.Ext(header.Filename))
+	}
+	if maxMB := s.config.Storage.MaxFileSizeMB; maxMB > 0 && header.Size > int64(maxMB)<<20 {
+		return nil, fmt.Errorf("%w: file is larger than %d MB", ErrInvalidUpload, maxMB)
+	}
+
 	uploadDir := s.config.Storage.UploadDir
 	if err := os.MkdirAll(uploadDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create upload dir: %w", err)

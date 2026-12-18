@@ -5,6 +5,8 @@ export interface ResearchRequest {
   model?: string
   provider?: string
   search_provider?: string
+  /** Earlier turns of this research thread, so follow-up questions have context. */
+  history?: { role: 'user' | 'assistant'; content: string }[]
 }
 
 export interface WebSource {
@@ -15,7 +17,7 @@ export interface WebSource {
 
 export const streamResearch = (
   request: ResearchRequest,
-  callbacks: {
+  cb: {
     onStream: (content: string) => void
     onWebSources: (sources: WebSource[]) => void
     onThinking: (content: string) => void
@@ -24,6 +26,21 @@ export const streamResearch = (
   }
 ): AbortController => {
   const controller = new AbortController()
+  // complete/error must fire exactly once, however the stream ends.
+  let finished = false
+  const callbacks = {
+    ...cb,
+    onComplete: () => {
+      if (finished) return
+      finished = true
+      cb.onComplete()
+    },
+    onError: (error: string) => {
+      if (finished) return
+      finished = true
+      cb.onError(error)
+    },
+  }
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -41,8 +58,13 @@ export const streamResearch = (
   })
     .then(async (response) => {
       if (!response.ok) {
-        const error = await response.json()
-        callbacks.onError(error.error || 'Research request failed')
+        const error = await response.json().catch(() => ({}))
+        callbacks.onError(
+          error.error ||
+            (response.status === 404
+              ? 'Research is not enabled on this server (set TAVILY_API_KEY or SERPAPI_KEY).'
+              : `Research request failed (${response.status})`)
+        )
         return
       }
 

@@ -15,6 +15,27 @@ func WithClients(ctx context.Context, clients map[Provider]Client) context.Conte
 	return context.WithValue(ctx, clientsContextKey{}, clients)
 }
 
+type preferencesContextKey struct{}
+
+// Preferences are a user's saved model choices, applied when a request does
+// not name a provider or model itself.
+type Preferences struct {
+	DefaultProvider string            // "" or "auto" means use the fallback order
+	DefaultModel    string            // model for DefaultProvider
+	Models          map[string]string // per-provider model overrides
+}
+
+// WithPreferences attaches the user's model preferences to the context.
+func WithPreferences(ctx context.Context, p Preferences) context.Context {
+	return context.WithValue(ctx, preferencesContextKey{}, p)
+}
+
+// PreferencesFromContext returns the preferences attached via WithPreferences.
+func PreferencesFromContext(ctx context.Context) (Preferences, bool) {
+	p, ok := ctx.Value(preferencesContextKey{}).(Preferences)
+	return p, ok
+}
+
 // ClientsFromContext returns the per-request clients attached via WithClients.
 func ClientsFromContext(ctx context.Context) map[Provider]Client {
 	if clients, ok := ctx.Value(clientsContextKey{}).(map[Provider]Client); ok {

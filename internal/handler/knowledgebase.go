@@ -25,9 +25,9 @@ type createKBRequest struct {
 }
 
 type updateKBRequest struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Type        string `json:"type"`
+	Name        string  `json:"name"`
+	Description *string `json:"description"` // pointer so it can be cleared
+	Type        string  `json:"type"`
 }
 
 func (h *KnowledgeBaseHandler) Create(c *gin.Context) {
@@ -96,8 +96,8 @@ func (h *KnowledgeBaseHandler) Update(c *gin.Context) {
 	if req.Name != "" {
 		kb.Name = req.Name
 	}
-	if req.Description != "" {
-		kb.Description = req.Description
+	if req.Description != nil {
+		kb.Description = *req.Description
 	}
 	if req.Type != "" {
 		kb.Type = req.Type

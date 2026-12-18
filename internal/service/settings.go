@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/salman/knowledge-base/internal/config"
 	"github.com/salman/knowledge-base/internal/models"
@@ -80,9 +81,8 @@ func (s *SettingsService) Save(ctx context.Context, userID string, req *UpdateSe
 	if req.DefaultProvider != "" {
 		settings.DefaultProvider = req.DefaultProvider
 	}
-	if req.DefaultModel != "" {
-		settings.DefaultModel = req.DefaultModel
-	}
+	// Always assign so the default model can be cleared.
+	settings.DefaultModel = strings.TrimSpace(req.DefaultModel)
 
 	for name, update := range req.Providers {
 		current := settings.Providers[name]
@@ -164,6 +164,18 @@ func (s *SettingsService) WithClients(ctx context.Context, userID string) (conte
 			overrides[llm.ProviderOllama] = llm.NewOllamaClient(base, model)
 		}
 	}
+
+	prefs := llm.Preferences{
+		DefaultProvider: settings.DefaultProvider,
+		DefaultModel:    settings.DefaultModel,
+		Models:          map[string]string{},
+	}
+	for name, p := range settings.Providers {
+		if p.Model != "" {
+			prefs.Models[name] = p.Model
+		}
+	}
+	ctx = llm.WithPreferences(ctx, prefs)
 
 	return llm.WithClients(ctx, overrides), nil
 }
