@@ -102,6 +102,8 @@ func (h *DeepResearchHandler) fail(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Report not found"})
 	case errors.As(err, &busy):
 		c.JSON(http.StatusConflict, gin.H{"error": "A deep research run is already in progress", "report_id": busy.ReportID})
+	case errors.Is(err, deepresearch.ErrShuttingDown):
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "The server is restarting; try again shortly"})
 	default:
 		slog.Error("deepresearch handler", "path", c.FullPath(), "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal error"})

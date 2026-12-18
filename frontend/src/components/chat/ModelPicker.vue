@@ -7,6 +7,8 @@ import { useSettingsStore } from '../../stores/settings'
 const props = defineProps<{
   provider: string
   model: string
+  /** Only providers with the user's own key are usable (deep research). */
+  personalOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -33,16 +35,22 @@ onMounted(() => {
 
 const options = computed<PillOption[]>(() => {
   const s = settingsStore.settings
-  const auto: PillOption = {
-    value: '',
-    label: 'Auto',
-    description: s?.default_provider && s.default_provider !== 'auto' ? `Default: ${s.default_provider}` : 'First configured provider',
-  }
+  const anyPersonal = !!s && Object.values(s.providers ?? {}).some((v) => v.personal)
+  const auto: PillOption = props.personalOnly
+    ? { value: '', label: 'Auto', description: 'Your default personal key', disabled: !!s && !anyPersonal }
+    : {
+        value: '',
+        label: 'Auto',
+        description: s?.default_provider && s.default_provider !== 'auto' ? `Default: ${s.default_provider}` : 'First configured provider',
+      }
   return [
     auto,
     ...PROVIDERS.map((p) => {
       const view = s?.providers?.[p.value]
       const configured = view ? view.configured : true
+      if (props.personalOnly && view && !view.personal) {
+        return { value: p.value, label: p.label, description: 'Add your API key in Settings', disabled: true }
+      }
       return {
         value: p.value,
         label: p.label,

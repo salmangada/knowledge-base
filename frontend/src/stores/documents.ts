@@ -34,7 +34,8 @@ export const useDocumentStore = defineStore('documents', () => {
     documents.value.some((d) => d.status === 'pending' || d.status === 'processing')
   )
 
-  async function fetchKnowledgeBases() {
+  /** Resolves true when the list was loaded (false on error, when it is emptied). */
+  async function fetchKnowledgeBases(): Promise<boolean> {
     try {
       const { data } = await docsApi.listKnowledgeBases()
       knowledgeBases.value = data || []
@@ -43,9 +44,11 @@ export const useDocumentStore = defineStore('documents', () => {
         const fresh = knowledgeBases.value.find((kb) => kb.id === selectedKB.value!.id)
         if (fresh) selectedKB.value = fresh
       }
+      return true
     } catch (err) {
       console.error('Failed to fetch knowledge bases:', err)
       knowledgeBases.value = []
+      return false
     }
   }
 

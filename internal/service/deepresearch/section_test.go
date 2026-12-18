@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -209,10 +210,125 @@ func TestGather_KBChunksAndPassageCap(t *testing.T) {
 
 func TestParseNotes_DropsUnknownIDs(t *testing.T) {
 	raw := `{"notes":[{"claim":"a","sources":[1,99]},{"claim":"b","sources":[99]},{"claim":"a","sources":[1]}]}`
-	got := parseNotes(raw, map[int]bool{1: true})
+	got, err := parseNotes(raw, map[int]bool{1: true})
 	want := []Note{{Claim: "a", Sources: []int{1}}}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %+v", got)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v err=%v", got, err)
+	}
+}
+
+func TestParseNotes_SalvagesTruncatedJSON(t *testing.T) {
+	raw := "```json\n{\"notes\": [{\"claim\": \"a } [x]\", \"sources\": [1]}, {\"claim\":\"b\",\"sources\":[2]}, {\"claim\": \"c\", \"sou"
+	got, err := parseNotes(raw, map[int]bool{1: true, 2: true})
+	want := []Note{{Claim: "a } [x]", Sources: []int{1}}, {Claim: "b", Sources: []int{2}}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v err=%v", got, err)
+	}
+	if _, err := parseNotes("no json here", nil); err == nil {
+		t.Fatal("garbage must be a parse error")
+	}
+	if got, err := parseNotes(`{"notes":[]}`, nil); err != nil || len(got) != 0 {
+		t.Fatalf("valid empty notes: %+v %v", got, err)
+	}
+}
+
+func TestRunSection_NotesRetriedOnceOnParseError(t *testing.T) {
+	web := &fakeWeb{results: map[string][]websearch.Result{"": {{Title: "A", URL: "https://a", Content: "vaccines"}}}}
+	l := newFakeLLM(map[string][]string{
+		"NOTES":   {"Sorry, here are notes: claim one", notesReply},
+		"GAP":     {`{"sufficient":true}`},
+		"SECTION": {sectionReply},
+	})
+	p := sectionPipeline(&fakeFetcher{})
+	st := testState(l, &recEmitter{}, "web", web)
+	md, err := p.runSection(context.Background(), st, 0, oneSectionOutline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.callsFor("NOTES") != 2 || md != "## Mechanism\n\nVaccines train the immune system [1].\n" {
+		t.Fatalf("notes calls=%d md=%q", l.callsFor("NOTES"), md)
+	}
+}
+
+func TestRunSection_HeadingOnlyWriterReplyIsUnsourced(t *testing.T) {
+	web := &fakeWeb{results: map[string][]websearch.Result{"": {{Title: "A", URL: "https://a", Content: "vaccines"}}}}
+	for _, reply := range []string{"## Mechanism\n", "   "} {
+		l := newFakeLLM(map[string][]string{"NOTES": {notesReply}, "GAP": {`{"sufficient":true}`}, "SECTION": {reply}})
+		p := sectionPipeline(&fakeFetcher{})
+		st := testState(l, &recEmitter{}, "web", web)
+		md, err := p.runSection(context.Background(), st, 0, oneSectionOutline())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if md != "## Mechanism\n\n"+noSourcesText+"\n" {
+			t.Fatalf("reply %q: md=%q", reply, md)
+		}
+	}
+}
+
+type recRanker struct {
+	mu    sync.Mutex
+	sizes []int
+	texts []string
+}
+
+func (r *recRanker) Score(_ context.Context, _ string, passages []string) []float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sizes = append(r.sizes, len(passages))
+	r.texts = append(r.texts, passages...)
+	out := make([]float64, len(passages))
+	for i := range out {
+		out[i] = float64(len(passages) - i)
+	}
+	return out
+}
+
+func TestGather_ClipsSourceTextAndCapsRankerInput(t *testing.T) {
+	var results []websearch.Result
+	for i := 0; i < 4; i++ {
+		raw := strings.Repeat("vaccine evidence words ", 5000) + " TAILMARK"
+		results = append(results, websearch.Result{Title: "S", URL: "https://s" + strconv.Itoa(i), Content: "snip", RawContent: raw})
+	}
+	web := &fakeWeb{results: map[string][]websearch.Result{"": results}}
+	rr := &recRanker{}
+	p := sectionPipeline(nil)
+	p.Ranker = rr
+	st := testState(newFakeLLM(nil), &recEmitter{}, "web", web)
+	pages := 6
+	ps := p.gather(context.Background(), st, 0, "vaccine evidence", []string{"q"}, &pages)
+	if len(rr.sizes) != 1 || rr.sizes[0] > maxRankCandidates || rr.sizes[0] == 0 {
+		t.Fatalf("ranker sizes=%v", rr.sizes)
+	}
+	for _, txt := range rr.texts {
+		if strings.Contains(txt, "TAILMARK") {
+			t.Fatal("text past the per-source clip reached the ranker")
+		}
+	}
+	if len(ps) != standardPreset.PassagesPerSection {
+		t.Fatalf("passages=%d", len(ps))
+	}
+	for _, s := range st.sources.All() {
+		if n := len([]rune(s.Text)); n > maxSourceChars {
+			t.Fatalf("stored text %d runes", n)
+		}
+	}
+}
+
+func TestGather_ReadingOnePageIsSingular(t *testing.T) {
+	web := &fakeWeb{results: map[string][]websearch.Result{"": {{Title: "A", URL: "https://a", Content: "snip"}}}}
+	f := &fakeFetcher{pages: map[string]*fetch.Page{"https://a": {Text: "page"}}}
+	p := sectionPipeline(f)
+	em := &recEmitter{}
+	st := testState(newFakeLLM(nil), em, "web", web)
+	pages := 6
+	p.gather(context.Background(), st, 0, "goal", []string{"q"}, &pages)
+	em.mu.Lock()
+	defer em.mu.Unlock()
+	for _, e := range em.events {
+		if ev, ok := e.Data.(sectionEvent); ok && ev.State == StReading && ev.Detail != "Reading 1 page" {
+			t.Fatalf("detail=%q", ev.Detail)
+		}
 	}
 }
 
@@ -316,6 +432,9 @@ func TestRunSection_GapRoundAtMostOnce(t *testing.T) {
 	if !ok || d.(sectionDoneEvent) != (sectionDoneEvent{Index: 0, Markdown: md}) {
 		t.Fatalf("section_done=%+v", d)
 	}
+	if doneDetail := doneDetailOf(em); doneDetail != "1 note" {
+		t.Fatalf("done detail=%q", doneDetail)
+	}
 }
 
 func TestRunSection_QuickPresetSkipsGap(t *testing.T) {
@@ -359,6 +478,20 @@ func TestRunSection_NoSourcesWritesNote(t *testing.T) {
 	if l.totalCalls() != 0 || kb.calls != 1 || len(web.queries) != 1 {
 		t.Fatalf("llm=%d kb=%d web=%v", l.totalCalls(), kb.calls, web.queries)
 	}
+	if got := doneDetailOf(em); got != "0 notes" {
+		t.Fatalf("done detail=%q", got)
+	}
+}
+
+func doneDetailOf(em *recEmitter) string {
+	em.mu.Lock()
+	defer em.mu.Unlock()
+	for _, e := range em.events {
+		if ev, ok := e.Data.(sectionEvent); ok && ev.State == StDone {
+			return ev.Detail
+		}
+	}
+	return ""
 }
 
 func TestRunSection_WriteErrorEmitsFailed(t *testing.T) {
@@ -417,5 +550,64 @@ func TestRunSection_ParallelSectionsRace(t *testing.T) {
 	sort.Strings(f.calls)
 	if !reflect.DeepEqual(f.calls, []string{"https://a", "https://b"}) || len(st.sources.All()) != 2 {
 		t.Fatalf("fetches=%v sources=%d", f.calls, len(st.sources.All()))
+	}
+}
+
+func TestGather_PagesReadCountsRawAndFetched(t *testing.T) {
+	web := &fakeWeb{results: map[string][]websearch.Result{"": {
+		{Title: "R", URL: "https://r", Content: "snip", RawContent: "raw body"},
+		{Title: "F", URL: "https://f", Content: "snip f"},
+		{Title: "X", URL: "https://x", Content: "snip x"},
+	}}}
+	f := &fakeFetcher{pages: map[string]*fetch.Page{"https://f": {Text: "fetched f"}}}
+	p := sectionPipeline(f)
+	st := testState(newFakeLLM(nil), &recEmitter{}, "web", web)
+	pages := 6
+	p.gather(context.Background(), st, 0, "goal", []string{"q"}, &pages)
+	snap := st.budget.Snapshot()
+	if snap.PagesRead != 2 {
+		t.Fatalf("PagesRead=%d, want 2 (raw + successful fetch; failed fetch not counted)", snap.PagesRead)
+	}
+	if pages != 4 {
+		t.Fatalf("pages allowance=%d, want 4 (only fetch attempts consume it)", pages)
+	}
+}
+
+func TestGather_SnippetIsCleaned(t *testing.T) {
+	raw := "# Reciprocal Rank Fusion (RRF) ## What Is **RRF**¶ see [the docs](https://x.io) now"
+	web := &fakeWeb{results: map[string][]websearch.Result{"": {{Title: "R", URL: "https://r", Content: raw, RawContent: "# raw body"}}}}
+	p := sectionPipeline(nil)
+	st := testState(newFakeLLM(nil), &recEmitter{}, "web", web)
+	pages := 6
+	ps := p.gather(context.Background(), st, 0, "goal", []string{"q"}, &pages)
+	s := sourceByURL(t, st, "https://r")
+	if s.Snippet != "Reciprocal Rank Fusion (RRF) What Is RRF see the docs now" {
+		t.Fatalf("snippet=%q", s.Snippet)
+	}
+	if len(ps) != 1 || ps[0].Text != "# raw body" {
+		t.Fatalf("passage text must stay raw: %+v", ps)
+	}
+}
+
+func TestCleanSnippet(t *testing.T) {
+	cases := map[string]string{
+		"## Title\n\nBody  text":     "Title Body text",
+		"a *b* _c_ `d` ~~e~~":        "a b c d e",
+		"![alt](http://i.png) after": "alt after",
+		"> quote\n- item\n1. one":    "quote item one",
+		"snake_case_name stays":      "snake_case_name stays",
+		"para¶ end":                  "para end",
+		"2 * 3 * 4 = 24":             "2 * 3 * 4 = 24",
+		"**bold** and *em* a*b":      "bold and em a*b",
+		"![](x.png)":                 "![](x.png)",
+		"# ":                         "#",
+	}
+	for in, want := range cases {
+		if got := cleanSnippet(in, 300); got != want {
+			t.Errorf("cleanSnippet(%q)=%q want %q", in, got, want)
+		}
+	}
+	if got := cleanSnippet(strings.Repeat("word ", 100), 20); !strings.HasSuffix(got, "...") {
+		t.Errorf("not clipped: %q", got)
 	}
 }

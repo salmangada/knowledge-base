@@ -60,13 +60,13 @@ func (t *Tavily) Search(ctx context.Context, query string, o Options) ([]Result,
 
 	req, err := http.NewRequestWithContext(ctx, "POST", t.baseURL+"/search", bytes.NewBuffer(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("tavily request: %w", err)
+		return nil, fmt.Errorf("tavily request: %w", transportErr(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("tavily call: %w", err)
+		return nil, fmt.Errorf("tavily call: %w", transportErr(err))
 	}
 	defer resp.Body.Close()
 

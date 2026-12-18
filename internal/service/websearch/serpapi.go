@@ -44,12 +44,12 @@ func (s *SerpAPI) Search(ctx context.Context, query string, o Options) ([]Result
 
 	req, err := http.NewRequestWithContext(ctx, "GET", s.baseURL+"/search?"+params.Encode(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("serpapi request: %w", err)
+		return nil, fmt.Errorf("serpapi request: %w", transportErr(err))
 	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("serpapi call: %w", err)
+		return nil, fmt.Errorf("serpapi call: %w", transportErr(err))
 	}
 	defer resp.Body.Close()
 

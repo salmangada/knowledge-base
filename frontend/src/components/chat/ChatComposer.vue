@@ -8,8 +8,10 @@ const props = defineProps<{
   placeholder?: string
   provider: string
   model: string
-  /** When set, sending is blocked and this hint is shown. */
+  /** When set, sending is blocked; the reason is the send button's tooltip. */
   blockedReason?: string
+  /** Restrict the model picker to the user's own keys. */
+  personalOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -69,12 +71,11 @@ defineExpose({ focus })
         <ModelPicker
           :provider="provider"
           :model="model"
+          :personal-only="personalOnly"
           @update:provider="emit('update:provider', $event)"
           @update:model="emit('update:model', $event)"
         />
       </div>
-
-      <span v-if="blockedReason" class="hidden sm:inline text-[11px] text-amber-700 mr-1">{{ blockedReason }}</span>
 
       <button
         v-if="streaming"
@@ -91,7 +92,8 @@ defineExpose({ focus })
         @click="canSend() && emit('send')"
         :disabled="!canSend()"
         class="shrink-0 inline-flex items-center justify-center w-9 h-9 rounded-xl bg-primary-600 text-white hover:bg-primary-700 disabled:bg-gray-200 disabled:text-gray-400 disabled:cursor-not-allowed"
-        title="Send (Enter)"
+        :title="blockedReason || 'Send (Enter)'"
+        :aria-label="blockedReason || 'Send'"
       >
         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.25" d="M12 19V5m0 0l-6 6m6-6l6 6" />

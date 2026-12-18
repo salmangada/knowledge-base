@@ -23,6 +23,7 @@ const (
 	maxQueryLen = 2000
 	maxKBs      = 10
 	listLimit   = 50
+	maxModelLen = 100 // llm_model is VARCHAR(100)
 )
 
 // CreateInput is the body of a create request.
@@ -154,6 +155,9 @@ func (s *Service) Create(ctx context.Context, userID string, in CreateInput) (*m
 	}
 
 	model := strings.TrimSpace(in.Model)
+	if utf8.RuneCountInString(model) > maxModelLen {
+		return nil, &ValidationError{Msg: fmt.Sprintf("Model name must be at most %d characters", maxModelLen)}
+	}
 	if model == "" {
 		if prefs, ok := llm.PreferencesFromContext(ctx); ok {
 			model = prefs.Models[string(provider)]

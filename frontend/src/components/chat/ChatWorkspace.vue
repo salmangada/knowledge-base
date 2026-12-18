@@ -22,6 +22,7 @@ const props = defineProps<{
   blockedReason?: string
   provider: string
   model: string
+  personalOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -106,7 +107,9 @@ defineExpose({ focus: () => composer.value?.focus(), setDraft: (t: string) => (d
       @rename="(id, t) => emit('rename', id, t)"
       @delete="emit('delete', $event)"
       @close="sidebarOpen = false"
-    />
+    >
+      <template v-if="$slots['sidebar-top']" #top><slot name="sidebar-top" :close="() => (sidebarOpen = false)" /></template>
+    </SessionSidebar>
 
     <section class="flex-1 flex flex-col min-w-0 bg-gradient-to-b from-surface-secondary/60 to-white">
       <!-- Header -->
@@ -129,8 +132,12 @@ defineExpose({ focus: () => composer.value?.focus(), setDraft: (t: string) => (d
         </div>
       </header>
 
+      <div v-if="$slots.main" class="relative flex-1 min-h-0 overflow-y-auto scrollbar-thin">
+        <slot name="main" />
+      </div>
+
       <!-- Thread -->
-      <div ref="scroller" @scroll.passive="onScroll" class="relative flex-1 overflow-y-auto scrollbar-thin">
+      <div v-else ref="scroller" @scroll.passive="onScroll" class="relative flex-1 overflow-y-auto scrollbar-thin">
         <div class="max-w-3xl mx-auto px-4 sm:px-6 py-8 space-y-8">
           <div v-if="loading" class="flex flex-col items-center justify-center pt-24 gap-3">
             <BaseSpinner size="lg" />
@@ -153,7 +160,7 @@ defineExpose({ focus: () => composer.value?.focus(), setDraft: (t: string) => (d
       </div>
 
       <!-- Composer (in normal flow, so it never covers the thread) -->
-      <div class="relative shrink-0 px-4 sm:px-6 pb-4 pt-2">
+      <div v-if="!$slots.main" class="relative shrink-0 px-4 sm:px-6 pb-4 pt-2">
         <Transition name="pop">
           <button
             v-if="!stickToBottom && messages.length > 0"
@@ -176,6 +183,7 @@ defineExpose({ focus: () => composer.value?.focus(), setDraft: (t: string) => (d
             :blocked-reason="blockedReason"
             :provider="provider"
             :model="model"
+            :personal-only="personalOnly"
             @update:provider="emit('update:provider', $event)"
             @update:model="emit('update:model', $event)"
             @send="send()"

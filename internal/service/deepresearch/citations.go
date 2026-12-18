@@ -35,17 +35,20 @@ func FilterCitations(md string, valid func(id int) bool) string {
 
 func rewriteCitations(md string, valid func(id int) bool, remap bool) (out string, order []int) {
 	newID := map[int]int{}
-	var sb strings.Builder
+	buf := make([]byte, 0, len(md))
 	last := 0 // start of the plain text not yet flushed
 	for _, seg := range plainSegments(md) {
-		sb.WriteString(md[last:seg[0]]) // code, verbatim
+		buf = append(buf, md[last:seg[0]]...) // code, verbatim
 		last = seg[0]
 		text := md[seg[0]:seg[1]]
 		pos := 0
 		for _, m := range citeGroupRe.FindAllStringSubmatchIndex(text, -1) {
 			end := seg[0] + m[1]
-			if end < len(md) && (md[end] == '(' || md[end] == ':') {
-				continue // link or footnote definition
+			if end < len(md) && md[end] == '(' {
+				continue // link
+			}
+			if end < len(md) && md[end] == ':' && atLineStart(md, seg[0]+m[0]) {
+				continue // footnote or link reference definition
 			}
 			var kept []int
 			seen := map[int]bool{}
@@ -69,21 +72,46 @@ func rewriteCitations(md string, valid func(id int) bool, remap bool) (out strin
 				}
 				kept = append(kept, n)
 			}
-			sb.WriteString(text[pos:m[0]])
+			buf = append(buf, text[pos:m[0]]...)
 			if len(kept) > 0 {
 				parts := make([]string, len(kept))
 				for i, n := range kept {
 					parts[i] = strconv.Itoa(n)
 				}
-				sb.WriteString("[" + strings.Join(parts, ", ") + "]")
+				buf = append(buf, "["+strings.Join(parts, ", ")+"]"...)
+			} else if end >= len(md) || strings.IndexByte(".,;:!?)\r\n", md[end]) >= 0 {
+				// The group is gone: don't leave "ranking ." behind.
+				buf = trimTrailingBlanks(buf)
 			}
 			pos = m[1]
 		}
-		sb.WriteString(text[pos:])
+		buf = append(buf, text[pos:]...)
 		last = seg[1]
 	}
-	sb.WriteString(md[last:])
-	return sb.String(), order
+	buf = append(buf, md[last:]...)
+	return string(buf), order
+}
+
+// atLineStart reports whether only spaces or tabs precede i on its line.
+func atLineStart(md string, i int) bool {
+	for i > 0 {
+		i--
+		switch md[i] {
+		case '\n':
+			return true
+		case ' ', '\t':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func trimTrailingBlanks(b []byte) []byte {
+	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\t') {
+		b = b[:len(b)-1]
+	}
+	return b
 }
 
 // parseGroup expands the inside of a citation group into original IDs.
@@ -226,23 +254,41 @@ func blankLineAt(md string, i, to int) bool {
 }
 
 // ReferenceList renders the numbered reference section; sources must already be
-// in final citation order. Built in code, never by the model.
+// in final citation order. Built in code, never by the model. Titles are
+// escaped so they can't form citations or links; only http(s) URLs are linked.
 func ReferenceList(sources []*Source) string {
 	var sb strings.Builder
 	sb.WriteString("## References\n\n")
 	for i, s := range sources {
+		title := escapeMarkdown(s.Title)
 		if s.Kind == SourceWeb {
-			dom := ""
-			if u, err := url.Parse(s.URL); err == nil {
-				dom = strings.TrimPrefix(u.Hostname(), "www.")
+			u, err := url.Parse(strings.TrimSpace(s.URL))
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				fmt.Fprintf(&sb, "%d. %s\n", i+1, title)
+				continue
 			}
-			fmt.Fprintf(&sb, "%d. [%s](%s) — %s\n", i+1, s.Title, s.URL, dom)
+			dom := strings.TrimPrefix(u.Hostname(), "www.")
+			fmt.Fprintf(&sb, "%d. [%s](%s) — %s\n", i+1, title, linkDest(strings.TrimSpace(s.URL)), escapeMarkdown(dom))
 		} else {
-			fmt.Fprintf(&sb, "%d. %s — %s\n", i+1, s.Title, s.KBName)
+			fmt.Fprintf(&sb, "%d. %s — %s\n", i+1, title, escapeMarkdown(s.KBName))
 		}
 	}
 	return sb.String()
 }
+
+var (
+	mdEscaper   = strings.NewReplacer(`\`, `\\`, "[", `\[`, "]", `\]`, "*", `\*`, "_", `\_`, "`", "\\`", "<", `\<`, ">", `\>`)
+	destEscaper = strings.NewReplacer(" ", "%20", "(", "%28", ")", "%29", "<", "%3C", ">", "%3E")
+)
+
+// escapeMarkdown makes s inline-safe: one line, markdown punctuation escaped.
+func escapeMarkdown(s string) string {
+	return mdEscaper.Replace(strings.Join(strings.Fields(s), " "))
+}
+
+// linkDest percent-encodes the characters that would end a markdown link
+// destination early.
+func linkDest(u string) string { return destEscaper.Replace(u) }
 
 // CountWords counts whitespace-separated words.
 func CountWords(md string) int { return len(strings.Fields(md)) }

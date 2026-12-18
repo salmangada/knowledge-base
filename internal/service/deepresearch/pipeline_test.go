@@ -150,19 +150,98 @@ func TestPipeline_OnlyIssuedIDsSurvive(t *testing.T) {
 	}
 }
 
-func TestPipeline_MalformedNotesStillProducesReport(t *testing.T) {
+func TestPipeline_MalformedNotesSkipsWriter(t *testing.T) {
 	r := e2eReplies()
 	r["NOTES"] = []string{"I could not produce JSON, sorry."}
-	res, err := e2ePipeline().Run(context.Background(), e2eRequest(newFakeLLM(r), e2eWeb()), &recEmitter{})
+	l := newFakeLLM(r)
+	em := &recEmitter{}
+	_, err := e2ePipeline().Run(context.Background(), e2eRequest(l, e2eWeb()), em)
+	// No section has notes: the run fails instead of completing with placeholders.
+	if err == nil || err.Error() != msgNoEvidence {
+		t.Fatalf("err=%v", err)
+	}
+	// Each section retries its notes once, then has nothing to write from.
+	if got := l.callsFor("NOTES"); got != 4 {
+		t.Fatalf("notes calls=%d, want 4", got)
+	}
+	if l.callsFor("SECTION") != 0 || l.callsFor("ASSEMBLE") != 0 {
+		t.Fatalf("writer=%d assemble=%d", l.callsFor("SECTION"), l.callsFor("ASSEMBLE"))
+	}
+	em.mu.Lock()
+	defer em.mu.Unlock()
+	for _, e := range em.events {
+		if e.Type == EvSectionDone && !strings.Contains(e.Data.(sectionDoneEvent).Markdown, noSourcesText) {
+			t.Fatalf("section preview not a placeholder: %+v", e.Data)
+		}
+	}
+}
+
+func TestPipeline_OneSectionWithoutNotesStillCompletes(t *testing.T) {
+	r := e2eReplies()
+	// Alpha's notes are garbage (and stay so on retry); Beta's are fine.
+	r["NOTES ga"] = []string{"no json"}
+	l := newFakeLLM(r)
+	res, err := e2ePipeline().Run(context.Background(), e2eRequest(l, e2eWeb()), &recEmitter{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(res.Markdown, "could not be completed") || !strings.Contains(res.Markdown, "Alpha text") {
+	if !strings.Contains(res.Markdown, "## Alpha\n\n"+noSourcesText+"\n") || !strings.Contains(res.Markdown, "Beta text [") {
 		t.Fatalf("md=%s", res.Markdown)
 	}
-	// The writer was given no notes, so its citations must not survive.
-	if len(res.Sources) != 0 || citeRe.MatchString(res.Markdown) || strings.Contains(res.Markdown, "\n1. ") {
-		t.Fatalf("ungiven citations survived: %+v\n%s", res.Sources, res.Markdown)
+	if l.callsFor("ASSEMBLE") != 1 {
+		t.Fatalf("assemble calls=%d", l.callsFor("ASSEMBLE"))
+	}
+}
+
+func TestPipeline_FailedPlusEmptySectionsFailRun(t *testing.T) {
+	r := e2eReplies()
+	r["NOTES ga"] = []string{"no json"}
+	delete(r, "SECTION Vaccines | Beta") // Beta's writer errors
+	l := newFakeLLM(r)
+	_, err := e2ePipeline().Run(context.Background(), e2eRequest(l, e2eWeb()), &recEmitter{})
+	if err == nil || err.Error() != msgNoEvidence || l.callsFor("ASSEMBLE") != 0 {
+		t.Fatalf("err=%v assemble=%d", err, l.callsFor("ASSEMBLE"))
+	}
+}
+
+func TestPipeline_SearchOutageFailsRun(t *testing.T) {
+	web := &fakeWeb{err: errors.New(`Get "https://api.example/search?api_key=SECRET": dial tcp: refused`)}
+	l := newFakeLLM(e2eReplies())
+	_, err := e2ePipeline().Run(context.Background(), e2eRequest(l, web), &recEmitter{})
+	if err == nil || err.Error() != "Web search failed" {
+		t.Fatalf("err=%v", err)
+	}
+	if l.callsFor("ASSEMBLE") != 0 || l.callsFor("SECTION") != 0 {
+		t.Fatalf("wrote despite outage: assemble=%d section=%d", l.callsFor("ASSEMBLE"), l.callsFor("SECTION"))
+	}
+}
+
+func TestPipeline_KBOutageInKBModeFailsRun(t *testing.T) {
+	p := e2ePipeline()
+	p.KB = &fakeKB{err: errors.New("qdrant down")}
+	req := e2eRequest(newFakeLLM(e2eReplies()), nil)
+	req.SourcesMode, req.KBIDs = "kb", []string{"k1"}
+	_, err := p.Run(context.Background(), req, &recEmitter{})
+	if err == nil || err.Error() != "Knowledge base search failed" {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPipeline_WebOutageWithWorkingKBCompletes(t *testing.T) {
+	p := e2ePipeline()
+	p.KB = &fakeKB{hits: []KBHit{{ChunkID: "c1", DocumentID: "d1", KBID: "k1", DocumentTitle: "Doc", KBName: "KB", Content: "kb evidence"}}}
+	req := e2eRequest(newFakeLLM(e2eReplies()), &fakeWeb{err: errors.New("down")})
+	req.SourcesMode, req.KBIDs = "both", []string{"k1"}
+	if _, err := p.Run(context.Background(), req, &recEmitter{}); err != nil {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPipeline_EmptySearchResultsAreNotAnOutage(t *testing.T) {
+	_, err := e2ePipeline().Run(context.Background(), e2eRequest(newFakeLLM(e2eReplies()), &fakeWeb{results: map[string][]websearch.Result{}}), &recEmitter{})
+	// Searches worked but found nothing: not "Web search failed", but no report either.
+	if err == nil || err.Error() != msgNoEvidence {
+		t.Fatalf("err=%v", err)
 	}
 }
 
@@ -250,6 +329,7 @@ func TestPipeline_BudgetCapMarksCapped(t *testing.T) {
 	}}
 	r := e2eReplies()
 	r["PLAN"] = []string{`{"title":"T","sections":[{"heading":"Alpha","goal":"ga","queries":["q0"]},{"heading":"Beta","goal":"gb","queries":["q1"]}]}`}
+	r["SECTION T | Alpha"] = []string{"Alpha text [1]."} // so one section has notes and text
 	p := e2ePipeline()
 	p.Limits.MaxLLMCalls = 3
 	req := e2eRequest(newFakeLLM(r), web)
@@ -261,7 +341,7 @@ func TestPipeline_BudgetCapMarksCapped(t *testing.T) {
 	if !res.Stats.Capped || res.Stats.LLMCalls != 3 {
 		t.Fatalf("stats=%+v", res.Stats)
 	}
-	if !strings.Contains(res.Markdown, "## Alpha") {
+	if !strings.Contains(res.Markdown, "## Alpha\n\nAlpha text [1].") {
 		t.Fatalf("md=%s", res.Markdown)
 	}
 }

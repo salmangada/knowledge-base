@@ -20,6 +20,14 @@ func TestIsBlockedIP(t *testing.T) {
 		{"192.168.1.1", true}, {"169.254.169.254", true}, {"0.0.0.0", true},
 		{"224.0.0.1", true}, {"::1", true}, {"fc00::1", true}, {"fe80::1", true},
 		{"8.8.8.8", false}, {"1.1.1.1", false}, {"2606:4700:4700::1111", false},
+		// Explicit deny-list ranges.
+		{"100.64.0.1", true}, {"100.127.255.254", true}, {"100.128.0.1", false},
+		{"0.1.2.3", true}, {"192.0.0.8", true}, {"192.0.1.1", false},
+		{"198.18.0.1", true}, {"198.19.255.1", true}, {"198.20.0.1", false},
+		{"240.0.0.1", true}, {"255.255.255.255", true},
+		{"64:ff9b::a00:1", true}, {"64:ff9b::808:808", true},
+		{"::ffff:127.0.0.1", true}, {"::ffff:100.64.0.1", true}, {"::ffff:8.8.8.8", false},
+		{"ff02::1", true}, {"::", true},
 	}
 	for _, c := range cases {
 		if got := IsBlockedIP(net.ParseIP(c.ip)); got != c.blocked {

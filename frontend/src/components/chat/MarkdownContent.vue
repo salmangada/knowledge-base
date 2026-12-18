@@ -6,6 +6,8 @@ const props = defineProps<{
   content: string
   sourceCount?: number
   streaming?: boolean
+  /** Show images as links (untrusted model output that may embed tracking URLs). */
+  noImages?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -13,7 +15,7 @@ const emit = defineEmits<{
   'cite-hover': [n: number | null, el: HTMLElement | null]
 }>()
 
-const html = computed(() => renderMarkdown(props.content, props.sourceCount ?? 0))
+const html = computed(() => renderMarkdown(props.content, props.sourceCount ?? 0, { noImages: props.noImages }))
 
 async function onClick(e: MouseEvent) {
   const target = e.target as HTMLElement

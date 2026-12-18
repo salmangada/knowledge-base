@@ -36,12 +36,12 @@ func (s *SearXNG) Search(ctx context.Context, query string, o Options) ([]Result
 
 	req, err := http.NewRequestWithContext(ctx, "GET", s.baseURL+"/search?"+params.Encode(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("searxng request: %w", err)
+		return nil, fmt.Errorf("searxng request: %w", transportErr(err))
 	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("searxng call: %w", err)
+		return nil, fmt.Errorf("searxng call: %w", transportErr(err))
 	}
 	defer resp.Body.Close()
 

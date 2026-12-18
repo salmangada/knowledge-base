@@ -45,6 +45,12 @@ services:
       - JWT_SECRET=${JWT_SECRET:-change-me-in-production}
       - UPLOAD_DIR=/app/uploads
       - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      # Web search for research and deep research (configure at least one)
+      - RESEARCH_SEARCH_PROVIDER=${RESEARCH_SEARCH_PROVIDER:-tavily}
+      - TAVILY_API_KEY=${TAVILY_API_KEY:-}
+      - SERPAPI_KEY=${SERPAPI_KEY:-}
+      - BRAVE_API_KEY=${BRAVE_API_KEY:-}
+      - SEARXNG_URL=${SEARXNG_URL:-}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s

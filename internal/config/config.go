@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"time"
@@ -50,6 +51,53 @@ type DeepResearchConfig struct {
 	MaxConcurrentSections int                           `mapstructure:"max_concurrent_sections"`
 	MaxConcurrentFetches  int                           `mapstructure:"max_concurrent_fetches"`
 	OllamaNumCtx          int                           `mapstructure:"ollama_num_ctx"`
+}
+
+// Warnings lists deep research settings that look wrong (missing presets,
+// zero counts or limits). Startup logs them; they are not fatal.
+func (d DeepResearchConfig) Warnings() []string {
+	var out []string
+	if len(d.Presets) == 0 {
+		out = append(out, "deep_research.presets is empty: every deep research request will be rejected")
+	}
+	for _, name := range []string{"quick", "standard", "deep"} {
+		p, ok := d.Presets[name]
+		if !ok {
+			if len(d.Presets) > 0 {
+				out = append(out, fmt.Sprintf("deep_research.presets.%s is missing", name))
+			}
+			continue
+		}
+		for _, f := range []struct {
+			key string
+			v   int
+		}{
+			{"sections", p.Sections}, {"queries_per_section", p.QueriesPerSection},
+			{"web_results_per_query", p.WebResultsPerQuery}, {"kb_results_per_query", p.KBResultsPerQuery},
+			{"passages_per_section", p.PassagesPerSection}, {"words_per_section", p.WordsPerSection},
+		} {
+			if f.v <= 0 {
+				out = append(out, fmt.Sprintf("deep_research.presets.%s.%s is %d", name, f.key, f.v))
+			}
+		}
+	}
+	for _, f := range []struct {
+		key string
+		v   int
+	}{
+		{"max_concurrent_runs", d.MaxConcurrentRuns}, {"max_llm_calls", d.MaxLLMCalls},
+		{"max_web_searches", d.MaxWebSearches}, {"max_kb_searches", d.MaxKBSearches},
+		{"max_pages", d.MaxPages}, {"max_concurrent_sections", d.MaxConcurrentSections},
+		{"max_concurrent_fetches", d.MaxConcurrentFetches},
+	} {
+		if f.v <= 0 {
+			out = append(out, fmt.Sprintf("deep_research.%s is %d", f.key, f.v))
+		}
+	}
+	if d.RunTimeout <= 0 {
+		out = append(out, "deep_research.run_timeout is not set (the 15m default is used)")
+	}
+	return out
 }
 
 type ServerConfig struct {

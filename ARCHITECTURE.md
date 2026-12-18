@@ -15,10 +15,11 @@ Knowledge Base system, accurate to the current implementation.
 8. [Reciprocal Rank Fusion (RRF)](#reciprocal-rank-fusion-rrf)
 9. [Re-ranking](#re-ranking)
 10. [Chat Pipeline](#chat-pipeline)
-11. [Model Settings](#model-settings)
-12. [Evaluation Harness](#evaluation-harness)
-13. [Configuration Reference](#configuration-reference)
-14. [Key Fixes & Upgrades](#key-fixes--upgrades)
+11. [Deep Research](#deep-research)
+12. [Model Settings](#model-settings)
+13. [Evaluation Harness](#evaluation-harness)
+14. [Configuration Reference](#configuration-reference)
+15. [Key Fixes & Upgrades](#key-fixes--upgrades)
 
 ---
 
@@ -498,6 +499,70 @@ the research endpoint also serves signed-out users.
    suffix/prefix), capped at 850 chars.
 2. Merge adjacent chunks from the same document when their indexes are
    consecutive.
+
+---
+
+## Deep Research
+
+`internal/service/deepresearch` produces a long, cited Markdown report from a
+question, using the web, the user's knowledge bases, or both. It is a background
+job, not a chat turn: `POST /api/v1/research/reports` returns `202` and the
+browser watches the run over SSE. Presets (`quick`, `standard`, `deep`) and the
+hard per-run caps live under `deep_research:` in `config/config.yaml`.
+
+```
+ question, KBs, engine, preset
+        ▼
+   Scout ──▶ Plan            outline JSON: title, sections, queries
+                │  one worker per section, at most 3 at once
+     ┌──────────┼──────────┐
+     ▼          ▼          ▼
+  Section 1  Section 2  Section n
+   gather     gather     gather    search web + KB, read pages, rank passages
+   notes      notes      notes     atomic claims that cite source ids
+   gap?       gap?       gap?      at most one extra round (not in quick)
+   write      write      write     markdown with inline [n] citations
+     └──────────┼──────────┘
+                ▼
+            Assemble             intro + conclusion (streamed), citations
+                ▼                renumbered, reference list built in code
+        saved report (Markdown)
+```
+
+- **Citations.** The model only ever cites source ids it was given. Citations
+  are renumbered in order of appearance and the reference list is built in
+  code, so the model cannot invent a source.
+- **Page reading.** Web pages are read through an SSRF-guarded fetcher
+  (private, loopback, link-local, CGNAT, NAT64 and other special-purpose
+  ranges are blocked at dial time, 10 s timeout, 2 MB cap, at most 3
+  redirects). At most 60k characters of each source are split into passages,
+  and BM25 picks at most 150 of them for the cross-encoder. If the search provider already returns full page
+  text (Tavily `raw_content`), that is used instead of fetching. Both count
+  toward `pages_read`; only fetches count against `max_pages`.
+- **Who pays.** Deep research runs only on the user's **own** model key (a key
+  saved in Settings, or their own Ollama URL). It never falls back to the
+  server's keys, unlike chat: `POST /reports` answers `400` "Deep research uses
+  your own API key. Add one in Settings." when none resolves, and the runner
+  resolves the client once at start. Web search is the exception: it uses the
+  server's search keys (`TAVILY_API_KEY`, `BRAVE_API_KEY`, `SEARXNG_URL`, ...),
+  capped by `max_web_searches`. KB-only runs make no paid search calls.
+- **Limits.** One active run per user, `max_concurrent_runs` (2) server-wide,
+  `run_timeout` 15m ("Took too long").
+- **Single instance.** The runner keeps live runs and their SSE subscribers in
+  process memory, and enforces the per-user and server-wide limits with
+  in-process state. Run one app instance. Scaling out needs a shared lock and
+  event fan-out first. On startup, any report still `queued` or `running` is
+  marked `failed` with "Interrupted by a server restart"; runs are not resumed.
+  On a graceful shutdown (SIGINT/SIGTERM) active runs are cancelled first and
+  marked `failed` with "Interrupted by a server shutdown", with an `error`
+  event so open streams end.
+- **No evidence, no prose.** A section whose notes come back empty (after one
+  retry of unparseable notes JSON) is written as "Not enough sources were found
+  for this section." without calling the writer. If no section ends with
+  notes (each is that placeholder or failed), the run fails with "Couldn't
+  gather enough sources to write a report" and nothing is assembled. If every
+  search in a run failed, the run fails with "Web search failed" (or
+  "Knowledge base search failed") instead of completing.
 
 ---
 

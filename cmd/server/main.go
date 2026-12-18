@@ -162,6 +162,9 @@ func main() {
 	researchSvc := service.NewResearchService(registry, llmClients, cfg)
 	researchHandler := handler.NewResearchHandler(researchSvc, settingsSvc, registry)
 
+	for _, w := range cfg.DeepResearch.Warnings() {
+		log.Printf("Warning: deep research config: %s", w)
+	}
 	pipeline := &deepresearch.Pipeline{
 		KB:         deepresearch.NewKBSearcher(searchSvc, docRepo, kbRepo),
 		Ranker:     deepresearch.NewRanker(crossEncoder), // typed-nil is safe: falls back to BM25
@@ -218,6 +221,14 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	// End deep research runs first: each gets a terminal event, so open event
+	// streams close and srv.Shutdown isn't held up by them.
+	drCtx, drCancel := context.WithTimeout(ctx, 10*time.Second)
+	if err := drRunner.Shutdown(drCtx); err != nil {
+		log.Printf("Warning: deep research shutdown: %v", err)
+	}
+	drCancel()
 
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Fatalf("Server forced to shutdown: %v", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -609,5 +610,68 @@ func TestRunner_SubscribeUnknownIsClosed(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("channel not closed")
+	}
+}
+
+func TestRunner_InnerDeadlineGetsFriendlyMessage(t *testing.T) {
+	for _, inner := range []error{
+		context.DeadlineExceeded,
+		fmt.Errorf("openai chat: %w", context.DeadlineExceeded),
+		errors.New(`Post "https://api.x/v1": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`),
+	} {
+		p := &fakePipe{fn: func(context.Context, Request, Emitter) (*Result, error) { return nil, inner }}
+		r, repo := newTestRunner(p, config.DeepResearchConfig{})
+		_ = r.Start(context.Background(), rep("a", "u1"), Request{})
+		waitFor(t, "run to finish", func() bool { _, ok := r.Active("u1"); return !ok })
+		repo.mu.Lock()
+		st, msg := repo.status["a"], repo.errMsg["a"]
+		repo.mu.Unlock()
+		if st != "failed" || msg != "A request to the AI provider timed out" {
+			t.Fatalf("inner=%v: status=%s msg=%q", inner, st, msg)
+		}
+	}
+}
+
+func TestRunner_ShutdownFailsActiveRuns(t *testing.T) {
+	running := make(chan struct{})
+	p := &fakePipe{fn: func(ctx context.Context, req Request, _ Emitter) (*Result, error) {
+		if req.Query == "a" {
+			close(running)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	r, repo := newTestRunner(p, config.DeepResearchConfig{MaxConcurrentRuns: 1})
+	_ = r.Start(context.Background(), rep("a", "u1"), Request{Query: "a"})
+	<-running
+	_ = r.Start(context.Background(), rep("b", "u2"), Request{Query: "b"}) // queued behind a
+	chA, cancelA, _ := r.Subscribe("a")
+	defer cancelA()
+	chB, cancelB, _ := r.Subscribe("b")
+	defer cancelB()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id, ch := range map[string]<-chan Event{"a": chA, "b": chB} {
+		waitClosed(t, ch) // Shutdown returned, so the streams have ended
+		repo.mu.Lock()
+		st, msg := repo.status[id], repo.errMsg[id]
+		evs := repo.events[id]
+		repo.mu.Unlock()
+		if st != "failed" || msg != "Interrupted by a server shutdown" {
+			t.Fatalf("%s: status=%s msg=%q", id, st, msg)
+		}
+		if last := evs[len(evs)-1]; last.Type != EvError {
+			t.Fatalf("%s: last persisted event = %s", id, last.Type)
+		}
+	}
+	if _, ok := r.Active("u1"); ok {
+		t.Fatal("run still active after Shutdown")
+	}
+	if err := r.Start(context.Background(), rep("c", "u3"), Request{}); err == nil {
+		t.Fatal("Start after Shutdown should fail")
 	}
 }

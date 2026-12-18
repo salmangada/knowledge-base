@@ -2,6 +2,7 @@ package deepresearch
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -17,6 +18,13 @@ const (
 	passageSize    = 800
 	passageOverlap = 100
 	noSourcesText  = "Not enough sources were found for this section."
+	// maxSourceChars caps the text of one source that is split into passages.
+	maxSourceChars = 60000
+	// maxRankCandidates caps the passages sent to the Ranker (cross-encoder);
+	// BM25 picks them when there are more.
+	maxRankCandidates = 150
+	// maxNotes matches the cap the dr_notes prompt asks for.
+	maxNotes = 30
 )
 
 type sectionEvent struct {
@@ -113,6 +121,7 @@ func (p *Pipeline) gather(ctx context.Context, st *runState, idx int, goal strin
 		}
 		if useWeb && st.budget.Take(ResWebSearch) {
 			res, err := req.Web.Search(ctx, q, websearch.Options{MaxResults: preset.WebResultsPerQuery, IncludeRawContent: true})
+			st.searchDone(ctx, false, err)
 			if err == nil {
 				for _, r := range res {
 					if strings.TrimSpace(r.URL) == "" {
@@ -122,13 +131,14 @@ func (p *Pipeline) gather(ctx context.Context, st *runState, idx int, goal strin
 					if strings.TrimSpace(title) == "" {
 						title = r.URL
 					}
-					src := Source{Kind: SourceWeb, Title: title, URL: r.URL, Snippet: r.Content, Section: idx}
+					src := Source{Kind: SourceWeb, Title: title, URL: r.URL, Snippet: cleanSnippet(r.Content, 300), Section: idx}
 					add(src, func() func() string { return p.webLoader(ctx, st, r, pages, &fetches) }, false)
 				}
 			}
 		}
 		if useKB && st.budget.Take(ResKBSearch) {
 			hits, err := p.KB.Search(ctx, q, req.KBIDs, preset.KBResultsPerQuery)
+			st.searchDone(ctx, true, err)
 			if err == nil {
 				for _, h := range hits {
 					content := h.Content
@@ -142,7 +152,9 @@ func (p *Pipeline) gather(ctx context.Context, st *runState, idx int, goal strin
 		}
 	}
 
-	if fetches > 0 {
+	if fetches == 1 {
+		p.emitSection(ctx, st, idx, StReading, "Reading 1 page")
+	} else if fetches > 1 {
 		p.emitSection(ctx, st, idx, StReading, fmt.Sprintf("Reading %d pages", fetches))
 	}
 	texts := make([]string, len(items))
@@ -151,7 +163,7 @@ func (p *Pipeline) gather(ctx context.Context, st *runState, idx int, goal strin
 		wg.Add(1)
 		go func(i int, it gathered) {
 			defer wg.Done()
-			texts[i] = st.sources.EnsureText(it.id, it.load)
+			texts[i] = st.sources.EnsureText(it.id, func() string { return clipText(it.load(), maxSourceChars) })
 		}(i, it)
 	}
 	wg.Wait()
@@ -183,7 +195,10 @@ func (p *Pipeline) webLoader(ctx context.Context, st *runState, r websearch.Resu
 	snippet := r.Content
 	if strings.TrimSpace(r.RawContent) != "" {
 		raw := r.RawContent
-		return func() string { return raw }
+		return func() string {
+			st.budget.RecordPageRead()
+			return raw
+		}
 	}
 	if p.Fetcher == nil || *pages <= 0 || !st.budget.Take(ResPage) {
 		return func() string { return snippet }
@@ -202,47 +217,110 @@ func (p *Pipeline) webLoader(ctx context.Context, st *runState, r websearch.Resu
 		if err != nil || pg == nil || strings.TrimSpace(pg.Text) == "" {
 			return snippet
 		}
+		st.budget.RecordPageRead()
 		return pg.Text
 	}
 }
 
 // rank orders passages by relevance to goal and keeps the top keep (all when
-// keep <= 0). It uses the Ranker, falling back to BM25.
+// keep <= 0). It uses the Ranker, falling back to BM25. Only the best
+// maxRankCandidates passages by BM25 are sent to the Ranker.
 func (p *Pipeline) rank(ctx context.Context, goal string, passages []Passage, keep int) []Passage {
 	if len(passages) == 0 {
 		return nil
 	}
-	texts := make([]string, len(passages))
-	for i, ps := range passages {
-		texts[i] = ps.Text
-	}
+	texts := passageTexts(passages)
 	var scores []float64
 	if p.Ranker != nil {
+		if len(passages) > maxRankCandidates {
+			passages = sortByScore(passages, BM25Scores(goal, texts))[:maxRankCandidates]
+			texts = passageTexts(passages)
+		}
 		scores = p.Ranker.Score(ctx, goal, texts)
 	}
 	if len(scores) != len(texts) {
 		scores = BM25Scores(goal, texts)
 	}
-	for i := range passages {
-		passages[i].Score = scores[i]
-	}
-	sort.SliceStable(passages, func(a, b int) bool { return passages[a].Score > passages[b].Score })
+	passages = sortByScore(passages, scores)
 	if keep > 0 && len(passages) > keep {
 		passages = passages[:keep]
 	}
 	return passages
 }
 
+func passageTexts(passages []Passage) []string {
+	texts := make([]string, len(passages))
+	for i, ps := range passages {
+		texts[i] = ps.Text
+	}
+	return texts
+}
+
+// sortByScore sets each passage's score and sorts by it, best first.
+func sortByScore(passages []Passage, scores []float64) []Passage {
+	for i := range passages {
+		passages[i].Score = scores[i]
+	}
+	sort.SliceStable(passages, func(a, b int) bool { return passages[a].Score > passages[b].Score })
+	return passages
+}
+
+// clipText keeps at most n runes of s.
+func clipText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	i := 0
+	for pos := range s {
+		if i == n {
+			return s[:pos]
+		}
+		i++
+	}
+	return s
+}
+
 // parseNotes decodes the notes JSON, keeps only source IDs in allowed, drops
-// notes left with none and dedupes identical claims. Garbage yields nil.
-func parseNotes(raw string, allowed map[int]bool) []Note {
+// notes left with none and dedupes identical claims. When the JSON is broken
+// (e.g. cut off at the token limit) the complete note objects before the break
+// are kept; an error means nothing could be recovered.
+func parseNotes(raw string, allowed map[int]bool) ([]Note, error) {
 	var v struct {
 		Notes []Note `json:"notes"`
 	}
 	if err := ExtractJSON(raw, &v); err != nil {
+		if v.Notes = salvageNotes(raw); len(v.Notes) == 0 {
+			return nil, err
+		}
+	}
+	return mergeNotes(nil, v.Notes, allowed), nil
+}
+
+// salvageNotes decodes the complete objects of a truncated "notes" array.
+func salvageNotes(raw string) []Note {
+	i := strings.Index(raw, `"notes"`)
+	if i < 0 {
 		return nil
 	}
-	return mergeNotes(nil, v.Notes, allowed)
+	j := strings.IndexByte(raw[i:], '[')
+	if j < 0 {
+		return nil
+	}
+	rest := raw[i+j+1:]
+	var out []Note
+	for {
+		rest = strings.TrimLeft(rest, " \t\r\n,")
+		if !strings.HasPrefix(rest, "{") {
+			return out
+		}
+		obj := balancedSpan(rest)
+		var n Note
+		if obj == "" || json.Unmarshal([]byte(obj), &n) != nil {
+			return out
+		}
+		out = append(out, n)
+		rest = rest[len(obj):]
+	}
 }
 
 // mergeNotes appends the valid, not-yet-seen notes of add to base. A nil
@@ -318,10 +396,14 @@ func (p *Pipeline) runSection(ctx context.Context, st *runState, idx int, outlin
 		p.emitSection(ctx, st, idx, StFailed, "")
 		return "", err
 	}
-	finish := func(body string) (string, error) {
+	finish := func(body string, noteCount int) (string, error) {
 		md := "## " + sec.Heading + "\n\n" + body + "\n"
 		st.em.Emit(ctx, EvSectionDone, sectionDoneEvent{Index: idx, Markdown: md})
-		p.emitSection(ctx, st, idx, StDone, "")
+		detail := fmt.Sprintf("%d notes", noteCount)
+		if noteCount == 1 {
+			detail = "1 note"
+		}
+		p.emitSection(ctx, st, idx, StDone, detail)
 		return md, nil
 	}
 
@@ -332,7 +414,7 @@ func (p *Pipeline) runSection(ctx context.Context, st *runState, idx int, outlin
 		return fail(err)
 	}
 	if len(passages) == 0 {
-		return finish(noSourcesText)
+		return finish(noSourcesText, 0)
 	}
 
 	p.emitSection(ctx, st, idx, StNoting, "")
@@ -380,6 +462,11 @@ func (p *Pipeline) runSection(ctx context.Context, st *runState, idx int, outlin
 		}
 	}
 
+	if len(notes) == 0 {
+		// Nothing to cite: never let the writer fill the section from memory.
+		return finish(noSourcesText, 0)
+	}
+
 	p.emitSection(ctx, st, idx, StWriting, "")
 	givenHere := map[int]bool{}
 	for _, n := range notes {
@@ -387,11 +474,6 @@ func (p *Pipeline) runSection(ctx context.Context, st *runState, idx int, outlin
 			givenHere[id] = true
 		}
 	}
-	st.mu.Lock()
-	for id := range givenHere {
-		st.given[id] = true
-	}
-	st.mu.Unlock()
 	out, err := p.chat(ctx, st, []llm.Message{{Role: "user", Content: fill(p.Prompts.DRSection, map[string]string{
 		"Title":   outline.Title,
 		"Outline": formatOutline(outline),
@@ -403,10 +485,20 @@ func (p *Pipeline) runSection(ctx context.Context, st *runState, idx int, outlin
 	if err != nil {
 		return fail(err)
 	}
-	return finish(FilterCitations(stripLeadingHeading(out), func(id int) bool { return givenHere[id] }))
+	body := FilterCitations(stripLeadingHeading(out), func(id int) bool { return givenHere[id] })
+	if strings.TrimSpace(body) == "" {
+		return finish(noSourcesText, len(notes))
+	}
+	st.mu.Lock()
+	for id := range givenHere {
+		st.given[id] = true
+	}
+	st.mu.Unlock()
+	return finish(body, len(notes))
 }
 
 // notes runs the notes call over passages and returns the validated notes.
+// A reply that is not usable JSON is retried once.
 func (p *Pipeline) notes(ctx context.Context, st *runState, goal string, passages []Passage) ([]Note, error) {
 	allowed := map[int]bool{}
 	blocks := make([]string, 0, len(passages))
@@ -418,14 +510,25 @@ func (p *Pipeline) notes(ctx context.Context, st *runState, goal string, passage
 		}
 		blocks = append(blocks, sourceBlock(ps.SourceID, title, ps.Text))
 	}
-	raw, err := p.chat(ctx, st, []llm.Message{{Role: "user", Content: fill(p.Prompts.DRNotes, map[string]string{
+	msgs := []llm.Message{{Role: "user", Content: fill(p.Prompts.DRNotes, map[string]string{
 		"Goal":     goal,
 		"Passages": strings.Join(blocks, "\n\n"),
-	})}}, maxTokensNotes)
-	if err != nil {
-		return nil, err
+	})}}
+	for attempt := 0; attempt < 2; attempt++ {
+		raw, err := p.chat(ctx, st, msgs, maxTokensNotes)
+		if err != nil {
+			return nil, err
+		}
+		notes, perr := parseNotes(raw, allowed)
+		if perr == nil {
+			return notes, nil
+		}
+		msgs = append(msgs,
+			llm.Message{Role: "assistant", Content: raw},
+			llm.Message{Role: "user", Content: fmt.Sprintf("Your previous reply was not valid JSON: %v. Reply with JSON only, at most %d notes.", perr, maxNotes)},
+		)
 	}
-	return parseNotes(raw, allowed), nil
+	return nil, nil
 }
 
 func (p *Pipeline) addNotes(ctx context.Context, st *runState, n int) {

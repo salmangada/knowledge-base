@@ -13,6 +13,12 @@ const routes = [
     component: () => import('../views/ResearchView.vue'),
   },
   {
+    path: '/research/reports/:id',
+    name: 'research-report',
+    component: () => import('../views/ResearchView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
     path: '/',
     name: 'documents',
     component: () => import('../views/DocumentsView.vue'),

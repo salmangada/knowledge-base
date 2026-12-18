@@ -3,6 +3,7 @@ package deepresearch
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,6 +260,20 @@ func TestCreate_ReturnsTimestamps(t *testing.T) {
 	}
 	if rep.CreatedAt.IsZero() || rep.UpdatedAt.IsZero() {
 		t.Fatal("zero timestamps")
+	}
+	f.cancelAndWait(t, "u1", rep.ID)
+}
+
+func TestCreate_ModelTooLong(t *testing.T) {
+	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom("", stubSearch{}))
+	_, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery, Model: strings.Repeat("m", 101)})
+	var ve *ValidationError
+	if !errors.As(err, &ve) || f.repo.count() != 0 {
+		t.Fatalf("err = %v rows=%d", err, f.repo.count())
+	}
+	rep, err := f.svc.Create(userCtx(), "u1", CreateInput{Query: goodQuery, Model: strings.Repeat("é", 100)})
+	if err != nil {
+		t.Fatalf("100 characters must be accepted: %v", err)
 	}
 	f.cancelAndWait(t, "u1", rep.ID)
 }

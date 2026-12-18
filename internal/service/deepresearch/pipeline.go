@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +64,50 @@ type runState struct {
 	// given is the set of source IDs any section writer was shown; only these
 	// may be cited. Guarded by mu.
 	given map[int]bool
+	// Search outcomes across the run (scout included). Guarded by mu.
+	searchOK, webFailed, kbFailed int
+}
+
+var urlRe = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://\S+`)
+
+// searchDone records one search call. Failures are logged with URLs removed
+// (a provider error may carry a request URL with an API key in it).
+func (st *runState) searchDone(ctx context.Context, kb bool, err error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	switch {
+	case err == nil:
+		st.searchOK++
+		return
+	case ctx.Err() != nil:
+		return // cancelled or timed out: not an outage
+	case kb:
+		st.kbFailed++
+	default:
+		st.webFailed++
+	}
+	kind := "web"
+	if kb {
+		kind = "knowledge base"
+	}
+	slog.Warn("deepresearch: search failed", "report", st.req.ReportID, "kind", kind,
+		"error", urlRe.ReplaceAllString(err.Error(), "[url]"))
+}
+
+// searchOutage returns an error when searches were attempted, all of them
+// failed and none succeeded: the run has no evidence and must not complete.
+func (st *runState) searchOutage() error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	switch {
+	case st.searchOK > 0:
+		return nil
+	case st.webFailed > 0:
+		return errors.New("Web search failed")
+	case st.kbFailed > 0:
+		return errors.New("Knowledge base search failed")
+	}
+	return nil
 }
 
 func newRunState(req Request, em Emitter, limits config.DeepResearchConfig) *runState {
@@ -80,9 +126,11 @@ func newRunState(req Request, em Emitter, limits config.DeepResearchConfig) *run
 	}
 }
 
+const msgNoEvidence = "Couldn't gather enough sources to write a report"
+
 const (
 	maxTokensPlan     = 1500
-	maxTokensNotes    = 2000
+	maxTokensNotes    = 4000
 	maxTokensGap      = 400
 	maxTokensSection  = 2500
 	maxTokensAssemble = 1500
@@ -129,15 +177,24 @@ func (p *Pipeline) Run(ctx context.Context, req Request, em Emitter) (*Result, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	failed := 0
+	if err := st.searchOutage(); err != nil {
+		return nil, err
+	}
+	failed, withNotes := 0, 0
 	for i := range mds {
 		if errs[i] != nil {
 			failed++
 			mds[i] = "## " + outline.Sections[i].Heading + "\n\nThis section could not be completed.\n"
+		} else if !strings.HasSuffix(mds[i], "\n\n"+noSourcesText+"\n") {
+			withNotes++
 		}
 	}
 	if n == 0 || failed == n {
 		return nil, errors.New("all sections failed")
+	}
+	if withNotes == 0 {
+		// Every section is a placeholder: there is no report to assemble.
+		return nil, errors.New(msgNoEvidence)
 	}
 
 	intro, conclusion := p.assemble(ctx, st, outline, mds)

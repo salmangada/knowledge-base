@@ -53,14 +53,14 @@ func (b *Brave) Search(ctx context.Context, query string, o Options) ([]Result, 
 
 	req, err := http.NewRequestWithContext(ctx, "GET", b.baseURL+"/res/v1/web/search?"+params.Encode(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("brave request: %w", err)
+		return nil, fmt.Errorf("brave request: %w", transportErr(err))
 	}
 	req.Header.Set("X-Subscription-Token", b.apiKey)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("brave call: %w", err)
+		return nil, fmt.Errorf("brave call: %w", transportErr(err))
 	}
 	defer resp.Body.Close()
 

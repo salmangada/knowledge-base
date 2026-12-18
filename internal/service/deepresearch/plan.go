@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -22,6 +23,7 @@ func (p *Pipeline) scout(ctx context.Context, st *runState) string {
 	req := st.req
 	if req.SourcesMode != "kb" && req.Web != nil && st.budget.Take(ResWebSearch) {
 		res, err := req.Web.Search(ctx, req.Query, websearch.Options{MaxResults: req.Preset.WebResultsPerQuery})
+		st.searchDone(ctx, false, err)
 		if err == nil {
 			for _, r := range res {
 				fmt.Fprintf(&b, "- %s: %s\n", neutralizeSourceTags(r.Title), neutralizeSourceTags(clip(r.Content, 300)))
@@ -30,6 +32,7 @@ func (p *Pipeline) scout(ctx context.Context, st *runState) string {
 	}
 	if req.SourcesMode != "web" && len(req.KBIDs) > 0 && p.KB != nil && st.budget.Take(ResKBSearch) {
 		hits, err := p.KB.Search(ctx, req.Query, req.KBIDs, scoutKBTopK)
+		st.searchDone(ctx, true, err)
 		if err == nil {
 			for _, h := range hits {
 				fmt.Fprintf(&b, "- %s: %s\n", neutralizeSourceTags(h.DocumentTitle), neutralizeSourceTags(clip(h.Content, 300)))
@@ -49,6 +52,37 @@ func clip(s string, n int) string {
 		return s
 	}
 	return string(r[:n]) + "..."
+}
+
+var (
+	reMDImage   = regexp.MustCompile(`!\[([^\]]*)\]\([^)]*\)`)
+	reMDLink    = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	reMDLineMk  = regexp.MustCompile(`(?m)^[ \t]*(?:>|[-*+]|\d+\.)[ \t]+`)
+	reMDHeading = regexp.MustCompile(`(^|\s)#{1,6}\s+`)
+	reMDUnder   = regexp.MustCompile(`(^|\W)_([^_\n]+)_(\W|$)`)
+	reMDBold    = regexp.MustCompile(`\*\*([^*\n]+?)\*\*`)
+	reMDEmph    = regexp.MustCompile(`\*([^*\s](?:[^*\n]*[^*\s])?)\*`)
+	mdStripper  = strings.NewReplacer("~~", "", "`", "", "¶", "")
+)
+
+// cleanSnippet turns raw page markdown into a short plain-text snippet: it
+// drops heading, list and quote markers, emphasis pairs, link syntax and "¶"
+// anchors, collapses whitespace, then clips to n characters. A lone "*" (e.g.
+// multiplication) is kept. When cleaning leaves nothing, the raw text is used.
+// It is for display only; passage text used for notes is never cleaned.
+func cleanSnippet(raw string, n int) string {
+	s := reMDImage.ReplaceAllString(raw, "$1")
+	s = reMDLink.ReplaceAllString(s, "$1")
+	s = reMDLineMk.ReplaceAllString(s, "")
+	s = reMDHeading.ReplaceAllString(s, "$1")
+	s = reMDUnder.ReplaceAllString(s, "$1$2$3")
+	s = reMDBold.ReplaceAllString(s, "$1")
+	s = reMDEmph.ReplaceAllString(s, "$1")
+	s = mdStripper.Replace(s)
+	if strings.TrimSpace(s) == "" {
+		return clip(raw, n)
+	}
+	return clip(s, n)
 }
 
 type planSection struct {

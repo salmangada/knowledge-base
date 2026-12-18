@@ -35,7 +35,7 @@ func TestRenumber_RangeExpanded(t *testing.T) {
 
 func TestRenumber_NormalisesSLabelsAndDropsUnknown(t *testing.T) {
 	out, order := Renumber("A [S12]. B [12, 99]. C [99].", func(id int) bool { return id == 12 })
-	if out != "A [1]. B [1]. C ." {
+	if out != "A [1]. B [1]. C." {
 		t.Fatalf("got %q", out)
 	}
 	if !reflect.DeepEqual(order, []int{12}) {
@@ -48,10 +48,46 @@ func TestRenumber_NormalisesSLabelsAndDropsUnknown(t *testing.T) {
 }
 
 func TestRenumber_IgnoresLinksAndFootnoteDefs(t *testing.T) {
-	in := "[1](http://x) and [2]: def and code `[3]`"
+	in := "[1](http://x) and code `[3]`\n[2]: def\n  [4]: indented def"
 	out, order := Renumber(in, all)
 	if out != in || len(order) != 0 {
 		t.Fatalf("got %q %v", out, order)
+	}
+}
+
+func TestRenumber_MidSentenceColonIsACitation(t *testing.T) {
+	out, order := Renumber("Shown in [7]: the data agrees.\n[7]: def", all)
+	if out != "Shown in [1]: the data agrees.\n[7]: def" || !reflect.DeepEqual(order, []int{7}) {
+		t.Fatalf("got %q %v", out, order)
+	}
+	got := FilterCitations("Shown in [7]: yes", func(int) bool { return false })
+	if got != "Shown in: yes" {
+		t.Fatalf("filter got %q", got)
+	}
+}
+
+func TestRewrite_DroppedGroupTakesDanglingSpace(t *testing.T) {
+	none := func(int) bool { return false }
+	cases := map[string]string{
+		"ranking [9].":          "ranking.",
+		"ranking [9] [8], then": "ranking, then",
+		"end [9]\nnext":         "end\nnext",
+		"end [9]":               "end",
+		"a [9]) b":              "a) b",
+		"keep [9] word":         "keep  word",
+		"`code ` [9].":          "`code `.",
+		"why [9]? because [9]!": "why? because!",
+	}
+	for in, want := range cases {
+		if got, _ := Renumber(in, none); got != want {
+			t.Errorf("Renumber(%q)=%q want %q", in, got, want)
+		}
+		if got := FilterCitations(in, none); got != want {
+			t.Errorf("FilterCitations(%q)=%q want %q", in, got, want)
+		}
+	}
+	if got := FilterCitations("x [1] [9].", func(id int) bool { return id == 1 }); got != "x [1]." {
+		t.Errorf("got %q", got)
 	}
 }
 
@@ -97,6 +133,26 @@ func TestReferenceList(t *testing.T) {
 	}
 }
 
+func TestReferenceList_EscapesTitlesAndURLs(t *testing.T) {
+	got := ReferenceList([]*Source{
+		{Kind: SourceWeb, Title: "Notes [5] *draft*", URL: "https://x.io/a b(c)"},
+		{Kind: SourceWeb, Title: "Evil", URL: "javascript:alert(1)"},
+		{Kind: SourceKB, Title: "KB [2]", KBName: "Team_[x]"},
+	})
+	for _, l := range []string{
+		`1. [Notes \[5\] \*draft\*](https://x.io/a%20b%28c%29) — x.io`,
+		"2. Evil\n",
+		`3. KB \[2\] — Team\_\[x\]`,
+	} {
+		if !strings.Contains(got, l) {
+			t.Fatalf("missing %q in %q", l, got)
+		}
+	}
+	if strings.Contains(got, "javascript") {
+		t.Fatalf("non-http URL emitted: %q", got)
+	}
+}
+
 func TestCountWords(t *testing.T) {
 	if CountWords("  a b\n c ") != 3 || CountWords("") != 0 {
 		t.Fatal("bad count")
@@ -122,7 +178,7 @@ func TestRenumber_InlineSpanAtLineStartIsNotFence(t *testing.T) {
 		t.Fatalf("got %q %v", out, order)
 	}
 	out, _ = Renumber(in, func(int) bool { return false })
-	if out != "```x``` inline\nSee .\n" {
+	if out != "```x``` inline\nSee.\n" {
 		t.Fatalf("got %q", out)
 	}
 }

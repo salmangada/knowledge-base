@@ -98,8 +98,12 @@ make setup            # first-time setup
 | `NEO4J_ENABLE`, `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | Optional graph |
 | `JWT_SECRET` | Auth token signing secret |
 | `TAVILY_API_KEY`, `SERPAPI_KEY`, `RESEARCH_SEARCH_PROVIDER` | Web research |
+| `BRAVE_API_KEY` | Brave Search engine for web research and deep research |
+| `SEARXNG_URL` | Self-hosted SearXNG engine (e.g. `http://searxng:8080`) |
 
 See `.env.example` for the full list.
+
+The `deep_research:` block in `config/config.yaml` sets the `quick` / `standard` / `deep` presets (sections, queries, pages and passages per section, gap queries, words per section), the hard per-run caps (`max_llm_calls`, `max_web_searches`, `max_kb_searches`, `max_pages`), concurrency limits and `run_timeout`; the `dr_*` entries under `prompts:` hold its prompts. Deep research always uses the user's own model key (add one in Settings) and assumes a single app instance. See `ARCHITECTURE.md`.
 
 ## API Overview
 

@@ -4,7 +4,9 @@ package websearch
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -30,4 +32,14 @@ type Provider interface {
 	ID() string
 	Name() string
 	Search(ctx context.Context, query string, o Options) ([]Result, error)
+}
+
+// transportErr strips the request URL from a client error: a *url.Error
+// prints the full URL, which may carry an API key in its query.
+func transportErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }

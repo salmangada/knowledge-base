@@ -6,7 +6,9 @@ import (
 	"errors"
 	"log/slog"
 	"runtime/debug"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/salman/knowledge-base/internal/config"
@@ -52,6 +54,8 @@ type run struct {
 	id, userID string
 	ctx        context.Context
 	cancel     context.CancelFunc
+	// shutdown is set when the run was cancelled by Runner.Shutdown.
+	shutdown atomic.Bool
 
 	emitMu sync.Mutex
 	seq    int
@@ -70,10 +74,15 @@ type Runner struct {
 
 	slowSubTimeout time.Duration
 
-	mu     sync.Mutex
-	runs   map[string]*run
-	byUser map[string]string
+	mu      sync.Mutex
+	runs    map[string]*run
+	byUser  map[string]string
+	closing bool           // set by Shutdown; no new runs start
+	wg      sync.WaitGroup // one per started run, done after finish
 }
+
+// ErrShuttingDown is returned by Start once Shutdown has begun.
+var ErrShuttingDown = errors.New("the server is shutting down")
 
 func NewRunner(repo repository.ResearchReportRepository, p runPipeline, cfg config.DeepResearchConfig) *Runner {
 	n := cfg.MaxConcurrentRuns
@@ -96,6 +105,10 @@ func NewRunner(repo repository.ResearchReportRepository, p runPipeline, cfg conf
 // does not stop the run.
 func (r *Runner) Start(ctx context.Context, rep *models.ResearchReport, req Request) error {
 	r.mu.Lock()
+	if r.closing {
+		r.mu.Unlock()
+		return ErrShuttingDown
+	}
 	if id, ok := r.byUser[rep.UserID]; ok {
 		r.mu.Unlock()
 		return &ErrUserBusy{ReportID: id}
@@ -104,6 +117,7 @@ func (r *Runner) Start(ctx context.Context, rep *models.ResearchReport, req Requ
 	ru := &run{id: rep.ID, userID: rep.UserID, ctx: rctx, cancel: cancel, subs: map[*subscriber]struct{}{}}
 	r.runs[rep.ID] = ru
 	r.byUser[rep.UserID] = rep.ID
+	r.wg.Add(1)
 	r.mu.Unlock()
 
 	go r.execute(ru, req)
@@ -118,11 +132,35 @@ type outcome struct {
 	timedOut bool
 }
 
-const msgUnexpected = "Research failed unexpectedly"
+const (
+	msgUnexpected      = "Research failed unexpectedly"
+	msgShutdown        = "Interrupted by a server shutdown"
+	msgProviderTimeout = "A request to the AI provider timed out"
+)
 
 func (r *Runner) execute(ru *run, req Request) {
+	defer r.wg.Done()
 	defer ru.cancel()
 	r.finish(ru, r.work(ru, req))
+}
+
+// failureMessage is the user-facing text for a failed run. A context error
+// from an inner call (the run itself is still alive) is a provider timeout,
+// not something to show raw.
+func failureMessage(err error) string {
+	if err == nil {
+		return msgUnexpected
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return msgProviderTimeout
+	}
+	s := err.Error()
+	for _, raw := range []string{"context deadline exceeded", "context canceled", "Client.Timeout exceeded"} {
+		if strings.Contains(s, raw) {
+			return msgProviderTimeout
+		}
+	}
+	return s
 }
 
 // work waits for a slot, runs the pipeline and recovers from panics. The
@@ -210,6 +248,8 @@ func (r *Runner) finish(ru *run, out outcome) {
 				"report_id": ru.id, "words": out.res.Stats.Words, "sources": len(out.res.Sources),
 			})
 		}
+	case ru.ctx.Err() != nil && ru.shutdown.Load():
+		r.fail(ctx, ru, msgShutdown)
 	case ru.ctx.Err() != nil: // cancelled via Cancel
 		if err := r.repo.SetStatus(ctx, ru.id, "cancelled", ""); err != nil {
 			slog.Error("deepresearch: set cancelled", "report", ru.id, "error", err)
@@ -218,11 +258,7 @@ func (r *Runner) finish(ru *run, out outcome) {
 	case out.timedOut:
 		r.fail(ctx, ru, "Took too long")
 	default:
-		msg := msgUnexpected
-		if out.err != nil {
-			msg = out.err.Error()
-		}
-		r.fail(ctx, ru, msg)
+		r.fail(ctx, ru, failureMessage(out.err))
 	}
 }
 
@@ -369,6 +405,31 @@ func (r *Runner) Cancel(reportID string) bool {
 	}
 	ru.cancel()
 	return true
+}
+
+// Shutdown stops accepting runs, cancels every active (queued or running) run
+// and marks it failed with a terminal event, so open event streams end. It
+// waits for the runs to finish or for ctx to end.
+func (r *Runner) Shutdown(ctx context.Context) error {
+	r.mu.Lock()
+	r.closing = true
+	for _, ru := range r.runs {
+		ru.shutdown.Store(true)
+		ru.cancel()
+	}
+	r.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Active returns the user's active report ID.

@@ -149,3 +149,25 @@ func TestProvider_Non200IsError(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestProviders_TransportErrorHidesSecrets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	base := srv.URL
+	srv.Close() // every call now fails at the transport layer
+	const key = "sekret-key-123"
+	providers := []Provider{
+		NewSerpAPI(key, base),
+		NewTavily(key, base),
+		NewBrave(key, base),
+		NewSearXNG(base + "/" + key),
+	}
+	for _, p := range providers {
+		_, err := p.Search(context.Background(), "go", Options{MaxResults: 3})
+		if err == nil {
+			t.Fatalf("%s: expected an error", p.ID())
+		}
+		if strings.Contains(err.Error(), key) || strings.Contains(err.Error(), base) {
+			t.Errorf("%s: error leaks the request URL: %v", p.ID(), err)
+		}
+	}
+}

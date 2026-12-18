@@ -122,6 +122,7 @@ function askDelete(id: string) {
     </div>
 
     <div class="flex-1 overflow-y-auto scrollbar-thin px-2 pb-3">
+      <slot name="top" />
       <div v-if="sessions.length === 0" class="px-3 py-8 text-center text-xs text-gray-400">
         No conversations yet
       </div>

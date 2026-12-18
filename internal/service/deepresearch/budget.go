@@ -21,6 +21,7 @@ type Budget struct {
 	caps   [4]int
 	used   [4]int
 	capped bool
+	pages  int // pages whose full text was obtained (raw content or fetch)
 }
 
 func NewBudget(cfg config.DeepResearchConfig) *Budget {
@@ -51,8 +52,17 @@ func (b *Budget) Snapshot() Stats {
 	return Stats{
 		WebSearches: b.used[ResWebSearch],
 		KBSearches:  b.used[ResKBSearch],
-		PagesRead:   b.used[ResPage],
+		PagesRead:   b.pages,
 		LLMCalls:    b.used[ResLLM],
 		Capped:      b.capped,
 	}
+}
+
+// RecordPageRead counts one web source whose full text came from the search
+// provider's raw content or a successful fetch. It does not touch the ResPage
+// cap, which still limits fetch attempts only.
+func (b *Budget) RecordPageRead() {
+	b.mu.Lock()
+	b.pages++
+	b.mu.Unlock()
 }
