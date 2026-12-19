@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"github.com/salman/knowledge-base/internal/trace"
 	"log"
 	"regexp"
 	"sort"
@@ -52,7 +53,7 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 		topK = s.config.Conversation.EmbeddingTopK
 	}
 
-	log.Printf("HybridSearch: query=%q, kbIDs=%v, topK=%d", query, kbIDs, topK)
+	trace.Logf(ctx, "HybridSearch: query=%q, kbIDs=%v, topK=%d", query, kbIDs, topK)
 
 	// Step 1: Embed the query
 	queryVector, err := s.embedding.Embed(ctx, query)
@@ -68,12 +69,12 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 
 	dimension := s.embedding.Dimension()
 	threshold := s.config.Conversation.VectorThreshold
-	log.Printf("HybridSearch: dimension=%d, threshold=%f", dimension, threshold)
+	trace.Logf(ctx, "HybridSearch: dimension=%d, threshold=%f", dimension, threshold)
 
 	// Step 1.5: Resolve candidate document IDs (for resume-type KBs)
 	candidateDocIDs := s.resolveCandidateDocIDs(ctx, query, kbIDs)
 	if len(candidateDocIDs) > 0 {
-		log.Printf("HybridSearch: resolved candidate doc IDs: %v", candidateDocIDs)
+		trace.Logf(ctx, "HybridSearch: resolved candidate doc IDs: %v", candidateDocIDs)
 	}
 
 	// Step 2: Search Qdrant (vector) + PostgreSQL (keyword) + Neo4j (graph) in parallel
@@ -89,10 +90,10 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 				results, err = s.qdrant.Search(ctx, dimension, queryVector, topK, threshold, kb)
 			}
 			if err != nil {
-				log.Printf("Qdrant search error for KB %s: %v", kb, err)
+				trace.Logf(ctx, "Qdrant search error for KB %s: %v", kb, err)
 				return
 			}
-			log.Printf("Qdrant returned %d results for KB %s", len(results), kb)
+			trace.Logf(ctx, "Qdrant returned %d results for KB %s", len(results), kb)
 			mu.Lock()
 			vectorResults = append(vectorResults, results...)
 			mu.Unlock()
@@ -106,7 +107,7 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 			defer wg.Done()
 			keywordResults = s.keywordSearch(ctx, query, kbIDs, topK)
 			if len(keywordResults) > 0 {
-				log.Printf("Keyword search returned %d results", len(keywordResults))
+				trace.Logf(ctx, "Keyword search returned %d results", len(keywordResults))
 			}
 		}()
 	}
@@ -124,10 +125,10 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 
 	// Step 5: Query expansion if vector recall is low
 	if s.config.Conversation.EnableQueryExpansion && QueryExpansionAllowed(ctx) && len(vectorResults) < max(1, topK/2) {
-		log.Printf("Low recall (%d < %d), expanding query", len(vectorResults), topK/2)
+		trace.Logf(ctx, "Low recall (%d < %d), expanding query", len(vectorResults), topK/2)
 		expansionResults := s.expandAndSearch(ctx, query, kbIDs, topK, dimension, threshold)
 		if len(expansionResults) > 0 {
-			log.Printf("Query expansion added %d results", len(expansionResults))
+			trace.Logf(ctx, "Query expansion added %d results", len(expansionResults))
 			vectorResults = append(vectorResults, expansionResults...)
 		}
 	}
@@ -193,7 +194,7 @@ func fuseRRF(sources ...[]*vectorstore.SearchResult) []*vectorstore.SearchResult
 func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs []string, topK int) []*vectorstore.SearchResult {
 	ftResults, err := s.chunkRepo.FullTextSearch(ctx, query, kbIDs, topK)
 	if err != nil {
-		log.Printf("Keyword search error: %v", err)
+		trace.Logf(ctx, "Keyword search error: %v", err)
 		return nil
 	}
 	if len(ftResults) == 0 {
@@ -298,7 +299,7 @@ func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs
 			// Embed the expanded query
 			vec, err := s.embedding.Embed(ctx, q)
 			if err != nil {
-				log.Printf("Expansion embed error for %q: %v", q, err)
+				trace.Logf(ctx, "Expansion embed error for %q: %v", q, err)
 				return
 			}
 
@@ -306,7 +307,7 @@ func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs
 			for _, kbID := range kbIDs {
 				results, err := s.qdrant.Search(ctx, dimension, vec, topK, relaxedThreshold, kbID)
 				if err != nil {
-					log.Printf("Expansion search error for KB %s: %v", kbID, err)
+					trace.Logf(ctx, "Expansion search error for KB %s: %v", kbID, err)
 					continue
 				}
 				if len(results) > 0 {
@@ -336,7 +337,7 @@ func (s *SearchService) searchGraph(ctx context.Context, query string, kbIDs []s
 	for _, kbID := range kbIDs {
 		entities, err := s.neo4j.SearchEntities(ctx, kbID, words, 10)
 		if err != nil {
-			log.Printf("Neo4j search error for KB %s: %v", kbID, err)
+			trace.Logf(ctx, "Neo4j search error for KB %s: %v", kbID, err)
 			continue
 		}
 

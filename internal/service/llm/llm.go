@@ -91,12 +91,12 @@ var DefaultFallbackOrder = []Provider{ProviderOpenAI, ProviderClaude, ProviderDe
 func Resolve(clients map[Provider]Client, provider string) Client {
 	if provider != "" {
 		if client, ok := clients[Provider(provider)]; ok {
-			return client
+			return Traced(client)
 		}
 	}
 	for _, p := range DefaultFallbackOrder {
 		if client, ok := clients[p]; ok {
-			return client
+			return Traced(client)
 		}
 	}
 	return nil
@@ -110,11 +110,11 @@ func ResolveContext(ctx context.Context, base map[Provider]Client, provider stri
 	if provider != "" {
 		if overrides != nil {
 			if client, ok := overrides[Provider(provider)]; ok {
-				return client
+				return Traced(client)
 			}
 		}
 		if client, ok := base[Provider(provider)]; ok {
-			return client
+			return Traced(client)
 		}
 		return nil
 	}
@@ -122,11 +122,11 @@ func ResolveContext(ctx context.Context, base map[Provider]Client, provider stri
 	for _, p := range DefaultFallbackOrder {
 		if overrides != nil {
 			if client, ok := overrides[p]; ok {
-				return client
+				return Traced(client)
 			}
 		}
 		if client, ok := base[p]; ok {
-			return client
+			return Traced(client)
 		}
 	}
 	return nil
@@ -152,7 +152,7 @@ func ResolvePersonal(ctx context.Context, personal []string, provider string) (C
 			return nil, ""
 		}
 		if c, ok := clients[Provider(name)]; ok {
-			return c, Provider(name)
+			return Traced(c), Provider(name)
 		}
 		return nil, ""
 	}

@@ -15,6 +15,7 @@ type Config struct {
 	Conversation  ConversationConfig  `mapstructure:"conversation"`
 	KnowledgeBase KnowledgeBaseConfig `mapstructure:"knowledge_base"`
 	Prompts       PromptsConfig       `mapstructure:"prompts"`
+	Logging       LoggingConfig       `mapstructure:"-"`
 	DB            DBConfig
 	Qdrant        QdrantConfig
 	Neo4j         Neo4jConfig
@@ -167,8 +168,20 @@ type Neo4jConfig struct {
 	Password string
 }
 
+// LoggingConfig controls diagnostic logging.
+type LoggingConfig struct {
+	// LLM is "off", "summary" (one line per model call and reply) or "full"
+	// (also every prompt message and the reply text).
+	LLM string
+	// LLMMaxChars clips each logged prompt message and reply; 0 logs them whole.
+	LLMMaxChars int
+}
+
 type DocReaderConfig struct {
 	Addr string
+	// ParseTimeoutMinutes caps one document parse. Large PDFs (hundreds of
+	// pages, scanned pages that need OCR) can take many minutes on CPU.
+	ParseTimeoutMinutes int
 }
 
 type RerankerConfig struct {
@@ -263,8 +276,14 @@ func Load() (*Config, error) {
 		Password: getEnv("NEO4J_PASSWORD", "password"),
 	}
 
+	cfg.Logging = LoggingConfig{
+		LLM:         strings.ToLower(strings.TrimSpace(getEnv("LLM_LOG", "full"))),
+		LLMMaxChars: getEnvInt("LLM_LOG_MAX_CHARS", 0),
+	}
+
 	cfg.DocReader = DocReaderConfig{
-		Addr: getEnv("DOCREADER_ADDR", "localhost:50051"),
+		Addr:                getEnv("DOCREADER_ADDR", "localhost:50051"),
+		ParseTimeoutMinutes: getEnvInt("DOCREADER_TIMEOUT_MINUTES", 30),
 	}
 
 	cfg.Reranker = RerankerConfig{

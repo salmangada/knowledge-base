@@ -18,10 +18,10 @@ import (
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/router"
 	"github.com/salman/knowledge-base/internal/service"
-	"github.com/salman/knowledge-base/internal/storage"
 	"github.com/salman/knowledge-base/internal/service/deepresearch"
 	"github.com/salman/knowledge-base/internal/service/llm"
 	"github.com/salman/knowledge-base/internal/service/websearch/fetch"
+	"github.com/salman/knowledge-base/internal/storage"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
@@ -49,7 +49,9 @@ func main() {
 	defer pool.Release()
 
 	// 4. Initialize external service clients
-	docReaderClient := service.NewDocReaderClient(cfg.DocReader.Addr)
+	llm.SetLogging(llm.LogMode(cfg.Logging.LLM), cfg.Logging.LLMMaxChars)
+	log.Printf("Model call logging: %s (LLM_LOG)", cfg.Logging.LLM)
+	docReaderClient := service.NewDocReaderClient(cfg.DocReader.Addr, time.Duration(cfg.DocReader.ParseTimeoutMinutes)*time.Minute)
 
 	qdrantStore, err := vectorstore.NewQdrantStore(cfg.Qdrant.Host, cfg.Qdrant.Port, cfg.Qdrant.Collection)
 	if err != nil {

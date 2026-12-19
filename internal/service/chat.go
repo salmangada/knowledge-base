@@ -5,9 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"github.com/salman/knowledge-base/internal/trace"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/salman/knowledge-base/internal/config"
@@ -106,7 +107,7 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	if len(req.KnowledgeBaseIDs) > 0 && s.kbRepo != nil {
 		if kb, err := s.kbRepo.GetByID(ctx, req.KnowledgeBaseIDs[0]); err == nil && kb.Type != "" {
 			pCtx.kbType = kb.Type
-			log.Printf("Chat using KB type: %s", pCtx.kbType)
+			trace.Logf(ctx, "Chat using KB type: %s", pCtx.kbType)
 		}
 	}
 
@@ -120,7 +121,7 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 		emitThinking(ctx, eventBus, "Understanding your question")
 	}
 	if err := s.rewriteQuery(ctx, pCtx); err != nil {
-		log.Printf("Query rewrite failed (using original): %v", err)
+		trace.Logf(ctx, "Query rewrite failed (using original): %v", err)
 		pCtx.rewrittenQuery = req.Query
 	}
 
@@ -128,18 +129,18 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	if len(req.KnowledgeBaseIDs) > 0 {
 		emitThinking(ctx, eventBus, "Searching your knowledge base")
 		if err := s.search(ctx, pCtx); err != nil {
-			log.Printf("Search failed: %v", err)
+			trace.Logf(ctx, "Search failed: %v", err)
 		}
 	}
 
 	// Stage 3.5: Add history references for continuity
-	s.addHistoryReferences(pCtx)
+	s.addHistoryReferences(ctx, pCtx)
 
 	// Stage 4: Rerank results
 	if len(pCtx.searchResults) > 0 && s.config.Conversation.EnableRerank {
 		emitThinking(ctx, eventBus, fmt.Sprintf("Ranking %d passages", len(pCtx.searchResults)))
 		if err := s.rerank(ctx, pCtx); err != nil {
-			log.Printf("Rerank failed (using original order): %v", err)
+			trace.Logf(ctx, "Rerank failed (using original order): %v", err)
 			pCtx.rerankResults = pCtx.searchResults
 		}
 	} else {
@@ -151,6 +152,9 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 
 	// Stage 5: Filter top-K
 	s.filterTopK(pCtx)
+
+	// Stage 5.5: Send short documents whole instead of as fragments
+	s.expandSmallDocuments(ctx, pCtx)
 
 	// Emit references (with document titles so the UI can label sources)
 	s.buildReferences(ctx, pCtx)
@@ -175,7 +179,7 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 
 	// Stage 8: Save messages (use background context to avoid cancellation)
 	if err := s.saveMessages(context.Background(), pCtx); err != nil {
-		log.Printf("Failed to save messages: %v", err)
+		trace.Logf(ctx, "Failed to save messages: %v", err)
 	}
 
 	return nil
@@ -204,56 +208,6 @@ func (s *ChatService) loadHistory(ctx context.Context, pCtx *chatPipelineContext
 	}
 
 	return nil
-}
-
-// addHistoryReferences pulls knowledge references from previous conversation turns
-// and includes them in search results for continuity across multi-turn conversations.
-func (s *ChatService) addHistoryReferences(pCtx *chatPipelineContext) {
-	if len(pCtx.rawMessages) == 0 {
-		return
-	}
-
-	// Walk messages in reverse to find the most recent assistant message with references
-	for i := len(pCtx.rawMessages) - 1; i >= 0; i-- {
-		msg := pCtx.rawMessages[i]
-		if msg.Role != models.RoleAssistant || msg.References == "" || msg.References == "[]" {
-			continue
-		}
-
-		// Parse references JSON
-		var refs []struct {
-			DocumentID string  `json:"document_id"`
-			ChunkID    string  `json:"chunk_id"`
-			Score      float64 `json:"score"`
-			Content    string  `json:"content"`
-		}
-		if err := json.Unmarshal([]byte(msg.References), &refs); err != nil {
-			log.Printf("Failed to parse history references: %v", err)
-			break
-		}
-
-		historyCount := 0
-		for _, ref := range refs {
-			if ref.Content == "" || ref.ChunkID == "" {
-				continue
-			}
-			pCtx.searchResults = append(pCtx.searchResults, &vectorstore.SearchResult{
-				ID:            ref.ChunkID,
-				Content:       ref.Content,
-				Score:         0.5, // Lower score so they don't dominate
-				OriginalScore: 0.5,
-				DocumentID:    ref.DocumentID,
-				ChunkID:       ref.ChunkID,
-				MatchType:     "history",
-			})
-			historyCount++
-		}
-
-		if historyCount > 0 {
-			log.Printf("Added %d history references from previous turn", historyCount)
-		}
-		break // Only use the most recent assistant message
-	}
 }
 
 func (s *ChatService) rewriteQuery(ctx context.Context, pCtx *chatPipelineContext) error {
@@ -290,7 +244,7 @@ func (s *ChatService) rewriteQuery(ctx context.Context, pCtx *chatPipelineContex
 	rewritten := strings.TrimSpace(resp)
 	if rewritten != "" {
 		pCtx.rewrittenQuery = rewritten
-		log.Printf("Query rewritten: %q -> %q", pCtx.request.Query, rewritten)
+		trace.Logf(ctx, "Query rewritten: %q -> %q", pCtx.request.Query, rewritten)
 	} else {
 		pCtx.rewrittenQuery = pCtx.request.Query
 	}
@@ -308,7 +262,7 @@ func (s *ChatService) search(ctx context.Context, pCtx *chatPipelineContext) err
 	}
 
 	pCtx.searchResults = results
-	log.Printf("Search returned %d results for query: %q", len(results), query)
+	trace.Logf(ctx, "Search returned %d results for query: %q", len(results), query)
 	return nil
 }
 
@@ -319,7 +273,7 @@ func (s *ChatService) rerank(ctx context.Context, pCtx *chatPipelineContext) err
 		return err
 	}
 	pCtx.rerankResults = reranked
-	log.Printf("Rerank: %d -> %d results", len(pCtx.searchResults), len(reranked))
+	trace.Logf(ctx, "Rerank: %d -> %d results", len(pCtx.searchResults), len(reranked))
 	return nil
 }
 
@@ -399,7 +353,7 @@ func (s *ChatService) mergeAndExpandChunks(ctx context.Context, pCtx *chatPipeli
 		}
 
 		if merged != "" && len(merged) > len(result.Content) {
-			log.Printf("Expanded chunk %s: %d -> %d chars", result.ChunkID, len(result.Content), len(merged))
+			trace.Logf(ctx, "Expanded chunk %s: %d -> %d chars", result.ChunkID, len(result.Content), len(merged))
 			result.Content = merged
 		}
 	}
@@ -440,7 +394,7 @@ func (s *ChatService) mergeAndExpandChunks(ctx context.Context, pCtx *chatPipeli
 						curr.result.Score = next.result.Score
 					}
 					removeSet[next.idx] = true
-					log.Printf("Merged adjacent chunks %d and %d from doc %s",
+					trace.Logf(ctx, "Merged adjacent chunks %d and %d from doc %s",
 						curr.result.ChunkIndex, next.result.ChunkIndex, curr.result.DocumentID)
 				}
 			}
@@ -490,7 +444,7 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 	if pCtx.kbType == "resume" && s.config.Prompts.ResumeContextTemplate != "" {
 		template := s.config.Prompts.ResumeContextTemplate
 		// Build profile summary from search results' document IDs
-		profileSummary := s.buildResumeProfileSummary(pCtx)
+		profileSummary := s.buildResumeProfileSummary(context.Background(), pCtx)
 		template = strings.Replace(template, "{{.Profile}}", profileSummary, 1)
 		template = strings.Replace(template, "{{.Context}}", contextBuilder.String(), 1)
 		template = strings.Replace(template, "{{.Question}}", pCtx.rewrittenQuery, 1)
@@ -505,37 +459,31 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 	pCtx.finalContext = template
 }
 
-// buildResumeProfileSummary creates a summary of candidate profiles referenced in search results
-func (s *ChatService) buildResumeProfileSummary(pCtx *chatPipelineContext) string {
+// buildResumeProfileSummary renders the saved profile of every resume among
+// the final results, in result order.
+func (s *ChatService) buildResumeProfileSummary(ctx context.Context, pCtx *chatPipelineContext) string {
 	if s.resumeProfileRepo == nil || len(pCtx.rerankResults) == 0 {
 		return "No candidate profiles found."
 	}
 
-	// Collect unique document IDs from results
+	now := time.Now()
 	seenDocs := make(map[string]bool)
-	for _, r := range pCtx.rerankResults {
-		if r.DocumentID != "" {
-			seenDocs[r.DocumentID] = true
-		}
-	}
-
 	var summary strings.Builder
-	for docID := range seenDocs {
-		profile, err := s.resumeProfileRepo.GetByDocumentID(context.Background(), docID)
+	var cands []namedRoles
+	for _, r := range pCtx.rerankResults {
+		if r.DocumentID == "" || seenDocs[r.DocumentID] {
+			continue
+		}
+		seenDocs[r.DocumentID] = true
+		profile, err := s.resumeProfileRepo.GetByDocumentID(ctx, r.DocumentID)
 		if err != nil || profile == nil {
 			continue
 		}
-		summary.WriteString(fmt.Sprintf("**%s**", profile.CandidateName))
-		if profile.Email != "" {
-			summary.WriteString(fmt.Sprintf(" | %s", profile.Email))
-		}
+		summary.WriteString(formatResumeProfile(profile, now))
 		summary.WriteString("\n")
-		if profile.Summary != "" {
-			summary.WriteString(fmt.Sprintf("Summary: %s\n", profile.Summary))
-		}
-		summary.WriteString(fmt.Sprintf("Skills: %s\n", profile.Skills))
-		summary.WriteString("\n")
+		cands = append(cands, namedRoles{name: firstNonEmpty(strings.TrimSpace(profile.CandidateName), "Candidate"), roles: profileRoles(profile, now)})
 	}
+	summary.WriteString(sharedEmploymentBlock(cands))
 
 	if summary.Len() == 0 {
 		return "No candidate profiles found."
@@ -554,6 +502,7 @@ func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineCont
 	if pCtx.kbType == "resume" && s.config.Prompts.ResumeSystem != "" {
 		systemPrompt = s.config.Prompts.ResumeSystem
 	}
+	systemPrompt = withTodayDate(systemPrompt, time.Now())
 
 	messages := []llm.Message{
 		{Role: "system", Content: systemPrompt},
@@ -638,7 +587,7 @@ func (s *ChatService) saveMessages(ctx context.Context, pCtx *chatPipelineContex
 			session.Title = string(title)
 		}
 		if err := s.sessionRepo.Update(ctx, session); err != nil {
-			log.Printf("Failed to update session: %v", err)
+			trace.Logf(ctx, "Failed to update session: %v", err)
 		}
 	}
 

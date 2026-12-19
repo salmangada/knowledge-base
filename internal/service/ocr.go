@@ -13,18 +13,26 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// defaultParseTimeout applies when no positive timeout is configured.
+const defaultParseTimeout = 30 * time.Minute
+
 type DocReaderClient struct {
-	addr   string
-	mu     sync.Mutex
-	client pb.DocReaderClient
-	conn   *grpc.ClientConn
+	addr         string
+	parseTimeout time.Duration
+	mu           sync.Mutex
+	client       pb.DocReaderClient
+	conn         *grpc.ClientConn
 }
 
 // NewDocReaderClient returns a lazily-connected client. The connection is
 // established on first use so the application can start before DocReader is
 // ready and still recover once it comes up.
-func NewDocReaderClient(addr string) *DocReaderClient {
-	return &DocReaderClient{addr: addr}
+// parseTimeout caps one ParseDocument call; zero or less means the default.
+func NewDocReaderClient(addr string, parseTimeout time.Duration) *DocReaderClient {
+	if parseTimeout <= 0 {
+		parseTimeout = defaultParseTimeout
+	}
+	return &DocReaderClient{addr: addr, parseTimeout: parseTimeout}
 }
 
 func (c *DocReaderClient) connect(ctx context.Context) error {
@@ -64,7 +72,7 @@ func (c *DocReaderClient) reset() {
 }
 
 func (c *DocReaderClient) Parse(ctx context.Context, fileContent []byte, fileName, fileType string, chunkSize, chunkOverlap int) ([]*pb.DocChunk, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, c.parseTimeout)
 	defer cancel()
 
 	const maxAttempts = 3
@@ -97,7 +105,12 @@ func (c *DocReaderClient) Parse(ctx context.Context, fileContent []byte, fileNam
 
 		lastErr = err
 		code := status.Code(err)
-		if code == codes.Unavailable || code == codes.DeadlineExceeded {
+		if code == codes.DeadlineExceeded {
+			// The whole time budget is spent: resending the file would only
+			// make DocReader parse it again for nothing.
+			return nil, fmt.Errorf("docreader parse timed out after %s (raise DOCREADER_TIMEOUT_MINUTES for very large documents): %w", c.parseTimeout, err)
+		}
+		if code == codes.Unavailable {
 			c.reset()
 			if attempt < maxAttempts {
 				time.Sleep(time.Duration(attempt) * time.Second)
