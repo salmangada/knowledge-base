@@ -42,3 +42,6 @@ __pycache__/
 
 # Stray protoc output (run `make proto-gen`, which uses paths=source_relative)
 /github.com/
+
+# Local design notes and AI planning docs (not pushed)
+docs/

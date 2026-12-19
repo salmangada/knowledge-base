@@ -94,6 +94,76 @@ Embedding providers use different dimensions, so collections are namespaced
 (e.g. `kb_embeddings_768` vs `kb_embeddings_1536`). Switching providers requires
 re-uploading documents.
 
+## Contributing
+
+Contributions are welcome. If you're new here, start with an issue labelled
+[`good first issue`](https://github.com/salmangada/knowledge-base/labels/good%20first%20issue).
+
+### Before you start
+
+- Read [ARCHITECTURE.md](ARCHITECTURE.md) to see how ingestion, retrieval and
+  chat fit together.
+- For bigger changes (new features, schema changes, new services), open an
+  issue first to agree on the approach before writing code.
+
+### Steps
+
+1. **Fork and clone** the repository:
+   ```bash
+   git clone git@github.com:<your-username>/knowledge-base.git
+   cd knowledge-base
+   ```
+
+2. **Set up and run locally** (see [Quick Start](#quick-start)):
+   ```bash
+   make setup        # .env, Go modules, frontend packages
+   make dev-infra    # Postgres, Qdrant, DocReader
+   make run          # backend on :8080
+   ```
+
+3. **Create a branch** from `main`:
+   ```bash
+   git checkout -b fix/docreader-provenance
+   ```
+
+4. **Make your change.** Keep it focused on one issue, and add or update tests
+   along with the code.
+
+5. **Check your change** before pushing:
+   ```bash
+   make test                              # Go tests
+   make lint                              # golangci-lint
+   make frontend-build                    # only if you changed frontend/
+   cd docreader && python -m pytest       # only if you changed docreader/
+   ```
+   If you change `proto/docreader.proto`:
+   - copy it to `docreader/proto/docreader.proto`; the two files must stay
+     identical;
+   - run `make proto-gen`;
+   - rebuild DocReader with `make dev-infra`.
+
+6. **Commit** using [Conventional Commits](https://www.conventionalcommits.org/):
+   ```
+   fix(docreader): compute chunk provenance in one pass
+   feat(vectorstore): add Qdrant payload indexes
+   docs: explain incremental indexing
+   ```
+
+7. **Push and open a pull request** against `main`. In the description, include:
+   - the issue it closes (`Closes #12`);
+   - what changed and why;
+   - how you tested it, with before/after numbers for performance work.
+
+### Guidelines
+
+- **Never commit secrets.** API keys belong in Settings (stored per user), not
+  in `.env` or code.
+- **Database changes go in new migrations.** Add `migrations/00000N_*.up.sql`
+  and a matching `.down.sql`, and never edit an existing migration.
+- **Measure retrieval changes.** Run the evaluation harness
+  (`go run ./cmd/eval`) before and after any change to chunking, embedding,
+  search or reranking, and put the results in the PR.
+
 ## License
 
 MIT
