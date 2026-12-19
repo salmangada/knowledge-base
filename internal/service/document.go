@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/salman/knowledge-base/internal/trace"
 	"log"
 	"mime/multipart"
 	"path/filepath"
@@ -14,8 +15,8 @@ import (
 	"github.com/salman/knowledge-base/internal/config"
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
-	"github.com/salman/knowledge-base/internal/storage"
 	"github.com/salman/knowledge-base/internal/service/llm"
+	"github.com/salman/knowledge-base/internal/storage"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
@@ -166,7 +167,7 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 
 	if err := s.docRepo.Create(ctx, doc); err != nil {
 		if derr := s.files.Delete(ctx, filePath); derr != nil {
-			log.Printf("Failed to remove file after a failed upload: %v", derr)
+			trace.Logf(ctx, "Failed to remove file after a failed upload: %v", derr)
 		}
 		return nil, fmt.Errorf("failed to save document record: %w", err)
 	}
@@ -182,9 +183,11 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 // cleanup removes artifacts of an earlier attempt first (reprocessing).
 func (s *DocumentService) start(doc *models.Document, cleanup bool) {
 	go func() {
-		ctx, err := s.keys.WithUserKeys(context.Background(), doc.UserID)
+		ctx := trace.Ensure(context.Background(), "doc", doc.ID)
+		trace.Logf(ctx, "Processing document %s (%s)", doc.ID, doc.FileName)
+		ctx, err := s.keys.WithUserKeys(ctx, doc.UserID)
 		if err != nil {
-			log.Printf("load user keys for document %s: %v", doc.ID, err)
+			trace.Logf(ctx, "load user keys for document %s: %v", doc.ID, err)
 			s.failDocument(context.Background(), doc.ID, "Could not load your settings")
 			return
 		}
@@ -264,11 +267,11 @@ func (s *DocumentService) RecoverOnStartup(ctx context.Context) (int64, error) {
 }
 
 func (s *DocumentService) processDocument(ctx context.Context, doc *models.Document) {
-	log.Printf("Processing document: %s (%s)", doc.FileName, doc.ID)
+	trace.Logf(ctx, "Processing document: %s (%s)", doc.FileName, doc.ID)
 
 	// Update status to processing
 	if err := s.docRepo.UpdateStatus(ctx, doc.ID, models.DocStatusProcessing, ""); err != nil {
-		log.Printf("Failed to update document status: %v", err)
+		trace.Logf(ctx, "Failed to update document status: %v", err)
 		return
 	}
 
@@ -343,7 +346,7 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 	}
 
 	// Step 4: Generate embeddings
-	log.Printf("Generating embeddings for %d chunks", len(chunkContents))
+	trace.Logf(ctx, "Generating embeddings for %d chunks", len(chunkContents))
 	embeddings, err := s.embedding.BatchEmbedWithPool(ctx, chunkContents)
 	if err != nil {
 		if errors.Is(err, ErrEmbeddingKeyRejected) {
@@ -394,16 +397,16 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 	// Step 6: (Optional) Extract entities for Neo4j
 	hasModel := s.modelFor(ctx) != nil
 	if !hasModel {
-		log.Printf("No model available for %s: skipping question generation, entity and resume extraction", doc.FileName)
+		trace.Logf(ctx, "No model available for %s: skipping question generation, entity and resume extraction", doc.FileName)
 	}
 	if s.neo4j != nil && s.config.Neo4j.Enable {
 		if !hasModel {
-			log.Printf("Skipping entity extraction: no LLM client configured")
+			trace.Logf(ctx, "Skipping entity extraction: no LLM client configured")
 		} else {
 			s.extractAndStoreEntities(ctx, doc, chunks)
 		}
 	} else {
-		log.Printf("Skipping entity extraction: neo4j_nil=%v, neo4j_enable=%v", s.neo4j == nil, s.config.Neo4j.Enable)
+		trace.Logf(ctx, "Skipping entity extraction: neo4j_nil=%v, neo4j_enable=%v", s.neo4j == nil, s.config.Neo4j.Enable)
 	}
 
 	// Step 6.5: Type-specific processing
@@ -417,16 +420,16 @@ func (s *DocumentService) processDocument(ctx context.Context, doc *models.Docum
 
 	// Step 7: Update document status
 	if err := s.docRepo.UpdateChunkCount(ctx, doc.ID, len(chunks)); err != nil {
-		log.Printf("Failed to update chunk count: %v", err)
+		trace.Logf(ctx, "Failed to update chunk count: %v", err)
 	}
 	if err := s.docRepo.UpdateStatus(ctx, doc.ID, models.DocStatusReady, ""); err != nil {
-		log.Printf("Failed to update document status: %v", err)
+		trace.Logf(ctx, "Failed to update document status: %v", err)
 	}
 	if err := s.kbRepo.IncrementDocCount(ctx, doc.KnowledgeBaseID, 1); err != nil {
-		log.Printf("Failed to increment KB doc count: %v", err)
+		trace.Logf(ctx, "Failed to increment KB doc count: %v", err)
 	}
 
-	log.Printf("Document processed successfully: %s (%d chunks)", doc.FileName, len(chunks))
+	trace.Logf(ctx, "Document processed successfully: %s (%d chunks)", doc.FileName, len(chunks))
 }
 
 // processResumeDocument extracts structured resume data and creates resume-specific Neo4j entities.
@@ -436,7 +439,7 @@ func (s *DocumentService) processResumeDocument(ctx context.Context, doc *models
 		return
 	}
 
-	log.Printf("Processing resume document: %s", doc.FileName)
+	trace.Logf(ctx, "Processing resume document: %s", doc.FileName)
 
 	// Combine all chunk contents (resumes are typically short)
 	var combinedText strings.Builder
@@ -451,23 +454,23 @@ func (s *DocumentService) processResumeDocument(ctx context.Context, doc *models
 		{Role: "user", Content: prompt},
 	}, llm.Options{Temperature: 0.1, MaxTokens: 4096})
 	if err != nil {
-		log.Printf("Resume extraction failed: %v", err)
+		trace.Logf(ctx, "Resume extraction failed: %v", err)
 		return
 	}
 
 	// Parse the structured response
 	profile := parseResumeProfile(resp, doc.ID, doc.KnowledgeBaseID)
 	if profile == nil {
-		log.Printf("Failed to parse resume profile from LLM response")
+		trace.Logf(ctx, "Failed to parse resume profile from LLM response")
 		return
 	}
 
 	// Store in resume_profiles table
 	if err := s.resumeProfileRepo.Create(ctx, profile); err != nil {
-		log.Printf("Failed to store resume profile: %v", err)
+		trace.Logf(ctx, "Failed to store resume profile: %v", err)
 		return
 	}
-	log.Printf("Stored resume profile for candidate: %s (doc: %s)", profile.CandidateName, doc.ID)
+	trace.Logf(ctx, "Stored resume profile for candidate: %s (doc: %s)", profile.CandidateName, doc.ID)
 
 	// Create resume-specific Neo4j entities with typed relationships
 	if s.neo4j != nil && s.config.Neo4j.Enable {
@@ -475,25 +478,85 @@ func (s *DocumentService) processResumeDocument(ctx context.Context, doc *models
 	}
 }
 
-// resumeExtracted is the expected JSON structure from the LLM resume extraction
+// resumeExtracted is the expected JSON structure from the LLM resume
+// extraction. Models do not always follow the requested types (a year comes
+// back as 2022, a phone number as a number, skills as one string), so every
+// field accepts the near-miss shapes instead of failing the whole profile.
 type resumeExtracted struct {
-	CandidateName string   `json:"candidate_name"`
-	Email         string   `json:"email"`
-	Phone         string   `json:"phone"`
-	Summary       string   `json:"summary"`
-	Skills        []string `json:"skills"`
+	CandidateName flexString  `json:"candidate_name"`
+	Email         flexString  `json:"email"`
+	Phone         flexString  `json:"phone"`
+	Summary       flexString  `json:"summary"`
+	Skills        flexStrings `json:"skills"`
 	Experience    []struct {
-		Company     string `json:"company"`
-		Role        string `json:"role"`
-		Duration    string `json:"duration"`
-		Description string `json:"description"`
+		Company     flexString `json:"company"`
+		Role        flexString `json:"role"`
+		Duration    flexString `json:"duration"`
+		Description flexString `json:"description"`
 	} `json:"experience"`
 	Education []struct {
-		Institution string `json:"institution"`
-		Degree      string `json:"degree"`
-		Year        string `json:"year"`
+		Institution flexString `json:"institution"`
+		Degree      flexString `json:"degree"`
+		Year        flexString `json:"year"`
 	} `json:"education"`
-	Certifications []string `json:"certifications"`
+	Certifications flexStrings `json:"certifications"`
+}
+
+// flexString decodes a JSON string, number or boolean as text; null and any
+// other shape (object, array) decode as "". It encodes as a plain string.
+type flexString string
+
+func (f *flexString) UnmarshalJSON(b []byte) error {
+	raw := strings.TrimSpace(string(b))
+	switch {
+	case raw == "null" || raw == "":
+		*f = ""
+	case raw[0] == '"':
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*f = flexString(strings.TrimSpace(s))
+	case raw[0] == '{' || raw[0] == '[':
+		*f = ""
+	default: // number or boolean: keep its literal text (2022, 3.5, true)
+		*f = flexString(raw)
+	}
+	return nil
+}
+
+// flexStrings decodes a JSON array of scalars, or a single comma-separated
+// string, as a list of non-empty strings. It encodes as a JSON string array.
+type flexStrings []string
+
+func (f *flexStrings) UnmarshalJSON(b []byte) error {
+	raw := strings.TrimSpace(string(b))
+	var out []string
+	switch {
+	case raw == "null" || raw == "":
+	case raw[0] == '[':
+		var items []flexString
+		if err := json.Unmarshal(b, &items); err != nil {
+			return err
+		}
+		for _, it := range items {
+			if it != "" {
+				out = append(out, string(it))
+			}
+		}
+	default:
+		var one flexString
+		if err := json.Unmarshal(b, &one); err != nil {
+			return err
+		}
+		for _, part := range strings.Split(string(one), ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	*f = out
+	return nil
 }
 
 func parseResumeProfile(response string, documentID, kbID string) *models.ResumeProfile {
@@ -536,10 +599,10 @@ func parseResumeProfile(response string, documentID, kbID string) *models.Resume
 		ID:              uuid.New().String(),
 		DocumentID:      documentID,
 		KnowledgeBaseID: kbID,
-		CandidateName:   extracted.CandidateName,
-		Email:           extracted.Email,
-		Phone:           extracted.Phone,
-		Summary:         extracted.Summary,
+		CandidateName:   string(extracted.CandidateName),
+		Email:           string(extracted.Email),
+		Phone:           string(extracted.Phone),
+		Summary:         string(extracted.Summary),
 		Skills:          string(skillsJSON),
 		Experience:      string(expJSON),
 		Education:       string(eduJSON),
@@ -550,7 +613,7 @@ func parseResumeProfile(response string, documentID, kbID string) *models.Resume
 
 // extractResumeEntities creates typed Neo4j entities from structured resume data
 func (s *DocumentService) extractResumeEntities(ctx context.Context, doc *models.Document, profile *models.ResumeProfile) {
-	log.Printf("Creating resume Neo4j entities for: %s", profile.CandidateName)
+	trace.Logf(ctx, "Creating resume Neo4j entities for: %s", profile.CandidateName)
 
 	// Create the candidate entity
 	entities := []*vectorstore.GraphEntity{
@@ -612,7 +675,7 @@ func (s *DocumentService) extractResumeEntities(ctx context.Context, doc *models
 
 	// Store all entities
 	if err := s.neo4j.AddEntities(ctx, doc.KnowledgeBaseID, entities); err != nil {
-		log.Printf("Failed to store resume entities in Neo4j: %v", err)
+		trace.Logf(ctx, "Failed to store resume entities in Neo4j: %v", err)
 		return
 	}
 
@@ -676,15 +739,15 @@ func (s *DocumentService) extractResumeEntities(ctx context.Context, doc *models
 			})
 		}
 		if err := s.neo4j.AddEntities(ctx, doc.KnowledgeBaseID, certEntities); err != nil {
-			log.Printf("Failed to store certification entities: %v", err)
+			trace.Logf(ctx, "Failed to store certification entities: %v", err)
 		}
 	}
 
 	if len(relations) > 0 {
 		if err := s.neo4j.AddTypedRelations(ctx, doc.KnowledgeBaseID, relations); err != nil {
-			log.Printf("Failed to store resume relations in Neo4j: %v", err)
+			trace.Logf(ctx, "Failed to store resume relations in Neo4j: %v", err)
 		} else {
-			log.Printf("Stored %d typed relations for candidate %s", len(relations), profile.CandidateName)
+			trace.Logf(ctx, "Stored %d typed relations for candidate %s", len(relations), profile.CandidateName)
 		}
 	}
 }
@@ -694,7 +757,7 @@ func (s *DocumentService) extractAndStoreEntities(ctx context.Context, doc *mode
 	if model == nil {
 		return
 	}
-	log.Printf("Extracting entities for document: %s", doc.FileName)
+	trace.Logf(ctx, "Extracting entities for document: %s", doc.FileName)
 
 	// Combine a sample of chunks for entity extraction
 	var combinedText strings.Builder
@@ -713,7 +776,7 @@ func (s *DocumentService) extractAndStoreEntities(ctx context.Context, doc *mode
 		{Role: "user", Content: prompt},
 	}, llm.Options{Temperature: 0.1, MaxTokens: 2048})
 	if err != nil {
-		log.Printf("Entity extraction failed: %v", err)
+		trace.Logf(ctx, "Entity extraction failed: %v", err)
 		return
 	}
 
@@ -721,9 +784,9 @@ func (s *DocumentService) extractAndStoreEntities(ctx context.Context, doc *mode
 	entities := parseEntities(resp, doc.ID, chunks)
 	if len(entities) > 0 {
 		if err := s.neo4j.AddEntities(ctx, doc.KnowledgeBaseID, entities); err != nil {
-			log.Printf("Failed to store entities in neo4j: %v", err)
+			trace.Logf(ctx, "Failed to store entities in neo4j: %v", err)
 		} else {
-			log.Printf("Stored %d entities in neo4j for document %s", len(entities), doc.ID)
+			trace.Logf(ctx, "Stored %d entities in neo4j for document %s", len(entities), doc.ID)
 		}
 	}
 }
@@ -797,21 +860,21 @@ func (s *DocumentService) GetChunks(ctx context.Context, userID, docID string) (
 func (s *DocumentService) purgeDocumentData(ctx context.Context, doc *models.Document) {
 	if s.qdrant != nil && s.embedding != nil {
 		if err := s.qdrant.DeleteByDocumentID(ctx, s.embedding.Dimension(), doc.ID); err != nil {
-			log.Printf("Failed to delete vectors from qdrant: %v", err)
+			trace.Logf(ctx, "Failed to delete vectors from qdrant: %v", err)
 		}
 	}
 	if s.neo4j != nil && s.config.Neo4j.Enable {
 		if err := s.neo4j.DeleteByDocumentID(ctx, doc.KnowledgeBaseID, doc.ID); err != nil {
-			log.Printf("Failed to delete entities from neo4j: %v", err)
+			trace.Logf(ctx, "Failed to delete entities from neo4j: %v", err)
 		}
 	}
 	if s.resumeProfileRepo != nil {
 		if err := s.resumeProfileRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
-			log.Printf("Failed to delete resume profile: %v", err)
+			trace.Logf(ctx, "Failed to delete resume profile: %v", err)
 		}
 	}
 	if err := s.chunkRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
-		log.Printf("Failed to delete chunks: %v", err)
+		trace.Logf(ctx, "Failed to delete chunks: %v", err)
 	}
 }
 
@@ -825,14 +888,14 @@ func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
 
 	// Delete the stored file (disk or object storage, wherever it was saved).
 	if err := s.files.Delete(ctx, doc.FilePath); err != nil {
-		log.Printf("Failed to delete file for document %s: %v", doc.ID, err)
+		trace.Logf(ctx, "Failed to delete file for document %s: %v", doc.ID, err)
 	}
 
 	// The count only rises when processing succeeds, so only a ready
 	// document takes one away.
 	if doc.Status == models.DocStatusReady {
 		if err := s.kbRepo.IncrementDocCount(ctx, doc.KnowledgeBaseID, -1); err != nil {
-			log.Printf("Failed to decrement KB doc count: %v", err)
+			trace.Logf(ctx, "Failed to decrement KB doc count: %v", err)
 		}
 	}
 
@@ -840,9 +903,9 @@ func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
 }
 
 func (s *DocumentService) failDocument(ctx context.Context, docID, errMsg string) {
-	log.Printf("Document processing failed [%s]: %s", docID, errMsg)
+	trace.Logf(ctx, "Document processing failed [%s]: %s", docID, errMsg)
 	if err := s.docRepo.UpdateStatus(ctx, docID, models.DocStatusFailed, errMsg); err != nil {
-		log.Printf("Failed to update document status to failed: %v", err)
+		trace.Logf(ctx, "Failed to update document status to failed: %v", err)
 	}
 }
 
@@ -953,7 +1016,7 @@ func (s *DocumentService) enrichChunksWithQuestions(ctx context.Context, doc *mo
 			{Role: "user", Content: prompt.String()},
 		}, llm.Options{Temperature: 0.2, MaxTokens: 1024})
 		if err != nil {
-			log.Printf("Question generation failed for %s: %v", doc.FileName, err)
+			trace.Logf(ctx, "Question generation failed for %s: %v", doc.FileName, err)
 			continue
 		}
 

@@ -10,6 +10,9 @@ logger = logging.getLogger(__name__)
 
 _ocr_engine = None
 
+# A page with at least this much text in its text layer is not OCR'd.
+MIN_TEXT_LAYER_CHARS = 20
+
 
 def _get_ocr_engine():
     global _ocr_engine
@@ -101,9 +104,19 @@ class PyMuPDFParser(BaseParser):
 
         doc = pymupdf.open(stream=file_content, filetype="pdf")
         page_texts = []
+        ocr_pages = 0
         try:
             for page in doc:
-                md_text = pymupdf4llm.to_markdown(doc, pages=[page.number])
+                # pymupdf4llm OCRs every page that has images, even when the
+                # page already carries a text layer. That OCR changes nothing
+                # in the output but makes a 300-page book take minutes, so it
+                # only runs for pages with no extractable text (scans).
+                has_text = len(page.get_text("text").strip()) >= MIN_TEXT_LAYER_CHARS
+                if not has_text:
+                    ocr_pages += 1
+                md_text = pymupdf4llm.to_markdown(
+                    doc, pages=[page.number], use_ocr=not has_text
+                )
                 # Remove pymupdf4llm suggestion line if present
                 if md_text.startswith("Consider using the pymupdf_layout"):
                     md_text = md_text.split("\n", 1)[-1].lstrip()
@@ -115,7 +128,10 @@ class PyMuPDFParser(BaseParser):
             doc.close()
 
         result = "\n\n".join(page_texts)
-        logger.info(f"pymupdf4llm extracted {len(result)} chars from {file_name}")
+        logger.info(
+            f"pymupdf4llm extracted {len(result)} chars from {file_name} "
+            f"({ocr_pages} page(s) without a text layer sent to OCR)"
+        )
         return result
 
 

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"github.com/salman/knowledge-base/internal/trace"
 	"strings"
 
 	"github.com/salman/knowledge-base/internal/config"
@@ -67,7 +67,7 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 	if len(pCtx.history) > 0 {
 		emitThinking(ctx, eventBus, "Understanding your follow-up")
 		if rewritten, err := s.rewriteQuery(ctx, pCtx); err != nil {
-			log.Printf("Research query rewrite failed (using original): %v", err)
+			trace.Logf(ctx, "Research query rewrite failed (using original): %v", err)
 		} else if rewritten != "" {
 			pCtx.searchQuery = rewritten
 		}
@@ -81,7 +81,7 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 	emitThinking(ctx, eventBus, fmt.Sprintf("Searching the web for “%s”", truncate(pCtx.searchQuery, 80)))
 	results, err := searcher.Search(ctx, pCtx.searchQuery, websearch.Options{MaxResults: s.config.Research.MaxResults})
 	if err != nil {
-		log.Printf("Web search failed: engine=%s: %v", searcher.ID(), safeSearchErr(err))
+		trace.Logf(ctx, "Web search failed: engine=%s: %v", searcher.ID(), safeSearchErr(err))
 		return errors.New(websearch.FailureMessage(searcher.Name(), err))
 	}
 	pCtx.searchResults = results

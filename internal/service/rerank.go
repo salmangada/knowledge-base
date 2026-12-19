@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/salman/knowledge-base/internal/trace"
 	"log"
 	"sort"
 	"strings"
@@ -61,9 +62,9 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 				return rerankResults[i].Score > rerankResults[j].Score
 			})
 			fromCrossEncoder = true
-			log.Println("Rerank: using cross-encoder scores")
+			trace.Logf(ctx, "Rerank: using cross-encoder scores")
 		} else {
-			log.Printf("Cross-encoder rerank unavailable (%v); falling back to LLM", err)
+			trace.Logf(ctx, "Cross-encoder rerank unavailable (%v); falling back to LLM", err)
 		}
 	}
 
@@ -71,7 +72,7 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 	if len(rerankResults) == 0 {
 		client := llm.ResolveContext(ctx, r.llmClients, "")
 		if client == nil {
-			log.Println("Rerank skipped: no LLM client available")
+			trace.Logf(ctx, "Rerank skipped: no LLM client available")
 			return results, nil
 		}
 
@@ -88,13 +89,13 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 			{Role: "user", Content: prompt},
 		}, llm.Options{Temperature: 0.0, MaxTokens: 1024})
 		if err != nil {
-			log.Printf("Rerank LLM call failed, returning original order: %v", err)
+			trace.Logf(ctx, "Rerank LLM call failed, returning original order: %v", err)
 			return results, nil
 		}
 
 		rerankResults = parseRerankResponse(resp)
 		if len(rerankResults) == 0 {
-			log.Println("Rerank returned no results, using original order")
+			trace.Logf(ctx, "Rerank returned no results, using original order")
 			return results, nil
 		}
 	}
@@ -165,7 +166,7 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 	}
 	reranked = applyMMR(reranked, topK, 0.9)
 
-	log.Printf("Rerank: %d -> %d results (after composite + MMR)", len(results), len(reranked))
+	trace.Logf(ctx, "Rerank: %d -> %d results (after composite + MMR)", len(results), len(reranked))
 	return reranked, nil
 }
 

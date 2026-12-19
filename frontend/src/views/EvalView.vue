@@ -1,293 +1,617 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createEvalJob, listEvalJobs } from '../api/eval'
-import type { EvalJob, EvalDataset, EvalQueryResult } from '../api/eval'
+import type { EvalDataset, EvalJob } from '../api/eval'
 import { useDocumentStore } from '../stores/documents'
+import { relativeTime } from '../components/relativeTime'
 import KBSelector from '../components/KBSelector.vue'
-import BaseCard from '../components/ui/BaseCard.vue'
 import BaseButton from '../components/ui/BaseButton.vue'
-import BaseBadge from '../components/ui/BaseBadge.vue'
 import BaseSpinner from '../components/ui/BaseSpinner.vue'
+import {
+  METRICS,
+  formatDelta,
+  formatMetric,
+  metricFraction,
+  outcomeCounts,
+  queryOutcome,
+  type QueryOutcome,
+} from '../components/eval/evalReport'
 
 const docStore = useDocumentStore()
+
 const jobs = ref<EvalJob[]>([])
+const loaded = ref(false)
 const selectedJobId = ref<string | null>(null)
-const submitting = ref(false)
-const error = ref('')
+const composing = ref(false) // the "New evaluation" form is open
+const sidebarOpen = ref(false)
+
+// New-evaluation form
 const selectedKBs = ref<string[]>([])
+const dataset = ref<EvalDataset | null>(null)
+const datasetName = ref('')
+const dragOver = ref(false)
+const submitting = ref(false)
+const formError = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
-const uploadedDataset = ref<EvalDataset | null>(null)
-const uploadedName = ref('')
+
+// Results view
+const filter = ref<'all' | QueryOutcome>('all')
+const queryFilter = ref('')
+const expanded = ref<Set<number>>(new Set())
+
+const isActive = (j: EvalJob) => j.status === 'pending' || j.status === 'processing'
+const selectedJob = computed(() => jobs.value.find((j) => j.id === selectedJobId.value) || null)
+const report = computed(() => (selectedJob.value?.status === 'completed' ? selectedJob.value.report || null : null))
+const showForm = computed(() => composing.value || (loaded.value && jobs.value.length === 0))
+
+const kbNames = computed(() => new Map(docStore.knowledgeBases.map((kb) => [kb.id, kb.name])))
+function jobKBLabel(job: EvalJob): string {
+  const ids = job.kb_ids ? job.kb_ids.split(',').filter(Boolean) : []
+  if (ids.length === 0) return 'All your knowledge bases'
+  const names = ids.map((id) => kbNames.value.get(id) || 'Deleted knowledge base')
+  return names.length <= 2 ? names.join(', ') : `${names[0]} + ${names.length - 1} more`
+}
+
+function headline(job: EvalJob): string {
+  const r = job.report
+  if (job.status !== 'completed' || !r) return ''
+  return `MRR ${(r.reranked || r.retrieval).mrr.toFixed(3)}`
+}
+
+// ---- Jobs and polling ----------------------------------------------------
 
 let pollTimer: number | null = null
-
-const selectedJob = computed(() => jobs.value.find((j) => j.id === selectedJobId.value) || null)
-const report = computed(() => selectedJob.value?.report || null)
 
 async function fetchJobs() {
   const { data } = await listEvalJobs()
   jobs.value = data.jobs || []
-  if (!selectedJobId.value && jobs.value.length > 0) {
+  loaded.value = true
+  if (!selectedJobId.value && jobs.value.length > 0 && !composing.value) {
     selectedJobId.value = jobs.value[0].id
   }
 }
 
 function startPolling() {
-  if (pollTimer) return
+  if (pollTimer !== null) return
   pollTimer = window.setInterval(async () => {
-    await fetchJobs()
-    const hasActive = jobs.value.some((j) => j.status === 'pending' || j.status === 'processing')
-    if (!hasActive) stopPolling()
-  }, 6000)
+    try {
+      await fetchJobs()
+    } catch {
+      /* keep polling; the next tick retries */
+    }
+    if (!jobs.value.some(isActive)) stopPolling()
+  }, 5000)
 }
 
 function stopPolling() {
-  if (pollTimer) {
+  if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null
   }
 }
 
+onMounted(async () => {
+  await Promise.all([docStore.fetchKnowledgeBases(), fetchJobs().catch(() => (loaded.value = true))])
+  if (jobs.value.some(isActive)) startPolling()
+})
+onBeforeUnmount(stopPolling)
+
+function selectJob(id: string) {
+  selectedJobId.value = id
+  composing.value = false
+  sidebarOpen.value = false
+}
+
+function newEvaluation(kbIds: string[] = []) {
+  composing.value = true
+  selectedKBs.value = kbIds
+  formError.value = ''
+  sidebarOpen.value = false
+}
+
+function runAgain(job: EvalJob) {
+  newEvaluation(job.kb_ids ? job.kb_ids.split(',').filter(Boolean) : [])
+}
+
+watch(selectedJobId, () => {
+  filter.value = 'all'
+  queryFilter.value = ''
+  expanded.value = new Set()
+})
+
+// ---- New evaluation form -----------------------------------------------
+
+function readDataset(file: File) {
+  const reader = new FileReader()
+  reader.onload = () => {
+    try {
+      const parsed = JSON.parse(String(reader.result)) as EvalDataset
+      if (!Array.isArray(parsed?.queries) || parsed.queries.length === 0) {
+        throw new Error('no queries')
+      }
+      dataset.value = parsed
+      datasetName.value = file.name
+      formError.value = ''
+    } catch {
+      dataset.value = null
+      datasetName.value = ''
+      formError.value = `${file.name} is not a valid dataset: it needs a "queries" list.`
+    }
+  }
+  reader.readAsText(file)
+}
+
+function onFilePicked(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (file) readDataset(file)
+  input.value = ''
+}
+
+function onDrop(e: DragEvent) {
+  dragOver.value = false
+  const file = e.dataTransfer?.files?.[0]
+  if (file) readDataset(file)
+}
+
+function clearDataset() {
+  dataset.value = null
+  datasetName.value = ''
+}
+
 async function submit() {
+  if (submitting.value) return
   submitting.value = true
-  error.value = ''
+  formError.value = ''
   try {
-    const { data } = await createEvalJob(selectedKBs.value, uploadedDataset.value ?? undefined)
-    jobs.value.unshift(data)
+    const { data } = await createEvalJob(selectedKBs.value, dataset.value ?? undefined)
+    jobs.value = [data, ...jobs.value.filter((j) => j.id !== data.id)]
     selectedJobId.value = data.id
+    composing.value = false
     startPolling()
   } catch (err: any) {
-    error.value = err.response?.data?.error || 'Failed to start evaluation'
+    formError.value = err.response?.data?.error || 'Could not start the evaluation'
   } finally {
     submitting.value = false
   }
 }
 
-function handleFile(e: Event) {
-  const input = e.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) return
-  const reader = new FileReader()
-  reader.onload = () => {
-    try {
-      uploadedDataset.value = JSON.parse(String(reader.result))
-      uploadedName.value = file.name
-      error.value = ''
-    } catch {
-      error.value = 'Invalid golden.json file'
-      uploadedDataset.value = null
-      uploadedName.value = ''
-    }
-  }
-  reader.readAsText(file)
-  input.value = ''
-}
+// ---- Results -------------------------------------------------------------
 
-onMounted(async () => {
-  await docStore.fetchKnowledgeBases()
-  await fetchJobs()
-  if (jobs.value.some((j) => j.status === 'pending' || j.status === 'processing')) {
-    startPolling()
+const counts = computed(() => (report.value ? outcomeCounts(report.value) : null))
+
+const filterTabs = computed(() => {
+  const c = counts.value
+  if (!c || !report.value) return []
+  const tabs: { key: 'all' | QueryOutcome; label: string; n: number }[] = [
+    { key: 'all', label: 'All', n: report.value.results.length },
+  ]
+  if (report.value.reranked) {
+    tabs.push({ key: 'better', label: 'Rerank helped', n: c.better })
+    tabs.push({ key: 'worse', label: 'Rerank hurt', n: c.worse })
   }
+  tabs.push({ key: 'miss', label: 'Missed', n: c.miss })
+  if (c.skipped) tabs.push({ key: 'skipped', label: 'Skipped', n: c.skipped })
+  return tabs
 })
 
-onBeforeUnmount(stopPolling)
+const visibleResults = computed(() => {
+  const r = report.value
+  if (!r) return []
+  const needle = queryFilter.value.trim().toLowerCase()
+  return r.results
+    .map((res, index) => ({ res, index, outcome: queryOutcome(res, !!r.reranked) }))
+    .filter((x) => filter.value === 'all' || x.outcome === filter.value)
+    .filter((x) => !needle || x.res.query.toLowerCase().includes(needle))
+})
 
-function pct(value: number) {
-  return `${Math.round(value * 100)}%`
+function toggle(i: number) {
+  const next = new Set(expanded.value)
+  if (next.has(i)) next.delete(i)
+  else next.add(i)
+  expanded.value = next
 }
 
-function rankLabel(r: EvalQueryResult) {
-  if (r.error) return 'Skipped'
-  if (!r.relevant) return 'Miss'
-  if (r.reranked_first_relevant_rank) {
-    return `Rank ${r.first_relevant_rank} → ${r.reranked_first_relevant_rank}`
-  }
-  return `Rank ${r.first_relevant_rank} → Miss`
+function rankText(rank: number | undefined) {
+  return rank && rank > 0 ? `#${rank}` : '—'
 }
 
-function jobTone(status: EvalJob['status']) {
-  if (status === 'completed') return 'success'
-  if (status === 'failed') return 'danger'
-  if (status === 'processing') return 'warning'
-  return 'neutral'
+const outcomeStyle: Record<QueryOutcome, { label: string; cls: string }> = {
+  better: { label: 'Improved', cls: 'bg-primary-100 text-primary-800' },
+  worse: { label: 'Dropped', cls: 'bg-red-100 text-red-700' },
+  same: { label: 'Same', cls: 'bg-surface-tertiary text-gray-600' },
+  miss: { label: 'Missed', cls: 'bg-amber-100 text-amber-800' },
+  skipped: { label: 'Skipped', cls: 'bg-surface-tertiary text-gray-500' },
+}
+
+function downloadReport(job: EvalJob) {
+  if (!job.report) return
+  const blob = new Blob([JSON.stringify(job.report, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `eval-${new Date(job.created_at).toISOString().slice(0, 16).replace(/[:T]/g, '-')}.json`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function elapsed(job: EvalJob) {
+  const secs = Math.max(0, Math.round((Date.now() - new Date(job.created_at).getTime()) / 1000))
+  return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`
 }
 </script>
 
 <template>
-  <div class="max-w-4xl mx-auto px-4 sm:px-6 py-8">
-    <div class="flex items-start justify-between gap-4 mb-8">
-      <div>
-        <h2 class="text-xl font-semibold text-gray-900">Retrieval Evaluation</h2>
-        <p class="text-sm text-gray-500 mt-1">
-          Run an evaluation as a background job and view metrics when ready
-        </p>
-      </div>
-      <BaseButton :loading="submitting" @click="submit">Run evaluation</BaseButton>
-    </div>
+  <div class="flex h-[calc(100dvh-3.5rem)] bg-white">
+    <!-- Mobile backdrop -->
+    <Transition name="fade">
+      <div v-if="sidebarOpen" @click="sidebarOpen = false" class="lg:hidden fixed inset-0 bg-black/20 backdrop-blur-sm z-40" />
+    </Transition>
 
-    <BaseCard class="p-5 mb-6">
-      <div class="grid gap-5 md:grid-cols-2">
-        <div>
-          <label class="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
-            Knowledge bases (leave empty for all)
-          </label>
-          <KBSelector v-model="selectedKBs" :knowledge-bases="docStore.knowledgeBases" />
+    <!-- Runs sidebar -->
+    <aside
+      :class="[
+        'w-72 bg-white border-r border-border flex flex-col shrink-0',
+        'fixed inset-y-0 left-0 z-50 pt-14 lg:pt-0 lg:static lg:z-auto',
+        'transition-transform duration-300 ease-out',
+        sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0',
+      ]"
+    >
+      <div class="p-3 space-y-2.5">
+        <div class="flex items-center justify-between px-1">
+          <h2 class="text-sm font-semibold text-gray-900">Evaluations</h2>
+          <span class="text-[11px] text-gray-400">{{ jobs.length }}</span>
         </div>
-        <div>
-          <label class="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
-            Golden dataset
-          </label>
-          <button
-            type="button"
-            @click="fileInput?.click()"
-            class="w-full flex items-center justify-center gap-2 border-2 border-dashed border-border hover:border-primary-400 rounded-lg px-4 py-5 text-sm text-gray-500 hover:text-primary-700 transition-colors"
-          >
-            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
-            </svg>
-            {{ uploadedName || 'Upload golden.json (optional)' }}
-          </button>
-          <input ref="fileInput" type="file" accept=".json,application/json" class="hidden" @change="handleFile" />
-        </div>
+        <button
+          type="button"
+          @click="newEvaluation()"
+          class="w-full flex items-center justify-center gap-2 rounded-xl bg-primary-600 px-4 py-2 text-sm font-medium text-white shadow-card hover:bg-primary-700"
+        >
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
+          </svg>
+          New evaluation
+        </button>
       </div>
-    </BaseCard>
 
-    <div v-if="error" class="mb-6 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg text-sm">
-      {{ error }}
-    </div>
-
-    <div v-if="jobs.length === 0" class="text-center py-16">
-      <p class="text-sm font-semibold text-gray-900">No evaluations yet</p>
-      <p class="text-sm text-gray-500 mt-1">Select knowledge bases and click "Run evaluation"</p>
-    </div>
-
-    <template v-else>
-      <BaseCard class="p-4 mb-6">
-        <div class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">Evaluations</div>
-        <div class="space-y-2">
-          <button
+      <nav class="flex-1 overflow-y-auto scrollbar-thin px-2 pb-3">
+        <TransitionGroup name="list-stagger" tag="div" class="space-y-0.5">
+          <div
             v-for="job in jobs"
             :key="job.id"
-            type="button"
-            @click="selectedJobId = job.id"
+            role="button"
+            tabindex="0"
+            @click="selectJob(job.id)"
+            @keydown.enter="selectJob(job.id)"
             :class="[
-              'w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-left transition-colors',
-              selectedJobId === job.id ? 'bg-primary-50' : 'hover:bg-surface-secondary',
+              'flex items-center gap-3 rounded-xl px-2.5 py-2 cursor-pointer transition-colors',
+              !showForm && selectedJobId === job.id ? 'bg-primary-50' : 'hover:bg-surface-secondary',
             ]"
           >
-            <div class="min-w-0">
-              <div class="text-sm font-medium text-gray-800 truncate">
-                {{ new Date(job.created_at).toLocaleString() }}
+            <span
+              :class="[
+                'w-8 h-8 shrink-0 rounded-lg flex items-center justify-center',
+                job.status === 'completed' ? 'bg-primary-100 text-primary-700'
+                  : job.status === 'failed' ? 'bg-red-50 text-red-600'
+                    : 'bg-amber-50 text-amber-600',
+              ]"
+            >
+              <svg v-if="job.status === 'completed'" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 13h4l3 7 4-16 3 9h4" />
+              </svg>
+              <svg v-else-if="job.status === 'failed'" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 8v4m0 4h.01" />
+              </svg>
+              <BaseSpinner v-else size="sm" />
+            </span>
+            <span class="min-w-0 flex-1">
+              <span class="flex items-center justify-between gap-2">
+                <span class="truncate text-sm font-medium text-gray-800">{{ jobKBLabel(job) }}</span>
+                <span class="shrink-0 text-[11px] text-gray-400">{{ relativeTime(job.created_at) }}</span>
+              </span>
+              <span class="block truncate text-[11px] text-gray-400">
+                <template v-if="job.status === 'completed'">{{ headline(job) }}</template>
+                <template v-else-if="job.status === 'failed'"><span class="text-red-500">Failed</span></template>
+                <template v-else>Running…</template>
+              </span>
+            </span>
+          </div>
+        </TransitionGroup>
+
+        <div v-if="loaded && jobs.length === 0" class="px-4 py-10 text-center">
+          <p class="text-sm text-gray-500">No evaluations yet</p>
+          <p class="mt-1 text-xs text-gray-400">Run one to measure how well search finds the right passages.</p>
+        </div>
+      </nav>
+    </aside>
+
+    <!-- Main -->
+    <div class="flex-1 min-w-0 overflow-y-auto scrollbar-thin bg-gradient-to-b from-surface-secondary/60 to-white">
+      <!-- Mobile bar -->
+      <div class="lg:hidden sticky top-0 z-10 flex items-center gap-2 border-b border-border bg-white/90 px-3 py-2 backdrop-blur">
+        <button
+          type="button"
+          @click="sidebarOpen = true"
+          class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium text-gray-700 hover:bg-surface-tertiary"
+        >
+          <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h10M4 18h16" />
+          </svg>
+          Evaluations
+        </button>
+      </div>
+
+      <div v-if="!loaded" class="flex justify-center py-24"><BaseSpinner size="lg" /></div>
+
+      <!-- New evaluation -->
+      <div v-else-if="showForm" key="form" class="mx-auto max-w-3xl px-4 sm:px-8 py-8 space-y-6 animate-msg-in">
+        <header>
+          <h1 class="text-2xl font-semibold tracking-tight text-gray-900">New evaluation</h1>
+          <p class="mt-1 text-sm text-gray-500">
+            Measure how well search ranks the passages that answer each question, before and after reranking. It runs in the background.
+          </p>
+        </header>
+
+        <section class="rounded-2xl border border-border bg-white p-5 shadow-card space-y-5">
+          <div>
+            <p class="text-sm font-medium text-gray-900">Knowledge bases</p>
+            <p class="mb-2 text-xs text-gray-500">Leave empty to search all of yours.</p>
+            <KBSelector v-model="selectedKBs" :knowledge-bases="docStore.knowledgeBases" />
+          </div>
+
+          <div>
+            <p class="text-sm font-medium text-gray-900">Golden dataset</p>
+            <p class="mb-2 text-xs text-gray-500">
+              Questions with the text a correct passage must contain. Optional: without one, the server's built-in dataset is used.
+            </p>
+            <div
+              v-if="dataset"
+              class="flex items-center gap-3 rounded-xl border border-primary-200 bg-primary-50/60 px-4 py-3"
+            >
+              <span class="w-8 h-8 shrink-0 rounded-lg bg-primary-100 text-primary-700 flex items-center justify-center">
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6M7 4h7l5 5v11a1 1 0 01-1 1H7a1 1 0 01-1-1V5a1 1 0 011-1z" />
+                </svg>
+              </span>
+              <div class="min-w-0 flex-1">
+                <p class="truncate text-sm font-medium text-gray-900">{{ datasetName }}</p>
+                <p class="text-xs text-gray-500">{{ dataset.queries.length }} question{{ dataset.queries.length === 1 ? '' : 's' }}</p>
               </div>
-              <div class="text-xs text-gray-400 mt-0.5">{{ job.kb_ids ? `${job.kb_ids.split(',').length} KB(s)` : 'All your knowledge bases' }}</div>
+              <button type="button" @click="clearDataset" class="text-xs font-medium text-gray-500 hover:text-red-600">Remove</button>
             </div>
-            <BaseBadge :tone="jobTone(job.status)">{{ job.status }}</BaseBadge>
-          </button>
-        </div>
-      </BaseCard>
+            <button
+              v-else
+              type="button"
+              @click="fileInput?.click()"
+              @dragover.prevent="dragOver = true"
+              @dragleave="dragOver = false"
+              @drop.prevent="onDrop"
+              :class="[
+                'w-full flex flex-col items-center gap-1.5 rounded-xl border-2 border-dashed px-4 py-6 text-sm transition-colors',
+                dragOver ? 'border-primary-400 bg-primary-50 text-primary-700' : 'border-border text-gray-500 hover:border-primary-300 hover:text-primary-700',
+              ]"
+            >
+              <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+              </svg>
+              <span><span class="font-medium">Drop golden.json</span> or click to choose</span>
+            </button>
+            <input ref="fileInput" type="file" accept=".json,application/json" class="hidden" @change="onFilePicked" />
 
-      <div v-if="selectedJob?.status === 'pending' || selectedJob?.status === 'processing'" class="flex flex-col items-center justify-center py-16 gap-3">
-        <BaseSpinner size="lg" />
-        <p class="text-sm text-gray-500">Evaluation is running…</p>
+            <details class="mt-3 group">
+              <summary class="cursor-pointer select-none text-xs font-medium text-gray-500 hover:text-gray-800">Dataset format</summary>
+              <pre class="mt-2 overflow-x-auto rounded-lg bg-gray-900 p-3 text-[11px] leading-relaxed text-gray-100">{
+  "default_kb_ids": [],
+  "queries": [
+    { "query": "What year was the refund policy last updated?",
+      "evidence": ["2024"] }
+  ]
+}</pre>
+            </details>
+          </div>
+
+          <p v-if="formError" class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{{ formError }}</p>
+
+          <div class="flex items-center justify-end gap-2 border-t border-border pt-4">
+            <BaseButton v-if="jobs.length" variant="ghost" @click="composing = false">Cancel</BaseButton>
+            <BaseButton :loading="submitting" @click="submit">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 3l14 9-14 9V3z" />
+              </svg>
+              Run evaluation
+            </BaseButton>
+          </div>
+        </section>
       </div>
 
-      <div v-else-if="selectedJob?.status === 'failed'" class="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg text-sm">
-        {{ selectedJob.error }}
-      </div>
+      <!-- A run -->
+      <div v-else-if="selectedJob" :key="selectedJob.id" class="mx-auto max-w-5xl px-4 sm:px-8 py-8 space-y-6 animate-msg-in">
+        <header class="flex flex-col gap-4 sm:flex-row sm:items-start">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <h1 class="truncate text-2xl font-semibold tracking-tight text-gray-900">{{ jobKBLabel(selectedJob) }}</h1>
+              <span
+                :class="[
+                  'shrink-0 rounded-full px-2 py-0.5 text-xs font-medium',
+                  selectedJob.status === 'completed' ? 'bg-primary-100 text-primary-800'
+                    : selectedJob.status === 'failed' ? 'bg-red-100 text-red-700'
+                      : 'bg-amber-100 text-amber-800',
+                ]"
+              >
+                {{ selectedJob.status === 'completed' ? 'Completed' : selectedJob.status === 'failed' ? 'Failed' : 'Running' }}
+              </span>
+            </div>
+            <p class="mt-1 text-sm text-gray-500">
+              {{ new Date(selectedJob.created_at).toLocaleString() }}
+              <template v-if="report"> · {{ report.total_queries }} questions</template>
+            </p>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <BaseButton v-if="report" variant="secondary" @click="downloadReport(selectedJob)">
+              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3" />
+              </svg>
+              Download
+            </BaseButton>
+            <BaseButton v-if="!isActive(selectedJob)" @click="runAgain(selectedJob)">Run again</BaseButton>
+          </div>
+        </header>
 
-      <template v-else-if="report">
-        <div class="mb-8">
-          <h3 class="text-sm font-semibold text-gray-700 mb-3">Retrieval (pre-rerank)</h3>
-          <div class="grid grid-cols-2 sm:grid-cols-3 gap-4">
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">MRR</div>
-              <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.retrieval.mrr.toFixed(3) }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@1</div>
-              <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.retrieval.hit_at_1 }}/{{ report.retrieval.evaluated }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@5</div>
-              <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.retrieval.hit_at_5 }}/{{ report.retrieval.evaluated }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Precision@5</div>
-              <div class="text-2xl font-semibold text-gray-900 mt-1">{{ pct(report.retrieval.precision_at_5) }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">nDCG@5</div>
-              <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.retrieval.ndcg_at_5.toFixed(3) }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">MAP</div>
-              <div class="text-2xl font-semibold text-gray-900 mt-1">{{ report.retrieval.map.toFixed(3) }}</div>
-            </BaseCard>
+        <!-- Running -->
+        <div v-if="isActive(selectedJob)" class="flex flex-col items-center gap-4 rounded-2xl border border-border bg-white px-6 py-16 text-center shadow-card">
+          <div class="relative">
+            <span class="absolute inset-0 rounded-full bg-primary-200 animate-ping opacity-40" />
+            <span class="relative flex w-14 h-14 items-center justify-center rounded-full bg-primary-50 text-primary-700">
+              <BaseSpinner />
+            </span>
+          </div>
+          <div>
+            <p class="text-sm font-medium text-gray-900">Running the questions through search and reranking…</p>
+            <p class="mt-1 text-xs text-gray-500">Started {{ elapsed(selectedJob) }} ago · this page updates on its own</p>
           </div>
         </div>
 
-        <div v-if="report.reranked" class="mb-8">
-          <h3 class="text-sm font-semibold text-gray-700 mb-3">After reranking</h3>
-          <div class="grid grid-cols-2 sm:grid-cols-3 gap-4">
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">MRR</div>
-              <div class="text-2xl font-semibold text-primary-700 mt-1">{{ report.reranked.mrr.toFixed(3) }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@1</div>
-              <div class="text-2xl font-semibold text-primary-700 mt-1">{{ report.reranked.hit_at_1 }}/{{ report.reranked.evaluated }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Hit@5</div>
-              <div class="text-2xl font-semibold text-primary-700 mt-1">{{ report.reranked.hit_at_5 }}/{{ report.reranked.evaluated }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">Precision@5</div>
-              <div class="text-2xl font-semibold text-primary-700 mt-1">{{ pct(report.reranked.precision_at_5) }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">nDCG@5</div>
-              <div class="text-2xl font-semibold text-primary-700 mt-1">{{ report.reranked.ndcg_at_5.toFixed(3) }}</div>
-            </BaseCard>
-            <BaseCard class="p-4">
-              <div class="text-xs text-gray-500 uppercase tracking-wider font-semibold">MAP</div>
-              <div class="text-2xl font-semibold text-primary-700 mt-1">{{ report.reranked.map.toFixed(3) }}</div>
-            </BaseCard>
-          </div>
+        <!-- Failed -->
+        <div v-else-if="selectedJob.status === 'failed'" class="rounded-2xl border border-red-200 bg-red-50 px-5 py-4">
+          <p class="text-sm font-medium text-red-800">The evaluation failed</p>
+          <p class="mt-1 text-sm text-red-700">{{ selectedJob.error || 'No error message was recorded.' }}</p>
         </div>
 
-        <BaseCard class="overflow-hidden">
-          <div class="px-5 py-3 border-b border-border bg-surface-secondary text-xs font-semibold text-gray-500 uppercase tracking-wider">
-            Queries ({{ report.retrieval.evaluated }} evaluated · {{ report.skipped }} skipped)
-          </div>
-          <div class="divide-y divide-border">
-            <div v-for="(r, i) in report.results" :key="i" class="px-5 py-4">
-              <div class="flex items-start justify-between gap-4">
-                <div class="min-w-0">
-                  <div class="text-sm text-gray-800">{{ r.query }}</div>
-                  <div class="text-xs text-gray-400 mt-1">
-                    {{ r.retrieved }} retrieved
-                    <template v-if="r.error"> · {{ r.error }}</template>
+        <!-- Results -->
+        <template v-else-if="report">
+          <section>
+            <div class="mb-3 flex items-baseline justify-between gap-3">
+              <h2 class="text-sm font-semibold text-gray-900">Metrics</h2>
+              <p class="text-xs text-gray-500">
+                {{ report.retrieval.evaluated }} evaluated<template v-if="report.skipped"> · {{ report.skipped }} skipped</template>
+              </p>
+            </div>
+            <div class="grid grid-cols-2 gap-3 md:grid-cols-3">
+              <div
+                v-for="(def, i) in METRICS"
+                :key="def.key"
+                :style="{ animationDelay: `${i * 50}ms` }"
+                :title="def.help"
+                class="animate-source-in rounded-xl border border-border bg-white p-4"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <p class="text-xs font-medium text-gray-500">{{ def.label }}</p>
+                  <span
+                    v-if="report.reranked && formatDelta(report.retrieval, report.reranked, def)"
+                    :class="[
+                      'rounded-full px-1.5 py-px text-[10px] font-semibold tabular-nums',
+                      report.reranked[def.key] > report.retrieval[def.key] ? 'bg-primary-100 text-primary-800' : 'bg-red-100 text-red-700',
+                    ]"
+                  >
+                    {{ formatDelta(report.retrieval, report.reranked, def) }}
+                  </span>
+                </div>
+                <p class="mt-1 text-2xl font-semibold tabular-nums text-gray-900">
+                  {{ formatMetric(report.reranked || report.retrieval, def) }}
+                </p>
+                <div class="mt-3 space-y-1.5">
+                  <div class="flex items-center gap-2">
+                    <span class="w-14 shrink-0 text-[10px] text-gray-400">Search</span>
+                    <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-tertiary">
+                      <div class="h-full rounded-full bg-gray-400 transition-all duration-700" :style="{ width: `${metricFraction(report.retrieval, def) * 100}%` }" />
+                    </div>
+                    <span class="w-12 shrink-0 text-right text-[10px] tabular-nums text-gray-500">{{ formatMetric(report.retrieval, def) }}</span>
+                  </div>
+                  <div v-if="report.reranked" class="flex items-center gap-2">
+                    <span class="w-14 shrink-0 text-[10px] text-gray-400">Reranked</span>
+                    <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-tertiary">
+                      <div class="h-full rounded-full bg-primary-500 transition-all duration-700" :style="{ width: `${metricFraction(report.reranked, def) * 100}%` }" />
+                    </div>
+                    <span class="w-12 shrink-0 text-right text-[10px] tabular-nums text-gray-500">{{ formatMetric(report.reranked, def) }}</span>
                   </div>
                 </div>
-                <BaseBadge :tone="r.error ? 'neutral' : r.relevant ? 'success' : 'danger'">
-                  {{ rankLabel(r) }}
-                </BaseBadge>
               </div>
-              <div v-if="r.preview?.length" class="mt-3 space-y-1.5">
-                <div
-                  v-for="(p, pi) in r.preview"
-                  :key="pi"
-                  class="bg-surface-secondary border border-border rounded-md px-3 py-2 text-xs text-gray-500"
+            </div>
+            <p class="mt-2 text-[11px] text-gray-400">
+              Large numbers show the final result{{ report.reranked ? ' after reranking' : '' }}. Hover a card for what it measures.
+            </p>
+          </section>
+
+          <section>
+            <div class="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+              <div class="inline-flex flex-wrap rounded-lg bg-surface-tertiary p-0.5 self-start">
+                <button
+                  v-for="tab in filterTabs"
+                  :key="tab.key"
+                  type="button"
+                  @click="filter = tab.key"
+                  :class="[
+                    'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                    filter === tab.key ? 'bg-white text-gray-900 shadow-card' : 'text-gray-500 hover:text-gray-800',
+                  ]"
                 >
-                  <span class="font-mono text-gray-400">#{{ pi + 1 }}</span> {{ p }}
+                  {{ tab.label }} <span class="tabular-nums text-gray-400">{{ tab.n }}</span>
+                </button>
+              </div>
+              <div class="relative sm:ml-auto sm:w-64">
+                <svg class="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                </svg>
+                <input
+                  v-model="queryFilter"
+                  placeholder="Find a question"
+                  class="w-full rounded-lg border border-border bg-white pl-8 pr-2.5 py-1.5 text-xs outline-none focus:border-primary-400"
+                />
+              </div>
+            </div>
+
+            <div class="overflow-hidden rounded-2xl border border-border bg-white">
+              <div v-if="visibleResults.length === 0" class="px-5 py-10 text-center text-sm text-gray-400">No questions match</div>
+              <div v-for="{ res, index, outcome } in visibleResults" :key="index" class="border-b border-border last:border-b-0">
+                <button
+                  type="button"
+                  @click="toggle(index)"
+                  class="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-surface-secondary/60"
+                >
+                  <svg
+                    :class="['w-3.5 h-3.5 shrink-0 text-gray-400 transition-transform', expanded.has(index) ? 'rotate-90' : '']"
+                    fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                  >
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+                  </svg>
+                  <span class="min-w-0 flex-1">
+                    <span class="block truncate text-sm text-gray-800">{{ res.query }}</span>
+                    <span v-if="res.error" class="block truncate text-xs text-gray-400">{{ res.error }}</span>
+                  </span>
+                  <span v-if="!res.error" class="hidden shrink-0 items-center gap-1 text-xs tabular-nums text-gray-500 sm:flex" title="Rank of the first relevant passage">
+                    {{ rankText(res.relevant ? res.first_relevant_rank : 0) }}
+                    <template v-if="report.reranked">
+                      <svg class="w-3 h-3 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14m-4-4l4 4-4 4" />
+                      </svg>
+                      <span :class="outcome === 'better' ? 'text-primary-700 font-semibold' : outcome === 'worse' ? 'text-red-600 font-semibold' : ''">
+                        {{ rankText(res.relevant ? res.reranked_first_relevant_rank : 0) }}
+                      </span>
+                    </template>
+                  </span>
+                  <span :class="['shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', outcomeStyle[outcome].cls]">
+                    {{ outcomeStyle[outcome].label }}
+                  </span>
+                </button>
+                <div v-if="expanded.has(index)" class="space-y-1.5 bg-surface-secondary/40 px-4 pb-4 pl-10 animate-msg-in">
+                  <p class="pt-1 text-xs text-gray-500">{{ res.retrieved }} passage{{ res.retrieved === 1 ? '' : 's' }} retrieved</p>
+                  <div
+                    v-for="(p, pi) in res.preview || []"
+                    :key="pi"
+                    :class="[
+                      'rounded-lg border bg-white px-3 py-2 text-xs text-gray-600',
+                      res.relevant && pi + 1 === res.first_relevant_rank ? 'border-primary-300' : 'border-border',
+                    ]"
+                  >
+                    <span class="mr-1 font-mono text-gray-400">#{{ pi + 1 }}</span>{{ p }}
+                  </div>
+                  <p v-if="!res.preview?.length" class="text-xs text-gray-400">No passage previews were saved for this question.</p>
                 </div>
               </div>
             </div>
-          </div>
-        </BaseCard>
-      </template>
-    </template>
+          </section>
+        </template>
+      </div>
+    </div>
   </div>
 </template>

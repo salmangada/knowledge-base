@@ -86,7 +86,7 @@ func TestEval_SyncAndJobRequireEmbeddingAndModel(t *testing.T) {
 
 func TestEvalJob_UsesOwnerKeys(t *testing.T) {
 	keys := &fakeKeys{}
-	ctx, err := jobContext(keys, "owner-7")
+	ctx, err := jobContext(keys, "owner-7", "job-1")
 	if err != nil || ctx == nil {
 		t.Fatalf("ctx=%v err=%v", ctx, err)
 	}

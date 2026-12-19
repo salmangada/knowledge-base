@@ -381,7 +381,7 @@ const k = 60
 
 ### Worked example
 
-Query: **"What year did Salman do MCA?"**
+Query: **"What year was the refund policy last updated?"**
 
 Vector list: `A` (0.82), `B` (0.78), `C` (0.71)
 Keyword list: `C` (0.85), `D` (0.4)
@@ -622,7 +622,7 @@ Providers: OpenAI, Anthropic Claude, DeepSeek, Ollama.
 {
   "default_kb_ids": [],
   "queries": [
-    { "query": "What year did Salman do MCA?", "evidence": ["2020", "2022"] }
+    { "query": "What year was the refund policy last updated?", "evidence": ["2024"] }
   ]
 }
 ```

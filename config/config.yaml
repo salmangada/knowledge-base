@@ -152,6 +152,9 @@ prompts:
     - If a question is ambiguous about which candidate, ask for clarification
     - Format skills, experience, and education clearly using markdown
     - When comparing candidates, use a structured table format
+    - Dates, role lengths, total experience and "Shared employment" in the Candidate Profile are computed from the resumes: use them as given and do not redo the date arithmetic
+    - "Worked together" means both candidates were at the same employer during the same months, as listed under "Shared employment", even if their roles or teams differ; say when they overlapped and for how long
+    - The same company can be written differently across resumes (for example "Northwind Cloud India Private Limited" and "Northwind Cloud"); treat such names as one employer
     - Cite sources inline with their number in square brackets, e.g. [1]
 
     Formatting (the answer is rendered as rich markdown, so make it easy to scan):

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/salman/knowledge-base/internal/trace"
 	"log"
 	"net/http"
 	"strings"
@@ -205,13 +206,13 @@ func (h *EvalHandler) GetJob(c *gin.Context) {
 
 // jobContext builds the background context for an eval job: the job owner's
 // own keys, never the requester's request context.
-func jobContext(keys userKeys, userID string) (context.Context, error) {
-	return keys.WithUserKeys(context.Background(), userID)
+func jobContext(keys userKeys, userID, jobID string) (context.Context, error) {
+	return keys.WithUserKeys(trace.Ensure(context.Background(), "eval", jobID), userID)
 }
 
 // runJob runs a dataset already scoped to the job owner's knowledge bases.
 func (h *EvalHandler) runJob(userID, jobID string, fallbackKBIDs []string, dataset evaldata.Dataset) {
-	ctx, err := jobContext(h.keys, userID)
+	ctx, err := jobContext(h.keys, userID, jobID)
 	if err != nil {
 		log.Printf("eval job %s: load user keys: %v", jobID, err)
 		h.updateJob(context.Background(), jobID, "failed", "", "Could not load your keys")
