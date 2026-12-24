@@ -50,11 +50,18 @@ type SearchRequest struct {
 }
 
 func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]*vectorstore.SearchResult, error) {
+	return s.HybridSearchInDocs(ctx, query, kbIDs, nil, topK)
+}
+
+// HybridSearchInDocs is HybridSearch limited to the documents in docIDs; an
+// empty docIDs searches the whole knowledge bases. Every source (vector,
+// keyword, graph and query expansion) applies the same scope.
+func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]*vectorstore.SearchResult, error) {
 	if topK <= 0 {
 		topK = s.config.Conversation.EmbeddingTopK
 	}
 
-	trace.Logf(ctx, "HybridSearch: query=%q, kbIDs=%v, topK=%d", query, kbIDs, topK)
+	trace.Logf(ctx, "HybridSearch: query=%q, kbIDs=%v, docIDs=%v, topK=%d", query, kbIDs, docIDs, topK)
 
 	// Step 1: Embed the query
 	queryVector, err := s.embedding.Embed(ctx, query)
@@ -72,8 +79,10 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	threshold := s.config.Conversation.VectorThreshold
 	trace.Logf(ctx, "HybridSearch: dimension=%d, threshold=%f", dimension, threshold)
 
-	// Step 1.5: Resolve candidate document IDs (for resume-type KBs)
-	candidateDocIDs := s.resolveCandidateDocIDs(ctx, query, kbIDs)
+	// Step 1.5: Resolve candidate document IDs (for resume-type KBs). They
+	// narrow only the vector search, as before; the caller's docIDs scope
+	// applies to every source.
+	candidateDocIDs := scopeDocIDs(s.resolveCandidateDocIDs(ctx, query, kbIDs), docIDs)
 	if len(candidateDocIDs) > 0 {
 		trace.Logf(ctx, "HybridSearch: resolved candidate doc IDs: %v", candidateDocIDs)
 	}
@@ -106,7 +115,7 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			keywordResults = s.keywordSearch(ctx, query, kbIDs, topK)
+			keywordResults = s.keywordSearch(ctx, query, kbIDs, docIDs, topK)
 			if len(keywordResults) > 0 {
 				trace.Logf(ctx, "Keyword search returned %d results", len(keywordResults))
 			}
@@ -118,7 +127,7 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			graphResults = s.searchGraph(ctx, query, kbIDs)
+			graphResults = inDocs(s.searchGraph(ctx, query, kbIDs), docIDs)
 		}()
 	}
 
@@ -127,7 +136,7 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	// Step 5: Query expansion if vector recall is low
 	if s.config.Conversation.EnableQueryExpansion && QueryExpansionAllowed(ctx) && len(vectorResults) < max(1, topK/2) {
 		trace.Logf(ctx, "Low recall (%d < %d), expanding query", len(vectorResults), topK/2)
-		expansionResults := s.expandAndSearch(ctx, query, kbIDs, topK, dimension, threshold)
+		expansionResults := s.expandAndSearch(ctx, query, kbIDs, docIDs, topK, dimension, threshold)
 		if len(expansionResults) > 0 {
 			trace.Logf(ctx, "Query expansion added %d results", len(expansionResults))
 			vectorResults = append(vectorResults, expansionResults...)
@@ -147,6 +156,47 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	}
 
 	return allResults, nil
+}
+
+// scopeDocIDs combines the resume candidates found from the query with the
+// caller's document scope. With a scope, candidates outside it are dropped;
+// if none remain, the scope itself is used, so a scoped search never widens.
+func scopeDocIDs(candidates, scope []string) []string {
+	if len(scope) == 0 {
+		return candidates
+	}
+	in := make(map[string]bool, len(scope))
+	for _, id := range scope {
+		in[id] = true
+	}
+	var both []string
+	for _, id := range candidates {
+		if in[id] {
+			both = append(both, id)
+		}
+	}
+	if len(both) > 0 {
+		return both
+	}
+	return scope
+}
+
+// inDocs keeps the results of the given documents; an empty docIDs keeps all.
+func inDocs(results []*vectorstore.SearchResult, docIDs []string) []*vectorstore.SearchResult {
+	if len(docIDs) == 0 {
+		return results
+	}
+	in := make(map[string]bool, len(docIDs))
+	for _, id := range docIDs {
+		in[id] = true
+	}
+	kept := results[:0]
+	for _, r := range results {
+		if in[r.DocumentID] {
+			kept = append(kept, r)
+		}
+	}
+	return kept
 }
 
 // hydrateResults fills the text and metadata of vector hits from Postgres,
@@ -251,8 +301,8 @@ func fuseRRF(sources ...[]*vectorstore.SearchResult) []*vectorstore.SearchResult
 }
 
 // keywordSearch performs PostgreSQL full-text search and converts results to SearchResult
-func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs []string, topK int) []*vectorstore.SearchResult {
-	ftResults, err := s.chunkRepo.FullTextSearch(ctx, query, kbIDs, topK)
+func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) []*vectorstore.SearchResult {
+	ftResults, err := s.chunkRepo.FullTextSearch(ctx, query, kbIDs, docIDs, topK)
 	if err != nil {
 		trace.Logf(ctx, "Keyword search error: %v", err)
 		return nil
@@ -336,7 +386,7 @@ func normalizeKeywordScores(results []repository.FullTextResult) []float64 {
 }
 
 // expandAndSearch generates query variants and re-searches with relaxed threshold
-func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs []string, topK int, dimension int, threshold float64) []*vectorstore.SearchResult {
+func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int, dimension int, threshold float64) []*vectorstore.SearchResult {
 	expansions := expandQueries(query)
 	if len(expansions) == 0 {
 		return nil
@@ -365,7 +415,7 @@ func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs
 
 			// Search each KB
 			for _, kbID := range kbIDs {
-				results, err := s.qdrant.Search(ctx, dimension, vec, topK, relaxedThreshold, kbID)
+				results, err := s.qdrant.Search(ctx, dimension, vec, topK, relaxedThreshold, kbID, docIDs...)
 				if err != nil {
 					trace.Logf(ctx, "Expansion search error for KB %s: %v", kbID, err)
 					continue

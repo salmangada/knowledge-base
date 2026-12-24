@@ -232,6 +232,7 @@ const (
 		FROM chunks c` + searchableDocJoin + `
 		WHERE c.search_vector @@ websearch_to_tsquery('english', $1)
 			AND c.knowledge_base_id = ANY($2)
+			AND (cardinality($4::text[]) = 0 OR c.document_id = ANY($4))
 		ORDER BY rank DESC
 		LIMIT $3`
 )

@@ -11,6 +11,7 @@ conversation:
   enable_rewrite: true
   enable_rerank: true
   enable_query_expansion: true
+  enable_planner: true
   keyword_threshold: 0.1
 
 knowledge_base:

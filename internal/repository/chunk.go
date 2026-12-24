@@ -36,7 +36,9 @@ type ChunkRepository interface {
 	// Overlapping windows share rows; the result is ordered by document and
 	// chunk_index. Unknown IDs are skipped.
 	ListWindows(ctx context.Context, ids []string, radius int) ([]*models.Chunk, error)
-	FullTextSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]FullTextResult, error)
+	// FullTextSearch ranks chunks of the given knowledge bases by keyword
+	// match. A non-empty docIDs limits it to those documents.
+	FullTextSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]FullTextResult, error)
 }
 
 type chunkRepository struct {
@@ -152,12 +154,15 @@ func (r *chunkRepository) ListWindows(ctx context.Context, ids []string, radius 
 	return chunks, err
 }
 
-func (r *chunkRepository) FullTextSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]FullTextResult, error) {
+func (r *chunkRepository) FullTextSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]FullTextResult, error) {
 	if len(kbIDs) == 0 || query == "" {
 		return nil, nil
 	}
+	if docIDs == nil {
+		docIDs = []string{} // cardinality(NULL) is NULL, not 0
+	}
 
 	var results []FullTextResult
-	err := r.db.SelectContext(ctx, &results, ChunkFullTextSearch, query, pq.Array(kbIDs), topK)
+	err := r.db.SelectContext(ctx, &results, ChunkFullTextSearch, query, pq.Array(kbIDs), topK, pq.Array(docIDs))
 	return results, err
 }

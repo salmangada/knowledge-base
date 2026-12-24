@@ -22,8 +22,10 @@ func NewChatHandler(chatSvc *service.ChatService, settingsSvc userKeys) *ChatHan
 type chatRequest struct {
 	Query            string   `json:"query" binding:"required"`
 	KnowledgeBaseIDs []string `json:"knowledge_base_ids"`
-	Model            string   `json:"model,omitempty"`
-	Provider         string   `json:"provider,omitempty"`
+	// DocumentIDs optionally limits the chat to these documents.
+	DocumentIDs []string `json:"document_ids"`
+	Model       string   `json:"model,omitempty"`
+	Provider    string   `json:"provider,omitempty"`
 }
 
 func (h *ChatHandler) Chat(c *gin.Context) {
@@ -45,11 +47,17 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 		writeChatError(c, err)
 		return
 	}
+	docIDs, kbIDs, err := h.chatSvc.AuthorizeDocuments(ctx, userID, req.DocumentIDs, kbIDs)
+	if err != nil {
+		writeChatError(c, err)
+		return
+	}
 
 	chatReq := &service.ChatRequest{
 		SessionID:        sessionID,
 		Query:            req.Query,
 		KnowledgeBaseIDs: kbIDs,
+		DocumentIDs:      docIDs,
 		Model:            req.Model,
 		Provider:         req.Provider,
 	}

@@ -554,19 +554,71 @@ similar), MMR picks A first, then C (diverse) before B.
 `internal/service/chat.go` → `StreamChat`:
 
 ```
-Load history → Rewrite query → HybridSearch → Add history refs
-     → Rerank → Merge/expand → Filter top-K → Format context
-     → Stream answer (SSE) → Save messages
+Load history → Plan ─┬─ lookup ──── HybridSearch (in scope) → Add history refs → Rerank
+                     │                → Merge/expand → Filter top-K → Small docs whole
+                     ├─ summarize ─┐
+                     ├─ compare ───┴─ Gather documents (equal share each)
+                     └─ clarify ──── Reply with a question (no retrieval, no model call)
+     → Format context (+ task note) → Stream answer (SSE) → Save messages
 ```
 
+### Planner
+
+Not every question is a search for passages. "Summarize the doc" needs whole
+documents (and, with several, which one?); "what do these 2 docs suggest?"
+needs each of two documents, not a global top 5 that may all come from one.
+Instead of a code path per wording, one model call (`planner.go`) decides
+*what* is asked, and a few fixed operations decide *how* to fetch it:
+
+| Operation | Context |
+|---|---|
+| `lookup` | Today's search, optionally limited to documents (`HybridSearchInDocs`: vector, keyword, graph and expansion all honour the scope) |
+| `summarize` | Each document whole if it fits its share of 24k chars; otherwise its outline (every section heading) plus excerpts spread across it |
+| `compare` | As `summarize`, with an equal share per document (up to 4), plus the passages of each that best match the question |
+| `clarify` | None. The reply asks which document is meant and names the likeliest |
+
+The planner sees the question, the conversation, and a **catalog** of the
+KBs' ready documents with short ids (`D1: Kafka.pdf (selected)`,
+`D2: Redis.md (cited)`): *selected* are the `document_ids` the client sent
+with the question; *cited* are the documents of the previous answer's
+references, which is what "these" or "it" usually means. It replies with JSON:
+
+```json
+{"operation": "compare", "documents": ["D1", "D2"], "query": "What do Kafka.pdf and Redis.md suggest?", "clarify": ""}
+```
+
+`resolvePlan` then applies the rules, so a wrong reply cannot widen the scope:
+ids are matched to the catalog (unknown ones dropped); a selection is a hard
+limit; an operation without documents takes the implied ones (the only
+document, the single cited one, the cited ones, or a small KB's documents) or
+becomes `clarify`; an unknown operation is `lookup`.
+
+Cost: the planner replaces the rewrite call for follow-ups, so they make no
+extra call. A first question only calls it when its wording may need more
+than a lookup (`needsPlanning`: summary, overview, compare, "this document",
+"these", …); otherwise it is a lookup at once, as before. If the planner
+fails or replies with something unreadable, the question is a lookup (with
+the old rewrite). `conversation.enable_planner: false` turns it off.
+
+For long documents the excerpts are a stand-in for stored summaries: the task
+note tells the answer model what it was given, so it says when a summary is
+based on excerpts. Excerpts are picked with `spreadOrder` (0, n/2, n/4, 3n/4,
+…) after the section openings, so any budget covers the whole document rather
+than its first pages.
+
 ### Streamed events
+
+The request body is `{query, knowledge_base_ids, document_ids?, provider?, model?}`.
+`document_ids` (optional) limits the chat to those documents; each must belong
+to the user and to one of the given KBs (else 404), and with no KBs given the
+documents' own are used.
 
 `POST /api/v1/chat/:session_id` streams Server-Sent Events. Each event is
 `{"type": ..., "data": ...}`:
 
 | Type | Data | When |
 |---|---|---|
-| `thinking` | `{content}` — a stage label | "Understanding your question", "Searching your knowledge base", "Ranking N passages", "Writing the answer" |
+| `thinking` | `{content}` — a stage label | "Understanding your question", "Searching your knowledge base", "Reading Kafka.pdf", "Comparing A, B", "Ranking N passages", "Writing the answer" |
 | `references` | `{references: [...]}` — chunk text, `document_title`, `chunk_index`, `match_type`, `score` | Once, before the answer |
 | `stream` | `{content}` — answer tokens | Repeatedly |
 | `complete` / `error` | — / `{message}` | Once, at the end |
@@ -816,6 +868,7 @@ Reading the results (the run above is one local DocReader process):
 | `enable_rewrite` | LLM query rewrite | true |
 | `enable_rerank` | reranking enabled | true |
 | `enable_query_expansion` | local query expansion | true |
+| `enable_planner` | plan each question: lookup, summarize, compare or clarify | true |
 | `BATCH_EMBED_SIZE` | embeddings per batch | 5 |
 | `CONCURRENCY_POOL_SIZE` | embedding goroutine pool | 5 |
 | `RERANKER_URL` | cross-encoder endpoint | empty = LLM fallback |

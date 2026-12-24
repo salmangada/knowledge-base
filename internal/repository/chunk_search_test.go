@@ -77,7 +77,7 @@ func TestFullTextSearchOnlyReturnsReadyDocuments(t *testing.T) {
 	docRepo, chunkRepo := NewDocumentRepository(db), NewChunkRepository(db)
 	chunkIDs := seedSearchDocs(t, ctx, docRepo, chunkRepo)
 
-	got, err := chunkRepo.FullTextSearch(ctx, "kafka", []string{"kb1"}, 10)
+	got, err := chunkRepo.FullTextSearch(ctx, "kafka", []string{"kb1"}, nil, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,5 +88,36 @@ func TestFullTextSearchOnlyReturnsReadyDocuments(t *testing.T) {
 	sort.Strings(ids)
 	if len(ids) != 1 || ids[0] != chunkIDs["ready"] {
 		t.Fatalf("keyword search returned %v, want only %s (the ready document)", ids, chunkIDs["ready"])
+	}
+}
+
+func TestFullTextSearchLimitedToDocuments(t *testing.T) {
+	db := newMigratedTestDB(t)
+	ctx := context.Background()
+	docRepo, chunkRepo := NewDocumentRepository(db), NewChunkRepository(db)
+
+	docs := map[string]string{} // label -> document ID
+	for _, label := range []string{"a", "b"} {
+		d := newTestDoc("u1", "kb1", models.DocStatusReady)
+		if err := docRepo.Create(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+		docs[label] = d.ID
+		c := &models.Chunk{ID: uuid.NewString(), DocumentID: d.ID, KnowledgeBaseID: "kb1", Content: "kafka partitions " + label, Metadata: "{}", CreatedAt: time.Now()}
+		if err := chunkRepo.BatchCreate(ctx, []*models.Chunk{c}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	all, err := chunkRepo.FullTextSearch(ctx, "kafka", []string{"kb1"}, []string{}, 10)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("unscoped search = %d results, %v; want both documents", len(all), err)
+	}
+	only, err := chunkRepo.FullTextSearch(ctx, "kafka", []string{"kb1"}, []string{docs["b"]}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(only) != 1 || only[0].DocumentID != docs["b"] {
+		t.Fatalf("scoped search returned %d results; want only document b", len(only))
 	}
 }

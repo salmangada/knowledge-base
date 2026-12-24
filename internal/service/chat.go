@@ -62,8 +62,11 @@ type ChatRequest struct {
 	SessionID        string   `json:"session_id"`
 	Query            string   `json:"query"`
 	KnowledgeBaseIDs []string `json:"knowledge_base_ids"`
-	Model            string   `json:"model,omitempty"`
-	Provider         string   `json:"provider,omitempty"`
+	// DocumentIDs are documents the user selected for this question. They
+	// limit every search and are what "this document" means.
+	DocumentIDs []string `json:"document_ids,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	Provider    string   `json:"provider,omitempty"`
 }
 
 type chatPipelineContext struct {
@@ -73,6 +76,9 @@ type chatPipelineContext struct {
 	history        []llm.Message
 	rawMessages    []*models.Message // Raw messages for history reference extraction
 	rewrittenQuery string
+	plan           *QueryPlan
+	catalog        []catalogDoc // documents the planner chose from
+	taskNote       string       // what the context is, for summaries and comparisons
 	searchResults  []*vectorstore.SearchResult
 	rerankResults  []*vectorstore.SearchResult
 	finalContext   string
@@ -92,7 +98,45 @@ func (s *ChatService) AuthorizeChat(ctx context.Context, userID, sessionID strin
 	return RequireOwnedKBs(ctx, s.kbRepo, userID, kbIDs)
 }
 
-// StreamChat runs the chat pipeline. Callers must pass AuthorizeChat first.
+// AuthorizeDocuments checks the documents a user selected for a chat: each
+// must exist, belong to userID and, when knowledge bases are given, be in one
+// of them. With no knowledge bases, the documents' own are used. It returns
+// the document IDs (deduplicated, in order) and the knowledge bases to
+// search, or ErrDocNotFound.
+func (s *ChatService) AuthorizeDocuments(ctx context.Context, userID string, docIDs, kbIDs []string) ([]string, []string, error) {
+	docIDs = uniqueIDs(docIDs)
+	if len(docIDs) == 0 {
+		return nil, kbIDs, nil
+	}
+	if s.docRepo == nil {
+		return nil, nil, ErrDocNotFound
+	}
+	allowed := map[string]bool{}
+	for _, id := range kbIDs {
+		allowed[id] = true
+	}
+	var docKBs []string
+	for _, id := range docIDs {
+		doc, err := s.docRepo.GetByID(ctx, id)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				return nil, nil, ErrDocNotFound
+			}
+			return nil, nil, err
+		}
+		if doc.UserID != userID || (len(kbIDs) > 0 && !allowed[doc.KnowledgeBaseID]) {
+			return nil, nil, ErrDocNotFound
+		}
+		docKBs = append(docKBs, doc.KnowledgeBaseID)
+	}
+	if len(kbIDs) == 0 {
+		kbIDs = uniqueIDs(docKBs)
+	}
+	return docIDs, kbIDs, nil
+}
+
+// StreamChat runs the chat pipeline. Callers must pass AuthorizeChat (and,
+// with selected documents, AuthorizeDocuments) first.
 func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID string, eventBus *event.EventBus) error {
 	req.Provider, req.Model = applyPreferences(ctx, s.llmClients, req.Provider, req.Model)
 
@@ -116,45 +160,33 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 		return fmt.Errorf("load history: %w", err)
 	}
 
-	// Stage 2: Rewrite query for context resolution
-	if len(pCtx.history) > 0 && s.config.Conversation.EnableRewrite {
+	// Stage 2: Plan the answer: a lookup, a summary, a comparison or a
+	// clarifying question, and over which documents. For follow-ups this also
+	// makes the question self-contained (it replaces the rewrite call).
+	if len(pCtx.history) > 0 && (s.config.Conversation.EnableRewrite || s.config.Conversation.EnablePlanner) {
 		emitThinking(ctx, eventBus, "Understanding your question")
 	}
-	if err := s.rewriteQuery(ctx, pCtx); err != nil {
-		trace.Logf(ctx, "Query rewrite failed (using original): %v", err)
-		pCtx.rewrittenQuery = req.Query
-	}
+	pCtx.plan = s.planQuestion(ctx, pCtx)
+	pCtx.rewrittenQuery = pCtx.plan.Query
 
-	// Stage 3: Hybrid search (vector + keyword + graph)
-	if len(req.KnowledgeBaseIDs) > 0 {
-		emitThinking(ctx, eventBus, "Searching your knowledge base")
-		if err := s.search(ctx, pCtx); err != nil {
-			trace.Logf(ctx, "Search failed: %v", err)
+	switch pCtx.plan.Op {
+	case PlanClarify:
+		return s.replyDirectly(ctx, pCtx, pCtx.plan.Clarify)
+
+	case PlanSummarize, PlanCompare:
+		emitThinking(ctx, eventBus, planThinking(pCtx.plan, pCtx.catalog))
+		s.gatherDocuments(ctx, pCtx, pCtx.plan)
+		if len(pCtx.rerankResults) == 0 {
+			// None of the documents could be read: search instead of
+			// answering without context.
+			trace.Logf(ctx, "No document context gathered; falling back to lookup")
+			pCtx.taskNote = ""
+			s.runLookup(ctx, pCtx)
 		}
+
+	default:
+		s.runLookup(ctx, pCtx)
 	}
-
-	// Stage 3.5: Add history references for continuity
-	s.addHistoryReferences(ctx, pCtx)
-
-	// Stage 4: Rerank results
-	if len(pCtx.searchResults) > 0 && s.config.Conversation.EnableRerank {
-		emitThinking(ctx, eventBus, fmt.Sprintf("Ranking %d passages", len(pCtx.searchResults)))
-		if err := s.rerank(ctx, pCtx); err != nil {
-			trace.Logf(ctx, "Rerank failed (using original order): %v", err)
-			pCtx.rerankResults = pCtx.searchResults
-		}
-	} else {
-		pCtx.rerankResults = pCtx.searchResults
-	}
-
-	// Stage 4.5: Merge & Expand short chunks with neighbors
-	s.mergeAndExpandChunks(ctx, pCtx)
-
-	// Stage 5: Filter top-K
-	s.filterTopK(pCtx)
-
-	// Stage 5.5: Send short documents whole instead of as fragments
-	s.expandSmallDocuments(ctx, pCtx)
 
 	// Emit references (with document titles so the UI can label sources)
 	s.buildReferences(ctx, pCtx)
@@ -183,6 +215,44 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	}
 
 	return nil
+}
+
+// runLookup is the search path: hybrid search over the plan's scope, earlier
+// answers' sources, rerank, neighbour expansion, top-K and whole small
+// documents.
+func (s *ChatService) runLookup(ctx context.Context, pCtx *chatPipelineContext) {
+	eventBus := pCtx.eventBus
+
+	// Stage 3: Hybrid search (vector + keyword + graph)
+	if len(pCtx.request.KnowledgeBaseIDs) > 0 {
+		emitThinking(ctx, eventBus, "Searching your knowledge base")
+		if err := s.search(ctx, pCtx); err != nil {
+			trace.Logf(ctx, "Search failed: %v", err)
+		}
+	}
+
+	// Stage 3.5: Add history references for continuity
+	s.addHistoryReferences(ctx, pCtx)
+
+	// Stage 4: Rerank results
+	if len(pCtx.searchResults) > 0 && s.config.Conversation.EnableRerank {
+		emitThinking(ctx, eventBus, fmt.Sprintf("Ranking %d passages", len(pCtx.searchResults)))
+		if err := s.rerank(ctx, pCtx); err != nil {
+			trace.Logf(ctx, "Rerank failed (using original order): %v", err)
+			pCtx.rerankResults = pCtx.searchResults
+		}
+	} else {
+		pCtx.rerankResults = pCtx.searchResults
+	}
+
+	// Stage 4.5: Merge & Expand short chunks with neighbors
+	s.mergeAndExpandChunks(ctx, pCtx)
+
+	// Stage 5: Filter top-K
+	s.filterTopK(pCtx)
+
+	// Stage 5.5: Send short documents whole instead of as fragments
+	s.expandSmallDocuments(ctx, pCtx)
 }
 
 func (s *ChatService) loadHistory(ctx context.Context, pCtx *chatPipelineContext) error {
@@ -256,7 +326,11 @@ func (s *ChatService) search(ctx context.Context, pCtx *chatPipelineContext) err
 	query := pCtx.rewrittenQuery
 	topK := s.config.Conversation.EmbeddingTopK
 
-	results, err := s.searchSvc.HybridSearch(ctx, query, pCtx.request.KnowledgeBaseIDs, topK)
+	var scope []string
+	if pCtx.plan != nil {
+		scope = pCtx.plan.DocumentIDs
+	}
+	results, err := s.searchSvc.HybridSearchInDocs(ctx, query, pCtx.request.KnowledgeBaseIDs, scope, topK)
 	if err != nil {
 		return err
 	}
@@ -428,7 +502,7 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 		template = strings.Replace(template, "{{.Profile}}", profileSummary, 1)
 		template = strings.Replace(template, "{{.Context}}", contextBuilder.String(), 1)
 		template = strings.Replace(template, "{{.Question}}", pCtx.rewrittenQuery, 1)
-		pCtx.finalContext = template
+		pCtx.finalContext = withTaskNote(pCtx.taskNote, template)
 		return
 	}
 
@@ -436,7 +510,15 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 	template = strings.Replace(template, "{{.Context}}", contextBuilder.String(), 1)
 	template = strings.Replace(template, "{{.Question}}", pCtx.rewrittenQuery, 1)
 
-	pCtx.finalContext = template
+	pCtx.finalContext = withTaskNote(pCtx.taskNote, template)
+}
+
+// withTaskNote puts a summary's or comparison's task note before the context.
+func withTaskNote(note, prompt string) string {
+	if note == "" {
+		return prompt
+	}
+	return note + "\n\n" + prompt
 }
 
 // buildResumeProfileSummary renders the saved profile of every resume among

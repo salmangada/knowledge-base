@@ -116,7 +116,11 @@ type ConversationConfig struct {
 	EnableRewrite        bool    `mapstructure:"enable_rewrite"`
 	EnableRerank         bool    `mapstructure:"enable_rerank"`
 	EnableQueryExpansion bool    `mapstructure:"enable_query_expansion"`
-	KeywordThreshold     float64 `mapstructure:"keyword_threshold"`
+	// EnablePlanner lets a model call decide, per question, between a lookup,
+	// a summary, a comparison or a clarifying question (planner.go). It
+	// replaces the rewrite call for follow-ups. Off: lookups only, as before.
+	EnablePlanner    bool    `mapstructure:"enable_planner"`
+	KeywordThreshold float64 `mapstructure:"keyword_threshold"`
 }
 
 type KnowledgeBaseConfig struct {
@@ -125,9 +129,11 @@ type KnowledgeBaseConfig struct {
 }
 
 type PromptsConfig struct {
-	System                string `mapstructure:"system"`
-	ContextTemplate       string `mapstructure:"context_template"`
-	Rewrite               string `mapstructure:"rewrite"`
+	System          string `mapstructure:"system"`
+	ContextTemplate string `mapstructure:"context_template"`
+	Rewrite         string `mapstructure:"rewrite"`
+	// Planner overrides the built-in planner prompt (defaultPlannerPrompt).
+	Planner               string `mapstructure:"planner"`
 	Rerank                string `mapstructure:"rerank"`
 	EntityExtraction      string `mapstructure:"entity_extraction"`
 	ResumeExtraction      string `mapstructure:"resume_extraction"`
