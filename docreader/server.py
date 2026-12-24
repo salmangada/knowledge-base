@@ -1,6 +1,4 @@
 import logging
-import json
-import re
 import sys
 from concurrent import futures
 
@@ -15,6 +13,7 @@ from parsers.excel_parser import ExcelParser
 from parsers.image_parser import ImageParser
 from parsers.text_parser import TextParser
 from splitter import TextSplitter
+from provenance import ProvenanceIndex
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,29 +30,6 @@ PARSERS = {
     "txt": TextParser(),
     "markdown": TextParser(),
 }
-
-_PAGE_RE = re.compile(r"<!-- PAGE (\d+) -->")
-_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
-
-
-def _metadata_for(raw_text: str, start: int, end: int) -> str:
-    """Derive page, section, and offset provenance for a chunk."""
-    page = None
-    for match in _PAGE_RE.finditer(raw_text[:start]):
-        page = int(match.group(1))
-
-    section = ""
-    for match in _HEADING_RE.finditer(raw_text[:start]):
-        section = match.group(1).strip()
-
-    metadata = {}
-    if page is not None:
-        metadata["page"] = page
-    if section:
-        metadata["section"] = section
-    metadata["start"] = start
-    metadata["end"] = end
-    return json.dumps(metadata, ensure_ascii=False) if metadata else "{}"
 
 
 class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
@@ -90,6 +66,9 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
             )
             text_chunks = splitter.split(raw_text)
 
+            # Single-pass provenance index for all chunks
+            provenance = ProvenanceIndex(raw_text)
+
             chunks = []
             pos = 0
             for i, text in enumerate(text_chunks):
@@ -105,7 +84,7 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
                         seq=i,
                         start=start,
                         end=end,
-                        metadata=_metadata_for(raw_text, start, end),
+                        metadata=provenance.metadata_for(start, end),
                     )
                 )
 
