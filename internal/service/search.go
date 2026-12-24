@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/salman/knowledge-base/internal/config"
+	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
@@ -136,12 +137,71 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	// Step 6: Reciprocal Rank Fusion across vector, keyword, and graph sources.
 	allResults := fuseRRF(vectorResults, keywordResults, graphResults)
 
+	// Step 7: Vector hits carry only IDs; fetch their text from Postgres. This
+	// runs before the topK cut so dropped hits do not leave the list short.
+	allResults = s.hydrateResults(ctx, allResults)
+
 	// Limit to topK
 	if len(allResults) > topK {
 		allResults = allResults[:topK]
 	}
 
 	return allResults, nil
+}
+
+// hydrateResults fills the text and metadata of vector hits from Postgres,
+// the only place chunk text is stored, with one query for all of them. A hit
+// whose chunk is gone, or whose document is not ready (still processing,
+// failed or deleted), is dropped. Keyword hits already carry their text, and
+// graph hits have no chunk ID; both pass through unchanged.
+func (s *SearchService) hydrateResults(ctx context.Context, results []*vectorstore.SearchResult) []*vectorstore.SearchResult {
+	if s.chunkRepo == nil {
+		return results
+	}
+	var ids []string
+	for _, r := range results {
+		if needsHydration(r) {
+			ids = append(ids, r.ChunkID)
+		}
+	}
+	if len(ids) == 0 {
+		return results
+	}
+
+	chunks, err := s.chunkRepo.ListSearchableByIDs(ctx, ids)
+	if err != nil {
+		// Without the text these hits are useless to the caller; keep the rest.
+		trace.Logf(ctx, "Loading chunk text for %d vector hits failed: %v", len(ids), err)
+		chunks = nil
+	}
+	byID := make(map[string]*models.Chunk, len(chunks))
+	for _, c := range chunks {
+		byID[c.ID] = c
+	}
+
+	kept := results[:0]
+	dropped := 0
+	for _, r := range results {
+		if needsHydration(r) {
+			c, ok := byID[r.ChunkID]
+			if !ok {
+				dropped++
+				continue
+			}
+			r.Content = c.Content
+			r.Metadata = c.Metadata
+		}
+		kept = append(kept, r)
+	}
+	if dropped > 0 {
+		trace.Logf(ctx, "Dropped %d vector hits whose chunk is gone or not ready", dropped)
+	}
+	return kept
+}
+
+// needsHydration reports whether r is a vector hit still waiting for its text.
+func needsHydration(r *vectorstore.SearchResult) bool {
+	return r.ChunkID != "" && r.Content == ""
 }
 
 // fuseRRF combines multiple ranked result lists with Reciprocal Rank Fusion.

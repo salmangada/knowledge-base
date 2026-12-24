@@ -36,6 +36,14 @@ func writeNotFound(c *gin.Context, err error) bool {
 func writeDocError(c *gin.Context, err error) {
 	switch {
 	case writeNotFound(c, err):
+	case errors.As(err, new(*service.DuplicateDocumentError)):
+		var dup *service.DuplicateDocumentError
+		errors.As(err, &dup)
+		c.JSON(http.StatusConflict, gin.H{
+			"error":    dup.Error(),
+			"code":     "duplicate_document",
+			"document": dup.Existing,
+		})
 	case errors.Is(err, service.ErrDocNotProcessable):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, service.ErrInvalidUpload), errors.Is(err, service.ErrNeedEmbeddingKey):

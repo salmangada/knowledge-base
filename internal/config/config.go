@@ -182,6 +182,11 @@ type DocReaderConfig struct {
 	// ParseTimeoutMinutes caps one document parse. Large PDFs (hundreds of
 	// pages, scanned pages that need OCR) can take many minutes on CPU.
 	ParseTimeoutMinutes int
+	// IngestWorkers is how many documents are processed at once.
+	IngestWorkers int
+	// IngestMaxPerUser caps how many of one user's documents are processed
+	// at once, so one large upload cannot hold every worker; 0 means no cap.
+	IngestMaxPerUser int
 }
 
 type RerankerConfig struct {
@@ -215,6 +220,10 @@ type JWTConfig struct {
 type StorageConfig struct {
 	UploadDir     string
 	MaxFileSizeMB int
+	// MaxDocsPerKB caps the documents in one knowledge base; 0 means no limit.
+	MaxDocsPerKB int
+	// MaxStorageMBPerUser caps the total size of a user's files; 0 means no limit.
+	MaxStorageMBPerUser int
 	// Backend is "local" (files in UploadDir) or "minio" (any S3-compatible store).
 	Backend string
 	S3      S3StorageConfig
@@ -284,6 +293,8 @@ func Load() (*Config, error) {
 	cfg.DocReader = DocReaderConfig{
 		Addr:                getEnv("DOCREADER_ADDR", "localhost:50051"),
 		ParseTimeoutMinutes: getEnvInt("DOCREADER_TIMEOUT_MINUTES", 30),
+		IngestWorkers:       getEnvInt("INGEST_WORKERS", 2),
+		IngestMaxPerUser:    getEnvInt("INGEST_MAX_PER_USER", 1),
 	}
 
 	cfg.Reranker = RerankerConfig{
@@ -305,9 +316,11 @@ func Load() (*Config, error) {
 	}
 
 	cfg.Storage = StorageConfig{
-		UploadDir:     getEnv("UPLOAD_DIR", "./uploads"),
-		MaxFileSizeMB: getEnvInt("MAX_FILE_SIZE_MB", 50),
-		Backend:       strings.ToLower(strings.TrimSpace(getEnv("STORAGE_BACKEND", "local"))),
+		UploadDir:           getEnv("UPLOAD_DIR", "./uploads"),
+		MaxFileSizeMB:       getEnvInt("MAX_FILE_SIZE_MB", 50),
+		MaxDocsPerKB:        getEnvInt("MAX_DOCS_PER_KB", 100),
+		MaxStorageMBPerUser: getEnvInt("MAX_STORAGE_MB_PER_USER", 2048),
+		Backend:             strings.ToLower(strings.TrimSpace(getEnv("STORAGE_BACKEND", "local"))),
 		S3: S3StorageConfig{
 			Endpoint:  getEnv("MINIO_ENDPOINT", ""),
 			AccessKey: getEnv("MINIO_ACCESS_KEY", ""),

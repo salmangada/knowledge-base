@@ -10,16 +10,22 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+// VectorPoint is one chunk's vector. The chunk text and metadata live only in
+// Postgres; the payload carries just the IDs that search filters on and needs
+// to look the chunk up again.
 type VectorPoint struct {
 	ID              string
 	Vector          []float32
-	Content         string
 	DocumentID      string
 	KnowledgeBaseID string
 	ChunkID         string
 	ChunkIndex      int
-	Metadata        string
 }
+
+// payloadFields are the payload keys written for each point and read back by
+// Search. Points written before the text moved to Postgres may also carry
+// "content" and "metadata"; Search never requests them.
+var payloadFields = []string{"chunk_id", "document_id", "knowledge_base_id", "chunk_index"}
 
 type SearchResult struct {
 	ID              string  `json:"id"`
@@ -100,14 +106,10 @@ func (q *QdrantStore) Upsert(ctx context.Context, dimension int, points []*Vecto
 
 	for _, p := range points {
 		payload := map[string]*pb.Value{
-			"content":           {Kind: &pb.Value_StringValue{StringValue: p.Content}},
 			"document_id":       {Kind: &pb.Value_StringValue{StringValue: p.DocumentID}},
 			"knowledge_base_id": {Kind: &pb.Value_StringValue{StringValue: p.KnowledgeBaseID}},
 			"chunk_id":          {Kind: &pb.Value_StringValue{StringValue: p.ChunkID}},
 			"chunk_index":       {Kind: &pb.Value_IntegerValue{IntegerValue: int64(p.ChunkIndex)}},
-		}
-		if p.Metadata != "" {
-			payload["metadata"] = &pb.Value{Kind: &pb.Value_StringValue{StringValue: p.Metadata}}
 		}
 
 		pbPoints = append(pbPoints, &pb.PointStruct{
@@ -196,7 +198,6 @@ func (q *QdrantStore) Search(ctx context.Context, dimension int, queryVector []f
 
 	limit := uint64(topK)
 	scoreThreshold := float32(threshold)
-	withPayload := true
 
 	resp, err := q.pointsClient.Search(ctx, &pb.SearchPoints{
 		CollectionName: name,
@@ -205,7 +206,9 @@ func (q *QdrantStore) Search(ctx context.Context, dimension int, queryVector []f
 		ScoreThreshold: &scoreThreshold,
 		Filter:         filter,
 		WithPayload: &pb.WithPayloadSelector{
-			SelectorOptions: &pb.WithPayloadSelector_Enable{Enable: withPayload},
+			SelectorOptions: &pb.WithPayloadSelector_Include{
+				Include: &pb.PayloadIncludeSelector{Fields: payloadFields},
+			},
 		},
 	})
 	if err != nil {
@@ -222,10 +225,8 @@ func (q *QdrantStore) Search(ctx context.Context, dimension int, queryVector []f
 		if id := r.GetId(); id != nil {
 			result.ID = id.GetUuid()
 		}
+		// Content and Metadata stay empty: the caller fills them from Postgres.
 		if p := r.GetPayload(); p != nil {
-			if v, ok := p["content"]; ok {
-				result.Content = v.GetStringValue()
-			}
 			if v, ok := p["document_id"]; ok {
 				result.DocumentID = v.GetStringValue()
 			}
@@ -238,15 +239,47 @@ func (q *QdrantStore) Search(ctx context.Context, dimension int, queryVector []f
 			if v, ok := p["chunk_index"]; ok {
 				result.ChunkIndex = int(v.GetIntegerValue())
 			}
-			if v, ok := p["metadata"]; ok {
-				result.Metadata = v.GetStringValue()
-			}
 		}
 
 		results = append(results, result)
 	}
 
 	return results, nil
+}
+
+// GetVectors returns the stored vectors of the given point IDs, keyed by ID.
+// IDs without a point are absent from the map.
+func (q *QdrantStore) GetVectors(ctx context.Context, dimension int, ids []string) (map[string][]float32, error) {
+	name := fmt.Sprintf("%s_%d", q.collectionName, dimension)
+	out := make(map[string][]float32, len(ids))
+	const batch = 256
+	for start := 0; start < len(ids); start += batch {
+		end := min(start+batch, len(ids))
+		pointIDs := make([]*pb.PointId, 0, end-start)
+		for _, id := range ids[start:end] {
+			pointIDs = append(pointIDs, &pb.PointId{PointIdOptions: &pb.PointId_Uuid{Uuid: id}})
+		}
+		resp, err := q.pointsClient.Get(ctx, &pb.GetPoints{
+			CollectionName: name,
+			Ids:            pointIDs,
+			WithPayload:    &pb.WithPayloadSelector{SelectorOptions: &pb.WithPayloadSelector_Enable{Enable: false}},
+			WithVectors:    &pb.WithVectorsSelector{SelectorOptions: &pb.WithVectorsSelector_Enable{Enable: true}},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("qdrant get points failed: %w", err)
+		}
+		for _, p := range resp.GetResult() {
+			v := p.GetVectors().GetVector()
+			data := v.GetDense().GetData()
+			if len(data) == 0 {
+				data = v.GetData() //nolint:staticcheck // older servers fill only this field
+			}
+			if len(data) > 0 {
+				out[p.GetId().GetUuid()] = data
+			}
+		}
+	}
+	return out, nil
 }
 
 func (q *QdrantStore) DeleteByDocumentID(ctx context.Context, dimension int, docID string) error {

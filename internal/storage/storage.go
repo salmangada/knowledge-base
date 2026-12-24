@@ -21,6 +21,9 @@ type Store interface {
 	// Put saves r under key and returns the ref to keep for Get and Delete.
 	Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error)
 	Get(ctx context.Context, ref string) ([]byte, error)
+	// Open streams the file, for files too large to hold in memory. The
+	// caller closes the reader.
+	Open(ctx context.Context, ref string) (io.ReadCloser, error)
 	Delete(ctx context.Context, ref string) error
 }
 
@@ -55,6 +58,8 @@ func (l Local) Put(_ context.Context, key string, r io.Reader, _ int64, _ string
 
 func (Local) Get(_ context.Context, ref string) ([]byte, error) { return os.ReadFile(ref) }
 
+func (Local) Open(_ context.Context, ref string) (io.ReadCloser, error) { return os.Open(ref) }
+
 func (Local) Delete(_ context.Context, ref string) error {
 	if err := os.Remove(ref); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -81,6 +86,16 @@ func (r Router) Get(ctx context.Context, ref string) ([]byte, error) {
 		return r.Objects.Get(ctx, ref)
 	}
 	return r.Local.Get(ctx, ref)
+}
+
+func (r Router) Open(ctx context.Context, ref string) (io.ReadCloser, error) {
+	if strings.HasPrefix(ref, s3Scheme) {
+		if r.Objects == nil {
+			return nil, ErrNoObjectStore
+		}
+		return r.Objects.Open(ctx, ref)
+	}
+	return r.Local.Open(ctx, ref)
 }
 
 func (r Router) Delete(ctx context.Context, ref string) error {

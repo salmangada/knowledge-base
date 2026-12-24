@@ -42,8 +42,18 @@ class TextSplitter:
         ]
 
     def split(self, text: str) -> List[str]:
+        return [chunk for chunk, _, _ in self.split_with_offsets(text)[1]]
+
+    def split_with_offsets(self, text: str) -> Tuple[str, List[Tuple[str, int, int]]]:
+        """Split text and say where each chunk is.
+
+        Returns the normalized text the chunks were cut from (stripped, runs
+        of blank lines collapsed) and (chunk, start, end) for each chunk, with
+        normalized[start:end] == chunk. Chunks are in document order; with
+        overlap, a chunk starts before the previous one ends.
+        """
         if not text:
-            return []
+            return "", []
 
         text = text.strip()
         text = re.sub(r"\n{3,}", "\n\n", text)
@@ -51,14 +61,15 @@ class TextSplitter:
         units = self._split_into_units(text)
         chunks = self._build_chunks(units)
 
-        return [c for c in chunks if c.strip()]
+        return text, [c for c in chunks if c[0].strip()]
 
-    def _split_into_units(self, text: str) -> List[str]:
+    def _split_into_units(self, text: str) -> List[Tuple[str, int]]:
         """Split text into units, keeping protected structures intact.
 
         Protected structures (tables, code blocks, headings with their content,
         math, images) are kept as single indivisible units. Everything else is
-        split by separators.
+        split by separators. Each unit comes with its start offset; together
+        the units cover text exactly, in order.
         """
 
         # Find all protected ranges
@@ -87,43 +98,53 @@ class TextSplitter:
         # Build separator regex that preserves separators as separate units
         separator_pattern = f"({'|'.join(re.escape(s) for s in self.separators)})"
 
-        units = []
+        units: List[Tuple[str, int]] = []
         last_end = 0
+
+        def add_split(begin: int, end: int):
+            offset = begin
+            for segment in re.split(separator_pattern, text[begin:end]):
+                if segment:
+                    units.append((segment, offset))
+                    offset += len(segment)
 
         for start, end in protected_ranges:
             # Split non-protected text before this range
             if start > last_end:
-                pre_text = text[last_end:start]
-                segments = re.split(separator_pattern, pre_text)
-                units.extend([s for s in segments if s])
+                add_split(last_end, start)
 
             # Add the protected block as one indivisible unit
-            units.append(text[start:end])
+            units.append((text[start:end], start))
             last_end = end
 
         # Handle text after the last protected range
         if last_end < len(text):
-            post_text = text[last_end:]
-            segments = re.split(separator_pattern, post_text)
-            units.extend([s for s in segments if s])
+            add_split(last_end, len(text))
 
         return units
 
-    def _build_chunks(self, units: List[str]) -> List[str]:
+    def _build_chunks(self, units: List[Tuple[str, int]]) -> List[Tuple[str, int, int]]:
         """Build chunks from units, respecting chunk_size and overlap.
 
         Never starts a new chunk with a separator. If a heading unit would
         end up at the tail of a chunk, it's pushed to the next chunk so it
-        stays with its content.
+        stays with its content. A chunk is always a run of consecutive units,
+        so its offsets are its first unit's start plus its length.
         """
         if not units:
             return []
 
+        def finish(parts: List[Tuple[str, int]]) -> Tuple[str, int, int]:
+            chunk_text = "".join(u for u, _ in parts)
+            start = parts[0][1]
+            return chunk_text, start, start + len(chunk_text)
+
         chunks = []
-        current_chunk: List[str] = []
+        current_chunk: List[Tuple[str, int]] = []
         current_size = 0
 
-        for idx, unit in enumerate(units):
+        for entry in units:
+            unit = entry[0]
             unit_size = len(unit)
 
             # If adding this unit exceeds chunk_size, finalize current chunk
@@ -131,48 +152,46 @@ class TextSplitter:
                 # Before finalizing: if the last unit in current_chunk is a heading,
                 # pop it and push it to the next chunk so the heading stays with its content
                 heading_carry = []
-                while current_chunk and _HEADING_RE.match(current_chunk[-1]):
+                while current_chunk and _HEADING_RE.match(current_chunk[-1][0]):
                     heading_carry.insert(0, current_chunk.pop())
 
                 if current_chunk:
-                    chunk_text = "".join(current_chunk)
-                    chunks.append(chunk_text)
+                    chunks.append(finish(current_chunk))
 
                     # Calculate overlap from complete units at end of chunk
                     if self.chunk_overlap > 0:
                         overlap_units = []
                         overlap_size = 0
                         for u in reversed(current_chunk):
-                            if overlap_size + len(u) > self.chunk_overlap:
+                            if overlap_size + len(u[0]) > self.chunk_overlap:
                                 break
                             overlap_units.insert(0, u)
-                            overlap_size += len(u)
+                            overlap_size += len(u[0])
 
                         # Remove leading separator-only units from overlap
                         start_idx = 0
                         for i, u in enumerate(overlap_units):
-                            if all(c in self.separators for c in u):
+                            if all(c in self.separators for c in u[0]):
                                 start_idx = i + 1
                             else:
                                 break
 
                         current_chunk = overlap_units[start_idx:] + heading_carry
-                        current_size = sum(len(u) for u in current_chunk)
+                        current_size = sum(len(u[0]) for u in current_chunk)
                     else:
                         current_chunk = heading_carry
-                        current_size = sum(len(u) for u in heading_carry)
+                        current_size = sum(len(u[0]) for u in heading_carry)
                 else:
                     # Only headings were in the chunk, just carry them forward
                     current_chunk = heading_carry
-                    current_size = sum(len(u) for u in heading_carry)
+                    current_size = sum(len(u[0]) for u in heading_carry)
 
-            current_chunk.append(unit)
+            current_chunk.append(entry)
             current_size += unit_size
 
         # Add the last chunk
         if current_chunk:
-            chunk_text = "".join(current_chunk)
-            chunks.append(chunk_text)
+            chunks.append(finish(current_chunk))
 
         return chunks
 
