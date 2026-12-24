@@ -13,6 +13,11 @@ _ocr_engine = None
 # A page with at least this much text in its text layer is not OCR'd.
 MIN_TEXT_LAYER_CHARS = 20
 
+# A text-layer parser's result is accepted when it has at least this many
+# characters; less (a scan with only a page number, say) falls through to the
+# next parser and finally to OCR.
+MIN_DOCUMENT_CHARS = 100
+
 
 def _get_ocr_engine():
     global _ocr_engine
@@ -137,12 +142,13 @@ class PyMuPDFParser(BaseParser):
 
 class PDFParser(BaseParser):
     """PDF parser with fallback chain:
-    MinerU (GPU) -> pymupdf4llm (CPU) -> RapidOCR (scanned) -> MarkItDown.
+    MinerU (GPU) -> pymupdf4llm (CPU) -> MarkItDown -> RapidOCR (scanned).
 
-    pymupdf4llm produces proper markdown with headings, bold, italic, links, and
-    structure for PDFs. MarkItDown's PDF output is plain text without formatting,
-    so it's only used as a last resort. Image-only (scanned) PDFs are rendered
-    to images and OCR'd so they are not silently dropped on CPU-only machines.
+    The text-layer parsers run first, best output first: pymupdf4llm keeps
+    headings, tables and page markers; MarkItDown is plain text without page
+    markers, but reads some PDFs pymupdf4llm cannot. OCR is the slowest, so
+    it runs only when neither found enough text (image-only, scanned PDFs).
+    If every step comes up short, the longest partial result is returned.
     """
 
     def __init__(self):
@@ -162,7 +168,7 @@ class PDFParser(BaseParser):
         return self._mineru
 
     def parse(self, file_content: bytes, file_name: str) -> str:
-        # 1. Try MinerU first if available (best quality, needs GPU)
+        # 1. MinerU, if configured (best quality, needs a GPU).
         mineru = self._get_mineru()
         if mineru:
             try:
@@ -172,20 +178,24 @@ class PDFParser(BaseParser):
             except Exception as e:
                 logger.warning(f"MinerU parsing failed for {file_name}: {e}")
 
-        # 2. Try pymupdf4llm (good markdown with headings/bold/italic/links)
-        try:
-            result = self._pymupdf.parse(file_content, file_name)
-            if result and len(result.strip()) >= 100:
+        # 2-3. Text-layer parsers, best markdown first.
+        partial = []
+        for name, parser in (("pymupdf4llm", self._pymupdf),
+                             ("MarkItDown", self._markitdown)):
+            try:
+                result = parser.parse(file_content, file_name)
+            except Exception as e:
+                logger.warning(f"{name} parsing failed for {file_name}: {e}")
+                continue
+            text = (result or "").strip()
+            if len(text) >= MIN_DOCUMENT_CHARS:
                 return result
-            elif result and result.strip():
-                logger.info(
-                    f"pymupdf4llm extracted only {len(result.strip())} chars "
-                    f"from {file_name}; trying OCR for a possible scanned PDF"
-                )
-        except Exception as e:
-            logger.warning(f"pymupdf4llm parsing failed for {file_name}: {e}")
+            if text:
+                partial.append(result)
+                logger.info(f"{name} extracted only {len(text)} chars from {file_name}")
 
-        # 3. OCR scanned pages (no GPU required)
+        # 4. OCR, for scanned PDFs (no GPU required).
+        logger.info(f"Too little text in {file_name}; trying OCR for a possible scanned PDF")
         try:
             result = self._parse_scanned_pdf(file_content, file_name)
             if result and result.strip():
@@ -193,8 +203,8 @@ class PDFParser(BaseParser):
         except Exception as e:
             logger.warning(f"Scanned PDF OCR failed for {file_name}: {e}")
 
-        # 4. Fallback to MarkItDown (plain text, last resort for PDFs)
-        return self._markitdown.parse(file_content, file_name)
+        # Nothing found enough text: keep the most we have ("" fails the parse).
+        return max(partial, key=lambda r: len(r.strip()), default="")
 
     def _parse_scanned_pdf(self, file_content: bytes, file_name: str) -> str:
         import numpy as np

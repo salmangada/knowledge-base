@@ -1,0 +1,169 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/salman/knowledge-base/internal/models"
+)
+
+func hashedDoc(userID, kbID, hash string, size int64) *models.Document {
+	d := newTestDoc(userID, kbID, models.DocStatusPending)
+	d.ContentHash = hash
+	d.FileSize = size
+	return d
+}
+
+func TestCreateChecked_RejectsDuplicateInSameKB(t *testing.T) {
+	db := newMigratedTestDB(t)
+	repo := NewDocumentRepository(db)
+	ctx := context.Background()
+
+	first := hashedDoc("u1", "kb1", "h1", 10)
+	if _, err := repo.CreateChecked(ctx, first, UploadLimits{}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "h1", 10), UploadLimits{})
+	var dup *DuplicateError
+	if !errors.As(err, &dup) {
+		t.Fatalf("err = %v, want *DuplicateError", err)
+	}
+	if dup.Existing.ID != first.ID {
+		t.Errorf("Existing = %s, want the first upload %s", dup.Existing.ID, first.ID)
+	}
+
+	// The same file in another knowledge base is allowed.
+	if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb2", "h1", 10), UploadLimits{}); err != nil {
+		t.Errorf("same file in another KB: %v", err)
+	}
+	// Documents without a hash (uploaded before this feature) never collide.
+	for i := 0; i < 2; i++ {
+		if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "", 10), UploadLimits{}); err != nil {
+			t.Errorf("unhashed document %d: %v", i, err)
+		}
+	}
+}
+
+func TestCreateChecked_ReplacesFailedCopy(t *testing.T) {
+	db := newMigratedTestDB(t)
+	repo := NewDocumentRepository(db)
+	ctx := context.Background()
+
+	failed := hashedDoc("u1", "kb1", "h1", 10)
+	failed.Status = models.DocStatusFailed
+	if err := repo.Create(ctx, failed); err != nil {
+		t.Fatal(err)
+	}
+
+	replaced, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "h1", 10), UploadLimits{MaxDocsPerKB: 1})
+	if err != nil {
+		t.Fatalf("upload over a failed copy: %v (the failed copy must not count against the limit)", err)
+	}
+	if replaced == nil || replaced.ID != failed.ID {
+		t.Fatalf("replaced = %v, want the failed document", replaced)
+	}
+	if _, err := repo.GetByID(ctx, failed.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("failed copy still visible: %v", err)
+	}
+}
+
+func TestCreateChecked_EnforcesLimits(t *testing.T) {
+	db := newMigratedTestDB(t)
+	repo := NewDocumentRepository(db)
+	ctx := context.Background()
+
+	limits := UploadLimits{MaxDocsPerKB: 2, MaxBytesPerUser: 100}
+	for i, size := range []int64{40, 40} {
+		if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", uuid.NewString(), size), limits); err != nil {
+			t.Fatalf("upload %d: %v", i, err)
+		}
+	}
+	if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", uuid.NewString(), 1), limits); !errors.Is(err, ErrKBDocLimit) {
+		t.Errorf("third document in kb1: err = %v, want ErrKBDocLimit", err)
+	}
+	// kb2 has room, but the user has only 20 bytes left.
+	if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb2", uuid.NewString(), 21), limits); !errors.Is(err, ErrUserStorageLimit) {
+		t.Errorf("21 bytes over 80 used: err = %v, want ErrUserStorageLimit", err)
+	}
+	if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb2", uuid.NewString(), 20), limits); err != nil {
+		t.Errorf("exactly filling the limit: %v", err)
+	}
+	// Another user's usage is separate.
+	if _, err := repo.CreateChecked(ctx, hashedDoc("u2", "kb3", uuid.NewString(), 100), limits); err != nil {
+		t.Errorf("other user: %v", err)
+	}
+	// The quick pre-check agrees.
+	if err := repo.CheckUploadLimits(ctx, "u1", "kb1", 1, limits); !errors.Is(err, ErrKBDocLimit) {
+		t.Errorf("CheckUploadLimits = %v, want ErrKBDocLimit", err)
+	}
+}
+
+func TestCreateChecked_ParallelUploadsOfSameFile(t *testing.T) {
+	_, schema := newMigratedTestSchema(t)
+	db := openInSchema(t, schema, 8)
+	repo := NewDocumentRepository(db)
+	ctx := context.Background()
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "same", 10), UploadLimits{MaxDocsPerKB: 100})
+		}(i)
+	}
+	wg.Wait()
+
+	created, dups := 0, 0
+	for _, err := range errs {
+		var dup *DuplicateError
+		switch {
+		case err == nil:
+			created++
+		case errors.As(err, &dup):
+			dups++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if created != 1 || dups != n-1 {
+		t.Fatalf("created %d, duplicates %d; want exactly 1 and %d", created, dups, n-1)
+	}
+}
+
+func TestFindReadyCopy(t *testing.T) {
+	db := newMigratedTestDB(t)
+	repo := NewDocumentRepository(db)
+	ctx := context.Background()
+
+	ready := hashedDoc("u1", "kb1", "h1", 10)
+	ready.Status = models.DocStatusReady
+	processing := hashedDoc("u1", "kb2", "h2", 10)
+	processing.Status = models.DocStatusProcessing
+	for _, d := range []*models.Document{ready, processing} {
+		if err := repo.Create(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := repo.FindReadyCopy(ctx, "u1", "h1", "new-doc")
+	if err != nil || got.ID != ready.ID {
+		t.Fatalf("FindReadyCopy = %v, %v; want the ready document", got, err)
+	}
+	for name, args := range map[string][3]string{
+		"other user":      {"u2", "h1", "new-doc"},
+		"excluded itself": {"u1", "h1", ready.ID},
+		"not ready":       {"u1", "h2", "new-doc"},
+		"no hash":         {"u1", "", "new-doc"},
+	} {
+		if _, err := repo.FindReadyCopy(ctx, args[0], args[1], args[2]); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: err = %v, want ErrNotFound", name, err)
+		}
+	}
+}

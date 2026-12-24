@@ -5,26 +5,59 @@ package docreader;
 option go_package = "github.com/salman/knowledge-base/proto/docreader";
 
 service DocReader {
-  rpc ParseDocument(ParseRequest) returns (ParseResponse) {}
+  // ParseDocumentStream parses one file and returns its chunks.
+  //
+  // The client sends a ParseHeader first, then the file bytes in order as
+  // `data` pieces, then closes its side. The server answers with ChunkBatch
+  // messages in document order and finishes with exactly one ParseDone. The
+  // client must check that ParseDone.total_chunks equals the number of chunks
+  // it received: a stream that ends without ParseDone, or with a different
+  // count, is incomplete and must not be used.
+  //
+  // Errors are gRPC status codes: INVALID_ARGUMENT (unsupported file type or
+  // a malformed request) and FAILED_PRECONDITION (no text in the file) are
+  // permanent; DATA_LOSS (the bytes received do not match file_size) and
+  // others may succeed on retry.
+  rpc ParseDocumentStream(stream ParseStreamRequest) returns (stream ParseStreamResponse) {}
 }
 
-message ParseRequest {
-  bytes file_content = 1;
-  string file_name = 2;
-  string file_type = 3;
-  int32 chunk_size = 4;
-  int32 chunk_overlap = 5;
+message ParseHeader {
+  string file_name = 1;
+  string file_type = 2;
+  int32 chunk_size = 3;
+  int32 chunk_overlap = 4;
+  // Size of the file in bytes; the server rejects the stream with DATA_LOSS
+  // when it receives a different number of bytes. 0 skips the check.
+  int64 file_size = 5;
+}
+
+message ParseStreamRequest {
+  oneof payload {
+    ParseHeader header = 1;
+    bytes data = 2;
+  }
 }
 
 message DocChunk {
   string content = 1;
+  // Position of the chunk in the document, counting from 0 across batches.
   int32 seq = 2;
   int32 start = 3;
   int32 end = 4;
   string metadata = 5;
 }
 
-message ParseResponse {
+message ChunkBatch {
   repeated DocChunk chunks = 1;
-  string error = 2;
+}
+
+message ParseDone {
+  int32 total_chunks = 1;
+}
+
+message ParseStreamResponse {
+  oneof payload {
+    ChunkBatch batch = 1;
+    ParseDone done = 2;
+  }
 }

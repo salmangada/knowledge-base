@@ -21,7 +21,16 @@ type ChunkRepository interface {
 	GetByID(ctx context.Context, id string) (*models.Chunk, error)
 	ListByDocumentID(ctx context.Context, docID string) ([]*models.Chunk, error)
 	ListByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error)
+	// ListSearchableByIDs is ListByIDs limited to chunks of ready, non-deleted
+	// documents: the chunks search may show.
+	ListSearchableByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error)
 	DeleteByDocumentID(ctx context.Context, docID string) error
+	// ListUnembedded returns up to limit chunks of a document whose vectors
+	// are not stored yet, in document order.
+	ListUnembedded(ctx context.Context, docID string, limit int) ([]*models.Chunk, error)
+	MarkEmbedded(ctx context.Context, ids []string) error
+	// UpdateMetadata stores the Metadata of each given chunk.
+	UpdateMetadata(ctx context.Context, chunks []*models.Chunk) error
 	GetNeighborsByDocAndIndex(ctx context.Context, docID string, chunkIndex int, radius int) ([]*models.Chunk, error)
 	FullTextSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]FullTextResult, error)
 }
@@ -67,11 +76,20 @@ func (r *chunkRepository) ListByDocumentID(ctx context.Context, docID string) ([
 }
 
 func (r *chunkRepository) ListByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error) {
+	return r.listIn(ctx, ChunkSelectByIDs, ids)
+}
+
+func (r *chunkRepository) ListSearchableByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error) {
+	return r.listIn(ctx, ChunkSelectSearchableByIDs, ids)
+}
+
+// listIn runs a chunk query whose single "IN (?)" placeholder takes ids.
+func (r *chunkRepository) listIn(ctx context.Context, q string, ids []string) ([]*models.Chunk, error) {
 	if len(ids) == 0 {
 		return []*models.Chunk{}, nil
 	}
 
-	query, args, err := sqlx.In(ChunkSelectByIDs, ids)
+	query, args, err := sqlx.In(q, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -80,6 +98,37 @@ func (r *chunkRepository) ListByIDs(ctx context.Context, ids []string) ([]*model
 	var chunks []*models.Chunk
 	err = r.db.SelectContext(ctx, &chunks, query, args...)
 	return chunks, err
+}
+
+func (r *chunkRepository) ListUnembedded(ctx context.Context, docID string, limit int) ([]*models.Chunk, error) {
+	var chunks []*models.Chunk
+	err := r.db.SelectContext(ctx, &chunks, ChunkSelectUnembedded, docID, limit)
+	return chunks, err
+}
+
+func (r *chunkRepository) MarkEmbedded(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := r.db.ExecContext(ctx, ChunkMarkEmbedded, pq.Array(ids))
+	return err
+}
+
+func (r *chunkRepository) UpdateMetadata(ctx context.Context, chunks []*models.Chunk) error {
+	if len(chunks) == 0 {
+		return nil
+	}
+	ids := make([]string, len(chunks))
+	metas := make([]string, len(chunks))
+	for i, c := range chunks {
+		ids[i] = c.ID
+		metas[i] = c.Metadata
+		if metas[i] == "" {
+			metas[i] = "{}"
+		}
+	}
+	_, err := r.db.ExecContext(ctx, ChunkUpdateMetadata, pq.Array(ids), pq.Array(metas))
+	return err
 }
 
 func (r *chunkRepository) DeleteByDocumentID(ctx context.Context, docID string) error {

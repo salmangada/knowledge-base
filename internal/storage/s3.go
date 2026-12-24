@@ -84,6 +84,24 @@ func (s *S3) Get(ctx context.Context, ref string) ([]byte, error) {
 	return data, nil
 }
 
+// Open streams an object. GetObject is lazy, so Stat runs first to report a
+// missing object here rather than on the first read.
+func (s *S3) Open(ctx context.Context, ref string) (io.ReadCloser, error) {
+	bucket, key, err := parseRef(ref)
+	if err != nil {
+		return nil, err
+	}
+	obj, err := s.client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("read from object storage: %w", err)
+	}
+	if _, err := obj.Stat(); err != nil {
+		obj.Close()
+		return nil, fmt.Errorf("read from object storage: %w", err)
+	}
+	return obj, nil
+}
+
 func (s *S3) Delete(ctx context.Context, ref string) error {
 	bucket, key, err := parseRef(ref)
 	if err != nil {

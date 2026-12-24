@@ -24,6 +24,39 @@ type fakeDocRepo struct {
 	mu      sync.Mutex
 	docs    map[string]*models.Document
 	deleted []string
+	// limitErr, when set, is what both limit checks return.
+	limitErr error
+}
+
+func (r *fakeDocRepo) CheckUploadLimits(context.Context, string, string, int64, repository.UploadLimits) error {
+	return r.limitErr
+}
+
+// CreateChecked follows the SQL version: a same-hash document in the KB is a
+// duplicate, unless it failed, in which case it is replaced.
+func (r *fakeDocRepo) CreateChecked(_ context.Context, d *models.Document, _ repository.UploadLimits) (*models.Document, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var replaced *models.Document
+	if d.ContentHash != "" {
+		for id, e := range r.docs {
+			if e.KnowledgeBaseID != d.KnowledgeBaseID || e.ContentHash != d.ContentHash {
+				continue
+			}
+			c := *e
+			if e.Status != models.DocStatusFailed {
+				return nil, &repository.DuplicateError{Existing: &c}
+			}
+			delete(r.docs, id)
+			replaced = &c
+		}
+	}
+	if r.limitErr != nil {
+		return nil, r.limitErr
+	}
+	c := *d
+	r.docs[d.ID] = &c
+	return replaced, nil
 }
 
 func newFakeDocRepo(docs ...*models.Document) *fakeDocRepo {
@@ -177,9 +210,9 @@ type docFixture struct {
 	docs   *fakeDocRepo
 	kbs    *fakeKBRepo
 	chunks *fakeChunkRepo
-	called chan *models.Document
-	ctxs   chan context.Context
-	dir    string
+	// woken receives one value per wake-up of the ingest queue.
+	woken chan struct{}
+	dir   string
 }
 
 func newDocFixture(t *testing.T, ready bool, docs ...*models.Document) *docFixture {
@@ -187,8 +220,7 @@ func newDocFixture(t *testing.T, ready bool, docs ...*models.Document) *docFixtu
 	f := &docFixture{
 		docs:   newFakeDocRepo(docs...),
 		chunks: &fakeChunkRepo{},
-		called: make(chan *models.Document, 16),
-		ctxs:   make(chan context.Context, 16),
+		woken:  make(chan struct{}, 16),
 		dir:    t.TempDir(),
 	}
 	kbs := &fakeKBRepo{kbs: map[string]*models.KnowledgeBase{
@@ -200,29 +232,32 @@ func newDocFixture(t *testing.T, ready bool, docs ...*models.Document) *docFixtu
 	cfg.Storage.UploadDir = f.dir
 	f.svc = NewDocumentService(f.docs, f.chunks, kbs, nil, nil, nil, nil, nil,
 		map[llm.Provider]llm.Client{}, fakeUserKeys{ready: Readiness{Embedding: ready}}, cfg)
-	f.svc.process = func(ctx context.Context, d *models.Document) {
-		f.ctxs <- ctx
-		f.called <- d
+	// No workers run in these tests: requests only queue the document and
+	// wake the pool.
+	f.svc.wake = func() { f.woken <- struct{}{} }
+	f.svc.process = func(context.Context, *models.Document) error {
+		t.Error("the pipeline must not run inside a request")
+		return nil
 	}
 	return f
 }
 
-func (f *docFixture) waitCalled(t *testing.T) *models.Document {
+// waitCalled waits for a wake-up of the ingest queue.
+func (f *docFixture) waitCalled(t *testing.T) {
 	t.Helper()
 	select {
-	case d := <-f.called:
-		return d
+	case <-f.woken:
 	case <-time.After(2 * time.Second):
-		t.Fatal("process hook was not called")
-		return nil
+		t.Fatal("the ingest queue was not woken")
 	}
 }
 
+// noCall checks that the ingest queue was not woken.
 func (f *docFixture) noCall(t *testing.T) {
 	t.Helper()
 	select {
-	case <-f.called:
-		t.Fatal("process hook must not be called")
+	case <-f.woken:
+		t.Fatal("the ingest queue must not be woken")
 	case <-time.After(100 * time.Millisecond):
 	}
 }
@@ -268,9 +303,8 @@ func TestUpload_WithKeyProcesses(t *testing.T) {
 		t.Fatalf("status = %s", doc.Status)
 	}
 	f.waitCalled(t)
-	ctx := <-f.ctxs
-	if embeddingKeyFrom(ctx) != "key-of-A" {
-		t.Fatal("goroutine context must carry the owner's keys")
+	if f.docs.status(doc.ID) != models.DocStatusPending {
+		t.Fatal("stored status must be pending, for a worker to claim")
 	}
 }
 
@@ -286,8 +320,8 @@ func TestProcess_FromAwaitingAndFailed(t *testing.T) {
 		}
 		f.waitCalled(t)
 		f.noCall(t)
-		if len(f.chunks.deletedDocs) != 1 {
-			t.Fatalf("%s: reprocessing must clear old chunks, got %v", st, f.chunks.deletedDocs)
+		if doc.Stage != models.StageNone {
+			t.Fatalf("%s: reprocessing must restart from the first stage, got %q", st, doc.Stage)
 		}
 	}
 }
@@ -347,19 +381,6 @@ func TestProcess_NotReady(t *testing.T) {
 	f.noCall(t)
 	if f.docs.status("d1") != models.DocStatusAwaitingKey {
 		t.Fatal("status must be unchanged")
-	}
-}
-
-func TestProcess_UsesOwnerKeys(t *testing.T) {
-	f := newDocFixture(t, true, mkDoc("d1", "A", "kbA", models.DocStatusFailed))
-	// The caller context carries someone else's key; the goroutine must not use it.
-	caller := WithEmbeddingKey(context.Background(), "caller-key")
-	if _, err := f.svc.Process(caller, "A", "d1"); err != nil {
-		t.Fatal(err)
-	}
-	f.waitCalled(t)
-	if got := embeddingKeyFrom(<-f.ctxs); got != "key-of-A" {
-		t.Fatalf("hook ctx key = %q", got)
 	}
 }
 
@@ -444,7 +465,10 @@ func TestModelHelpersSkippedWithoutModel(t *testing.T) {
 	}
 	doc := mkDoc("d1", "A", "kbA", models.DocStatusProcessing)
 	chunks := []*models.Chunk{{ID: "c1", Content: "hello", Metadata: "{}"}}
-	f.svc.enrichChunksWithQuestions(ctx, doc, chunks)
+	saved := false
+	if err := f.svc.enrichChunksWithQuestions(ctx, doc, chunks, func([]*models.Chunk) error { saved = true; return nil }); err != nil || saved {
+		t.Fatalf("without a model nothing may be generated or saved: %v, saved=%v", err, saved)
+	}
 	f.svc.extractAndStoreEntities(ctx, doc, chunks)
 	f.svc.processResumeDocument(ctx, doc, chunks)
 	if chunks[0].Metadata != "{}" {

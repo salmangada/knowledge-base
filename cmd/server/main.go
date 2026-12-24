@@ -110,10 +110,14 @@ func main() {
 	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, resumeProfileRepo, docReaderClient, embeddingSvc, qdrantStore, neo4jStore, llmClients, settingsSvc, cfg)
 	docSvc.SetStorage(mustDocumentStorage(cfg))
 	if n, err := docSvc.RecoverOnStartup(context.Background()); err != nil {
-		log.Printf("Warning: could not recover interrupted documents: %v", err)
+		log.Printf("Warning: could not count queued documents: %v", err)
 	} else if n > 0 {
-		log.Printf("Marked %d interrupted document(s) as failed", n)
+		log.Printf("Resuming %d queued document(s) from an earlier run", n)
 	}
+	stopIngest := docSvc.StartIngest(service.IngestOptions{
+		Workers:    cfg.DocReader.IngestWorkers,
+		MaxPerUser: cfg.DocReader.IngestMaxPerUser,
+	})
 
 	// 9. Initialize handlers
 	authHandler := handler.NewAuthHandler(userRepo, handler.AuthConfig{
@@ -205,6 +209,10 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Fatalf("Server forced to shutdown: %v", err)
 	}
+
+	// Stop ingest workers: the documents they hold go back to pending and
+	// resume on the next start.
+	stopIngest()
 
 	if docReaderClient != nil {
 		docReaderClient.Close()

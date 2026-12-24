@@ -39,6 +39,8 @@ export interface Document {
   file_type: string
   file_size: number
   status: 'awaiting_key' | 'pending' | 'processing' | 'ready' | 'failed'
+  // Last finished processing stage: '' (none yet), 'parsed', 'enriched', 'embedded'.
+  stage?: '' | 'parsed' | 'enriched' | 'embedded'
   error_message?: string
   chunk_count: number
   created_at: string

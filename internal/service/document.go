@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/salman/knowledge-base/internal/trace"
+	"io"
 	"log"
 	"mime/multipart"
 	"path/filepath"
@@ -34,8 +37,12 @@ type DocumentService struct {
 	config            *config.Config
 	files             storage.Store
 
-	// process runs the pipeline for one document; tests replace it.
-	process func(ctx context.Context, doc *models.Document)
+	// process runs the pipeline for one claimed document (runStages); tests
+	// replace it.
+	process func(ctx context.Context, doc *models.Document) error
+	// wake tells idle ingest workers that a document became pending. It is a
+	// no-op until StartIngest runs; idle workers also poll.
+	wake func()
 }
 
 // userKeys is what the document service needs from the settings service.
@@ -81,7 +88,8 @@ func NewDocumentService(
 		keys:              keys,
 		config:            cfg,
 	}
-	s.process = s.processDocument
+	s.process = s.runStages
+	s.wake = func() {}
 	return s
 }
 
@@ -137,12 +145,21 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 		return nil, fmt.Errorf("%w: file is larger than %d MB", ErrInvalidUpload, maxMB)
 	}
 
+	// Reject an upload that cannot fit before storing it. CreateChecked
+	// checks again, atomically, once the file is saved.
+	limits := s.uploadLimits()
+	if err := s.docRepo.CheckUploadLimits(ctx, userID, kbID, header.Size, limits); err != nil {
+		return nil, s.limitError(err)
+	}
+
 	fileID := uuid.New().String()
 	ext := filepath.Ext(header.Filename)
 	// Object keys group files per user and knowledge base; local storage keeps
 	// only the file name part.
 	key := userID + "/" + kbID + "/" + fileID + strings.ToLower(ext)
-	filePath, err := s.files.Put(ctx, key, file, header.Size, header.Header.Get("Content-Type"))
+	// Hash the file while it is saved, so it is read only once.
+	hasher := sha256.New()
+	filePath, err := s.files.Put(ctx, key, io.TeeReader(file, hasher), header.Size, header.Header.Get("Content-Type"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to save file: %w", err)
 	}
@@ -158,6 +175,7 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 		FileType:        fileType,
 		FileSize:        header.Size,
 		FilePath:        filePath,
+		ContentHash:     hex.EncodeToString(hasher.Sum(nil)),
 		Status:          models.DocStatusPending,
 	}
 	// Without an embedding key the document waits; the user starts it later.
@@ -165,37 +183,70 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 		doc.Status = models.DocStatusAwaitingKey
 	}
 
-	if err := s.docRepo.Create(ctx, doc); err != nil {
+	replaced, err := s.docRepo.CreateChecked(ctx, doc, limits)
+	if err != nil {
 		if derr := s.files.Delete(ctx, filePath); derr != nil {
-			trace.Logf(ctx, "Failed to remove file after a failed upload: %v", derr)
+			log.Printf("Failed to remove file after a rejected upload: %v", derr)
+		}
+		var dup *repository.DuplicateError
+		if errors.As(err, &dup) {
+			return nil, &DuplicateDocumentError{Existing: dup.Existing}
+		}
+		if lerr := s.limitError(err); lerr != err {
+			return nil, lerr
 		}
 		return nil, fmt.Errorf("failed to save document record: %w", err)
 	}
+	if replaced != nil {
+		// A failed copy of the same file made way for this upload.
+		s.removeReplaced(ctx, replaced)
+	}
 
 	if doc.Status == models.DocStatusPending {
-		s.start(doc, false)
+		s.wake()
 	}
 
 	return doc, nil
 }
 
-// start runs the pipeline in the background with the document owner's keys.
-// cleanup removes artifacts of an earlier attempt first (reprocessing).
-func (s *DocumentService) start(doc *models.Document, cleanup bool) {
-	go func() {
-		ctx := trace.Ensure(context.Background(), "doc", doc.ID)
-		trace.Logf(ctx, "Processing document %s (%s)", doc.ID, doc.FileName)
-		ctx, err := s.keys.WithUserKeys(ctx, doc.UserID)
-		if err != nil {
-			trace.Logf(ctx, "load user keys for document %s: %v", doc.ID, err)
-			s.failDocument(context.Background(), doc.ID, "Could not load your settings")
-			return
-		}
-		if cleanup {
-			s.purgeDocumentData(ctx, doc)
-		}
-		s.process(ctx, doc)
-	}()
+// DuplicateDocumentError means the knowledge base already holds this file.
+// Existing is that document.
+type DuplicateDocumentError struct {
+	Existing *models.Document
+}
+
+func (e *DuplicateDocumentError) Error() string {
+	return fmt.Sprintf("This file is already in this knowledge base as %q", e.Existing.Title)
+}
+
+// uploadLimits are the configured limits in the form the repository takes.
+func (s *DocumentService) uploadLimits() repository.UploadLimits {
+	return repository.UploadLimits{
+		MaxDocsPerKB:    s.config.Storage.MaxDocsPerKB,
+		MaxBytesPerUser: int64(s.config.Storage.MaxStorageMBPerUser) << 20,
+	}
+}
+
+// limitError turns a repository limit error into an invalid-upload error the
+// user can read; other errors are returned unchanged.
+func (s *DocumentService) limitError(err error) error {
+	switch {
+	case errors.Is(err, repository.ErrKBDocLimit):
+		return fmt.Errorf("%w: this knowledge base already has the maximum of %d documents", ErrInvalidUpload, s.config.Storage.MaxDocsPerKB)
+	case errors.Is(err, repository.ErrUserStorageLimit):
+		return fmt.Errorf("%w: this file would take you over your %d MB storage limit", ErrInvalidUpload, s.config.Storage.MaxStorageMBPerUser)
+	}
+	return err
+}
+
+// removeReplaced deletes what a replaced failed document left behind: its
+// chunks, vectors and file. Its row is already soft-deleted. Failures are
+// logged, not fatal.
+func (s *DocumentService) removeReplaced(ctx context.Context, old *models.Document) {
+	_ = s.purgeDocumentData(ctx, old) // failures are logged
+	if err := s.files.Delete(ctx, old.FilePath); err != nil {
+		trace.Logf(ctx, "Failed to delete file of replaced document %s: %v", old.ID, err)
+	}
 }
 
 // Process starts (or restarts) a document that is waiting for a key or failed.
@@ -219,9 +270,12 @@ func (s *DocumentService) Process(ctx context.Context, userID, docID string) (*m
 	if !ok {
 		return nil, ErrDocNotProcessable
 	}
+	// The queue restarts it from the first stage, which clears whatever an
+	// earlier attempt left behind.
 	doc.Status = models.DocStatusPending
 	doc.ErrorMessage = ""
-	s.start(doc, true)
+	doc.Stage = models.StageNone
+	s.wake()
 	return doc, nil
 }
 
@@ -255,181 +309,125 @@ func (s *DocumentService) ProcessPending(ctx context.Context, userID, kbID strin
 			continue
 		}
 		doc.Status = models.DocStatusPending
-		s.start(doc, true)
 		started++
+	}
+	if started > 0 {
+		s.wake()
 	}
 	return started, nil
 }
 
-// RecoverOnStartup fails documents a previous server run left pending or processing.
+// RecoverOnStartup counts the documents a previous run left pending or
+// processing. Nothing needs changing: the ingest queue resumes them, taking
+// over a dead worker's document once its lease runs out.
 func (s *DocumentService) RecoverOnStartup(ctx context.Context) (int64, error) {
-	return s.docRepo.MarkInterrupted(ctx)
+	return s.docRepo.CountQueued(ctx)
 }
 
-func (s *DocumentService) processDocument(ctx context.Context, doc *models.Document) {
-	trace.Logf(ctx, "Processing document: %s (%s)", doc.FileName, doc.ID)
-
-	// Update status to processing
-	if err := s.docRepo.UpdateStatus(ctx, doc.ID, models.DocStatusProcessing, ""); err != nil {
-		trace.Logf(ctx, "Failed to update document status: %v", err)
-		return
+// copyFromReadyCopy fills doc from a ready document of the same user with the
+// same file contents (another knowledge base), copying its chunks, generated
+// questions included, and their vectors. No parsing, embedding or question
+// generation runs. It reports false, leaving nothing behind, when there is no
+// usable copy (none ready, or its vectors are not in the current embedding
+// collection); the caller then processes the file normally.
+func (s *DocumentService) copyFromReadyCopy(ctx context.Context, doc *models.Document) ([]*models.Chunk, bool) {
+	if doc.ContentHash == "" || s.qdrant == nil || s.embedding == nil {
+		return nil, false
 	}
-
-	// Step 1: Read file content
-	fileContent, err := s.files.Get(ctx, doc.FilePath)
+	src, err := s.docRepo.FindReadyCopy(ctx, doc.UserID, doc.ContentHash, doc.ID)
 	if err != nil {
-		s.failDocument(ctx, doc.ID, fmt.Sprintf("failed to read file: %v", err))
-		return
-	}
-
-	// Step 2: Parse document via DocReader gRPC
-	chunkSize := s.config.KnowledgeBase.ChunkSize
-	chunkOverlap := s.config.KnowledgeBase.ChunkOverlap
-
-	if s.docReader == nil {
-		s.failDocument(ctx, doc.ID, "document parser is not available")
-		return
-	}
-
-	parsedChunks, err := s.docReader.Parse(ctx, fileContent, doc.FileName, doc.FileType, chunkSize, chunkOverlap)
-	if err != nil {
-		s.failDocument(ctx, doc.ID, fmt.Sprintf("document parsing failed: %v", err))
-		return
-	}
-
-	if len(parsedChunks) == 0 {
-		s.failDocument(ctx, doc.ID, "no content extracted from document")
-		return
-	}
-
-	// Step 3: Create chunk records
-	chunks := make([]*models.Chunk, 0, len(parsedChunks))
-
-	for i, pc := range parsedChunks {
-		metadata := pc.Metadata
-		if metadata == "" {
-			metadata = "{}"
+		if !errors.Is(err, repository.ErrNotFound) {
+			trace.Logf(ctx, "Looking for a ready copy of %s failed: %v", doc.ID, err)
 		}
-		chunk := &models.Chunk{
-			ID:              uuid.New().String(),
+		return nil, false
+	}
+	srcChunks, err := s.chunkRepo.ListByDocumentID(ctx, src.ID)
+	if err != nil || len(srcChunks) == 0 {
+		trace.Logf(ctx, "Ready copy %s has no usable chunks (err=%v); processing %s normally", src.ID, err, doc.ID)
+		return nil, false
+	}
+	ids := make([]string, len(srcChunks))
+	for i, c := range srcChunks {
+		ids[i] = c.ID
+	}
+	dimension := s.embedding.Dimension()
+	vectors, err := s.qdrant.GetVectors(ctx, dimension, ids)
+	if err != nil || len(vectors) != len(srcChunks) {
+		trace.Logf(ctx, "Ready copy %s has %d of %d vectors (err=%v); processing %s normally", src.ID, len(vectors), len(srcChunks), err, doc.ID)
+		return nil, false
+	}
+
+	chunks, srcOf := cloneChunks(srcChunks, doc)
+	if err := s.chunkRepo.BatchCreate(ctx, chunks); err != nil {
+		trace.Logf(ctx, "Copying chunks into %s failed: %v", doc.ID, err)
+		s.purgeCopy(ctx, doc)
+		return nil, false
+	}
+	if err := s.qdrant.EnsureCollection(ctx, dimension); err != nil {
+		trace.Logf(ctx, "Copying vectors into %s failed: %v", doc.ID, err)
+		s.purgeCopy(ctx, doc)
+		return nil, false
+	}
+	points := make([]*vectorstore.VectorPoint, len(chunks))
+	for i, c := range chunks {
+		points[i] = &vectorstore.VectorPoint{
+			ID:              c.ID,
+			Vector:          vectors[srcOf[c.ID]],
 			DocumentID:      doc.ID,
 			KnowledgeBaseID: doc.KnowledgeBaseID,
-			Content:         pc.Content,
-			ChunkIndex:      i,
-			TokenCount:      len(strings.Fields(pc.Content)),
-			Metadata:        metadata,
-		}
-		chunks = append(chunks, chunk)
-	}
-
-	// Link chunks in document order so context expansion can walk neighbors.
-	for i := range chunks {
-		if i > 0 {
-			chunks[i].PrevChunkID = chunks[i-1].ID
-		}
-		if i < len(chunks)-1 {
-			chunks[i].NextChunkID = chunks[i+1].ID
+			ChunkID:         c.ID,
+			ChunkIndex:      c.ChunkIndex,
 		}
 	}
-
-	// Enrich each chunk with LLM-generated questions (HyDE at index time).
-	s.enrichChunksWithQuestions(ctx, doc, chunks)
-
-	chunkContents := make([]string, 0, len(chunks))
-	for _, chunk := range chunks {
-		chunkContents = append(chunkContents, buildEmbeddingText(doc.Title, chunk.Content, chunk.Metadata))
-	}
-
-	if err := s.chunkRepo.BatchCreate(ctx, chunks); err != nil {
-		s.failDocument(ctx, doc.ID, fmt.Sprintf("failed to save chunks: %v", err))
-		return
-	}
-
-	// Step 4: Generate embeddings
-	trace.Logf(ctx, "Generating embeddings for %d chunks", len(chunkContents))
-	embeddings, err := s.embedding.BatchEmbedWithPool(ctx, chunkContents)
-	if err != nil {
-		if errors.Is(err, ErrEmbeddingKeyRejected) {
-			s.failDocument(ctx, doc.ID, ErrEmbeddingKeyRejected.Error())
-		} else if errors.Is(err, ErrNoEmbeddingKey) {
-			s.failDocument(ctx, doc.ID, ErrNoEmbeddingKey.Error())
-		} else {
-			s.failDocument(ctx, doc.ID, fmt.Sprintf("embedding generation failed: %v", err))
-		}
-		return
-	}
-
-	// Step 5: Store in Qdrant
-	dimension := s.embedding.Dimension()
-	if err := s.qdrant.EnsureCollection(ctx, dimension); err != nil {
-		s.failDocument(ctx, doc.ID, fmt.Sprintf("qdrant collection setup failed: %v", err))
-		return
-	}
-
-	points := make([]*vectorstore.VectorPoint, 0, len(chunks))
-	for i, chunk := range chunks {
-		if i < len(embeddings) && embeddings[i] != nil {
-			points = append(points, &vectorstore.VectorPoint{
-				ID:              chunk.ID,
-				Vector:          embeddings[i],
-				Content:         chunk.Content,
-				DocumentID:      doc.ID,
-				KnowledgeBaseID: doc.KnowledgeBaseID,
-				ChunkID:         chunk.ID,
-				ChunkIndex:      chunk.ChunkIndex,
-				Metadata:        chunk.Metadata,
-			})
+	for start := 0; start < len(points); start += 40 {
+		end := min(start+40, len(points))
+		if err := s.qdrant.Upsert(ctx, dimension, points[start:end]); err != nil {
+			trace.Logf(ctx, "Copying vectors into %s failed: %v", doc.ID, err)
+			s.purgeCopy(ctx, doc)
+			return nil, false
 		}
 	}
+	trace.Logf(ctx, "Copied %d chunks and vectors into %s from %s (same file, knowledge base %s)",
+		len(chunks), doc.ID, src.ID, src.KnowledgeBaseID)
+	return chunks, true
+}
 
-	// Batch upsert in groups of 40
-	for i := 0; i < len(points); i += 40 {
-		end := i + 40
-		if end > len(points) {
-			end = len(points)
+// purgeCopy removes a half-finished copy before normal processing takes over.
+func (s *DocumentService) purgeCopy(ctx context.Context, doc *models.Document) {
+	if err := s.qdrant.DeleteByDocumentID(ctx, s.embedding.Dimension(), doc.ID); err != nil {
+		trace.Logf(ctx, "Failed to remove copied vectors of %s: %v", doc.ID, err)
+	}
+	if err := s.chunkRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
+		trace.Logf(ctx, "Failed to remove copied chunks of %s: %v", doc.ID, err)
+	}
+}
+
+// cloneChunks copies src into doc with new IDs, keeping order, text, metadata
+// and the prev/next links (remapped to the new IDs). srcOf maps each new chunk
+// ID to the source chunk ID it was copied from.
+func cloneChunks(src []*models.Chunk, doc *models.Document) (chunks []*models.Chunk, srcOf map[string]string) {
+	newID := make(map[string]string, len(src))
+	for _, c := range src {
+		newID[c.ID] = uuid.New().String()
+	}
+	srcOf = make(map[string]string, len(src))
+	chunks = make([]*models.Chunk, len(src))
+	for i, c := range src {
+		chunks[i] = &models.Chunk{
+			ID:              newID[c.ID],
+			DocumentID:      doc.ID,
+			KnowledgeBaseID: doc.KnowledgeBaseID,
+			Content:         c.Content,
+			ChunkIndex:      c.ChunkIndex,
+			TokenCount:      c.TokenCount,
+			Metadata:        c.Metadata,
+			PrevChunkID:     newID[c.PrevChunkID], // "" stays ""
+			NextChunkID:     newID[c.NextChunkID],
+			Embedded:        true, // the copied vectors are stored with them
 		}
-		if err := s.qdrant.Upsert(ctx, dimension, points[i:end]); err != nil {
-			s.failDocument(ctx, doc.ID, fmt.Sprintf("qdrant upsert failed: %v", err))
-			return
-		}
+		srcOf[chunks[i].ID] = c.ID
 	}
-
-	// Step 6: (Optional) Extract entities for Neo4j
-	hasModel := s.modelFor(ctx) != nil
-	if !hasModel {
-		trace.Logf(ctx, "No model available for %s: skipping question generation, entity and resume extraction", doc.FileName)
-	}
-	if s.neo4j != nil && s.config.Neo4j.Enable {
-		if !hasModel {
-			trace.Logf(ctx, "Skipping entity extraction: no LLM client configured")
-		} else {
-			s.extractAndStoreEntities(ctx, doc, chunks)
-		}
-	} else {
-		trace.Logf(ctx, "Skipping entity extraction: neo4j_nil=%v, neo4j_enable=%v", s.neo4j == nil, s.config.Neo4j.Enable)
-	}
-
-	// Step 6.5: Type-specific processing
-	kb, err := s.kbRepo.GetByID(ctx, doc.KnowledgeBaseID)
-	if err == nil {
-		switch kb.Type {
-		case "resume":
-			s.processResumeDocument(ctx, doc, chunks)
-		}
-	}
-
-	// Step 7: Update document status
-	if err := s.docRepo.UpdateChunkCount(ctx, doc.ID, len(chunks)); err != nil {
-		trace.Logf(ctx, "Failed to update chunk count: %v", err)
-	}
-	if err := s.docRepo.UpdateStatus(ctx, doc.ID, models.DocStatusReady, ""); err != nil {
-		trace.Logf(ctx, "Failed to update document status: %v", err)
-	}
-	if err := s.kbRepo.IncrementDocCount(ctx, doc.KnowledgeBaseID, 1); err != nil {
-		trace.Logf(ctx, "Failed to increment KB doc count: %v", err)
-	}
-
-	trace.Logf(ctx, "Document processed successfully: %s (%d chunks)", doc.FileName, len(chunks))
+	return chunks, srcOf
 }
 
 // processResumeDocument extracts structured resume data and creates resume-specific Neo4j entities.
@@ -857,7 +855,10 @@ func (s *DocumentService) GetChunks(ctx context.Context, userID, docID string) (
 
 // purgeDocumentData removes everything derived from a document: vectors, graph
 // entities, resume profile and chunks. Failures are logged, not fatal.
-func (s *DocumentService) purgeDocumentData(ctx context.Context, doc *models.Document) {
+// purgeDocumentData removes a document's vectors, graph entities, resume
+// profile and chunks. Each failure is logged; the chunk delete's is also
+// returned, for callers that must not go on with old chunks in place.
+func (s *DocumentService) purgeDocumentData(ctx context.Context, doc *models.Document) error {
 	if s.qdrant != nil && s.embedding != nil {
 		if err := s.qdrant.DeleteByDocumentID(ctx, s.embedding.Dimension(), doc.ID); err != nil {
 			trace.Logf(ctx, "Failed to delete vectors from qdrant: %v", err)
@@ -875,7 +876,9 @@ func (s *DocumentService) purgeDocumentData(ctx context.Context, doc *models.Doc
 	}
 	if err := s.chunkRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
 		trace.Logf(ctx, "Failed to delete chunks: %v", err)
+		return err
 	}
+	return nil
 }
 
 func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
@@ -884,7 +887,7 @@ func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
 		return err
 	}
 
-	s.purgeDocumentData(ctx, doc)
+	_ = s.purgeDocumentData(ctx, doc) // failures are logged
 
 	// Delete the stored file (disk or object storage, wherever it was saved).
 	if err := s.files.Delete(ctx, doc.FilePath); err != nil {
@@ -900,13 +903,6 @@ func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
 	}
 
 	return s.docRepo.Delete(ctx, id)
-}
-
-func (s *DocumentService) failDocument(ctx context.Context, docID, errMsg string) {
-	trace.Logf(ctx, "Document processing failed [%s]: %s", docID, errMsg)
-	if err := s.docRepo.UpdateStatus(ctx, docID, models.DocStatusFailed, errMsg); err != nil {
-		trace.Logf(ctx, "Failed to update document status to failed: %v", err)
-	}
 }
 
 func detectFileType(filename string) string {
@@ -991,19 +987,33 @@ func questionsFromMetadata(metadata string) []string {
 // enrichChunksWithQuestions generates likely user questions for each chunk and
 // stores them in the chunk metadata. These questions are embedded and used to
 // enrich rerank passages, narrowing the gap between query wording and content.
-func (s *DocumentService) enrichChunksWithQuestions(ctx context.Context, doc *models.Document, chunks []*models.Chunk) {
+// enrichChunksWithQuestions asks the LLM, ten chunks at a time, for 1-3
+// questions each chunk answers, and adds them to the chunk's metadata. Chunks
+// that already have questions (an interrupted earlier run) are skipped, and
+// save stores each batch at once, so a retry resumes where it stopped. A
+// failed LLM call only skips its batch; a failed save is returned.
+func (s *DocumentService) enrichChunksWithQuestions(ctx context.Context, doc *models.Document, chunks []*models.Chunk, save func([]*models.Chunk) error) error {
 	model := s.modelFor(ctx)
-	if model == nil || len(chunks) == 0 {
-		return
+	if model == nil {
+		return nil
+	}
+	var todo []*models.Chunk
+	for _, c := range chunks {
+		if len(questionsFromMetadata(c.Metadata)) == 0 {
+			todo = append(todo, c)
+		}
+	}
+	if len(todo) < len(chunks) {
+		trace.Logf(ctx, "Questions already exist for %d of %d chunks of %s", len(chunks)-len(todo), len(chunks), doc.FileName)
 	}
 
 	const batchSize = 10
-	for start := 0; start < len(chunks); start += batchSize {
-		end := start + batchSize
-		if end > len(chunks) {
-			end = len(chunks)
+	for start := 0; start < len(todo); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		batch := chunks[start:end]
+		end := min(start+batchSize, len(todo))
+		batch := todo[start:end]
 
 		var prompt strings.Builder
 		prompt.WriteString("For each chunk below, generate 1-3 short questions a user might ask that the chunk answers.\n")
@@ -1021,12 +1031,18 @@ func (s *DocumentService) enrichChunksWithQuestions(ctx context.Context, doc *mo
 		}
 
 		questionMap := parseGeneratedQuestions(resp)
+		var changed []*models.Chunk
 		for i, chunk := range batch {
 			if questions, ok := questionMap[i]; ok && len(questions) > 0 {
 				chunk.Metadata = mergeChunkMetadata(chunk.Metadata, "questions", questions)
+				changed = append(changed, chunk)
 			}
 		}
+		if err := save(changed); err != nil {
+			return fmt.Errorf("failed to save generated questions: %w", err)
+		}
 	}
+	return nil
 }
 
 func parseGeneratedQuestions(response string) map[int][]string {

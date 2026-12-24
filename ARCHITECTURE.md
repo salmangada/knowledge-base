@@ -72,59 +72,131 @@ DeepSeek, or Ollama.
 
 ## Document Ingestion Pipeline
 
-Upload is asynchronous — the HTTP handler returns immediately with a
-`pending` document, and a goroutine processes it in the background.
+Upload is asynchronous: the HTTP handler stores the file, inserts a `pending`
+document and returns. A pool of ingest workers (`internal/service/ingest.go`)
+processes queued documents in the background.
+
+### Upload checks (`DocumentService.Upload`)
+
+1. Owner, file type and size (`MAX_FILE_SIZE_MB`).
+2. Limits: at most `MAX_DOCS_PER_KB` documents in one knowledge base and
+   `MAX_STORAGE_MB_PER_USER` of files per user (0 turns a limit off).
+3. The file is hashed (SHA-256) while it is stored, so it is read only once.
+4. Duplicates: the same content in the same knowledge base is rejected with
+   `409 {"code":"duplicate_document","document":{...}}`. A unique index on
+   `(knowledge_base_id, content_hash)` makes this hold even for parallel
+   uploads, and a per-user advisory lock keeps the limit checks exact. A
+   failed earlier copy of the file is replaced instead of blocking the upload.
+
+The same file in *another* of the user's knowledge bases is allowed: its
+chunks and vectors are copied from the ready copy, with no parsing, LLM or
+embedding calls.
+
+### The queue
+
+The `documents` table is the queue; there is no separate broker.
 
 ```
-┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐
-│  Upload  │──▶│   Save   │──▶│   Parse  │──▶│   Chunk  │──▶│  Embed   │
-│  (file)  │   │ (disk+DB)│   │ (DocReader)│  │ (split)  │   │ (vectors)│
-└──────────┘   └──────────┘   └──────────┘   └──────────┘   └──────────┘
-                                                                   │
-                                              ┌────────────────────┴─────────┐
-                                              ▼                              ▼
-                                     ┌────────────────┐             ┌────────────────┐
-                                     │    Qdrant      │             │   PostgreSQL   │
-                                     │  store vectors │             │  store chunks  │
-                                     └────────────────┘             └────────────────┘
+ Upload ──▶ documents (status=pending)
+                 │  ClaimNext: FOR UPDATE SKIP LOCKED, lease_token, locked_until
+                 ▼
+          ┌─────────────┐   lease renewed every lease/4 while working
+          │  worker 1…N │──────────────────────────────────────────────┐
+          └─────────────┘                                              │
+   stage ''  ──▶ parse (stream to DocReader, save chunks as they come) │
+   'parsed'  ──▶ enrich (LLM questions, saved per batch of 10)         │
+   'enriched'──▶ embed (200 chunks a page; chunks.embedded marks done) │
+   'embedded'──▶ finalize (graph entities, resume profile) ──▶ ready   │
 ```
 
-`internal/service/document.go` → `processDocument`:
+- **Leases.** A claim sets `locked_until` and a fresh `lease_token`. Every
+  write a worker makes checks the token, so a worker that lost the document
+  (deleted, restarted by the user, or taken over after its lease ran out)
+  cannot overwrite the newer state.
+- **Stages.** Each finished stage is saved in `documents.stage`; a retry
+  resumes after the last one. Within embedding, `chunks.embedded` marks each
+  page whose vectors are stored, so only missing vectors are computed again.
+- **Retries.** Transient errors (DocReader unavailable, provider 5xx, a
+  stream that ends early) are retried with backoff (30 s, 60 s) up to 3
+  attempts. Permanent ones fail at once: unsupported or empty file, rejected
+  embedding key, missing file.
+- **Shutdown and crashes.** On shutdown, workers hand their document back
+  (`pending`, attempt not counted). If the process dies, the lease expires and
+  another worker takes the document over; a document that keeps crashing
+  workers fails after 3 attempts.
+- **Fairness.** `INGEST_MAX_PER_USER` caps how many of one user's documents
+  are processed at once, so one large upload cannot hold every worker.
 
-```go
-// 1. read file
-// 2. parse via DocReader gRPC
-// 3. build chunk records
-// 4. link chunks (prev/next)
-// 5. generate questions per chunk (LLM)
-// 6. embed enriched text
-// 7. store chunks in Postgres
-// 8. upsert vectors in Qdrant
-// 9. optional Neo4j entities / resume profile
-// 10. mark document ready
-```
+Document status lifecycle: `pending → processing → ready | failed`, with
+`awaiting_key` for documents uploaded before an embedding key was saved. A
+pending document with an error message is waiting for a retry.
 
-Document status lifecycle: `pending → processing → ready | failed`.
+### Where a stopped document resumes
+
+Progress is saved per **stage**, and inside a stage per **batch of chunks**,
+never as a position in the file or a page number. The file in storage is
+never changed, so any stage can be redone from it.
+
+| Stopped during | Saved so far | Resumes with |
+|---|---|---|
+| parse | nothing usable: a parse is only complete once DocReader's `total_chunks` is confirmed | the whole parse again, from byte 0 of the stored file; the chunks of the broken attempt are deleted first |
+| enrich (questions) | questions of each finished batch of 10 chunks | the chunks that have no questions yet |
+| embed | `chunks.embedded = true` for each stored page of 200 | the chunks with `embedded = false` |
+| finalize | — | finalize again; graph entities and the resume profile are deleted first, so nothing is duplicated |
+
+A parse cannot resume mid-file, because DocReader extracts the whole text
+before splitting it: a chunk's boundaries (and its overlap with the next)
+depend on the text around it, and parsers such as MinerU and OCR read the
+whole PDF. Parsing is usually the shorter part of the work; the LLM and
+embedding calls that cost money and time come after it, and those resume
+where they stopped.
+
+Who restarts it: after a clean shutdown the document is already back in the
+queue (`ReleaseIngest`) and the next start picks it up at once. After a
+crash its lease (`locked_until`, 2 minutes) has to run out first. Either way
+`ClaimNext` reads `stage` and the pipeline skips the finished stages.
 
 ---
 
 ## DocReader: Parsing & Chunking
 
-The Go API never parses files itself. It sends raw bytes to the Python
-**DocReader** over gRPC (`docreader/server.py`).
+The Go API never parses files itself. It streams the file to the Python
+**DocReader** over gRPC (`docreader/server.py`, `ParseDocumentStream`):
+
+```
+Go ── header {file name, type, size, chunk settings} ──▶ DocReader
+   ── data (1 MB pieces) … ─────────────────────────────▶
+   ◀── ChunkBatch {100 chunks, each with its seq} … ─────
+   ◀── ParseDone {total_chunks} ─────────────────────────
+```
+
+No message comes near gRPC's size limits, whatever the file size. Go checks
+that chunk `seq` numbers are continuous and that it received `total_chunks`
+chunks; otherwise the attempt fails and is retried, so a partial parse is
+never indexed. DocReader reports errors as gRPC codes: `INVALID_ARGUMENT`
+(unsupported type) and `FAILED_PRECONDITION` (no text) are permanent,
+`DATA_LOSS` (upload size mismatch) and the rest are retried.
 
 ### Parser chain by file type
 
 | Type | Primary parser | Fallback(s) |
 |---|---|---|
-| PDF | MinerU (GPU, optional) | `pymupdf4llm` → RapidOCR (scanned) → MarkItDown |
+| PDF | MinerU (GPU, optional) | `pymupdf4llm` → MarkItDown → RapidOCR (scanned) |
 | DOCX | MarkItDown | `python-docx` |
 | XLSX/CSV | MarkItDown | `openpyxl` / `csv` |
 | Image | RapidOCR | — |
 | TXT/Markdown | encoding-tolerant decode | — |
 
-PDF page markers: `pymupdf4llm` runs per page and the parser inserts
+PDF fallbacks (`docreader/parsers/pdf_parser.py`): each text-layer parser
+(`pymupdf4llm`, then MarkItDown) must return at least 100 characters to be
+used; less, or an error, moves on to the next. OCR comes last because it is
+the slowest: it renders every page as an image. If nothing reaches 100
+characters, the longest partial result is used, and an empty one fails the
+document as "no text".
+
+PDF page markers: `pymupdf4llm` and the OCR step work per page and insert
 `<!-- PAGE n -->` markers, which the server uses to derive page provenance.
+MarkItDown output has no markers, so its chunks carry no page number.
 
 ### Chunking (`docreader/splitter.py`)
 
@@ -172,6 +244,20 @@ the Go service adds LLM-generated questions.
   "questions": ["What was Kafka built to solve?", "Why is Kafka low latency?"]
 }
 ```
+
+How DocReader fills it (`server.py`, `_Provenance`):
+
+- `start` / `end` come from the splitter itself (`split_with_offsets`): each
+  chunk is a run of consecutive units, so its start is its first unit's
+  offset. They point into the normalized text (see Chunking), and
+  `text[start:end]` is exactly the chunk, overlap included.
+- `page` / `section`: every `<!-- PAGE n -->` marker and `# heading` is found
+  **once** over the whole text; each chunk then takes, by binary search, the
+  last marker and heading that start at or before its `start`. A chunk that
+  begins with a heading gets that heading. Cost: O(text + chunks · log n), so
+  5 MB of text takes about 1.5 s. (Earlier the text before every chunk was
+  rescanned, which was quadratic: about 13 s for 1 MB, minutes for 5 MB; and
+  offsets drifted with overlap, so later chunks got wrong pages.)
 
 ### Index-time generated questions (HyDE)
 
@@ -243,8 +329,8 @@ Vectors are then upserted into Qdrant in groups of 40.
 |---|---|
 | `users` | accounts + bcrypt-hashed passwords |
 | `knowledge_bases` | name, description, `type` (`general`/`resume`), doc count |
-| `documents` | file metadata, status, error message, chunk count |
-| `chunks` | content, index, token count, metadata JSON, prev/next links |
+| `documents` | file metadata, content hash, status, error message, chunk count; ingest queue fields (stage, attempts, lease) |
+| `chunks` | content, index, token count, metadata JSON, prev/next links, embedded flag |
 | `sessions` / `messages` | chat history + references |
 | `resume_profiles` | structured resume fields (LLM-extracted) |
 | `user_settings` | per-user provider keys (AES-GCM) + defaults |
@@ -262,15 +348,20 @@ Point {
   id:      <chunk uuid>
   vector:  [0.023, -0.156, ...]
   payload: {
-    content:           "...",
     document_id:       "...",
     knowledge_base_id: "...",
     chunk_id:          "...",
-    chunk_index:       2,
-    metadata:          "{page, section, start, end, questions}"
+    chunk_index:       2
   }
 }
 ```
+
+The payload holds IDs and filter fields only. Chunk text and metadata live
+in Postgres alone: search asks Qdrant which chunks match, then loads the text
+of the fused top results with one `ListSearchableByIDs` query. That query
+also drops chunks whose document is deleted or not ready, so a stale vector
+never surfaces old text. (Points written before this change still carry a
+`content` key; it is ignored.)
 
 Collections are namespaced by dimension, so switching embedding providers
 creates a new collection rather than corrupting an existing one.
@@ -670,6 +761,11 @@ The CLI remains available via `go run ./cmd/eval`.
 | `BATCH_EMBED_SIZE` | embeddings per batch | 5 |
 | `CONCURRENCY_POOL_SIZE` | embedding goroutine pool | 5 |
 | `RERANKER_URL` | cross-encoder endpoint | empty = LLM fallback |
+| `MAX_DOCS_PER_KB` | documents per knowledge base (0 = no limit) | 100 |
+| `MAX_STORAGE_MB_PER_USER` | total file size per user (0 = no limit) | 2048 |
+| `INGEST_WORKERS` | documents processed at once | 2 |
+| `INGEST_MAX_PER_USER` | one user's documents processed at once (0 = no cap) | 1 |
+| `DOCREADER_TIMEOUT_MINUTES` | max time for parsing one document | 30 |
 
 ---
 
