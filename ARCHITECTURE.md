@@ -245,7 +245,7 @@ the Go service adds LLM-generated questions.
 }
 ```
 
-How DocReader fills it (`server.py`, `_Provenance`):
+How DocReader fills it (`server.py`, with `ProvenanceIndex` from `provenance.py`):
 
 - `start` / `end` come from the splitter itself (`split_with_offsets`): each
   chunk is a run of consecutive units, so its start is its first unit's

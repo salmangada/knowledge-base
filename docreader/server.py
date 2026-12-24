@@ -1,7 +1,4 @@
-import bisect
 import logging
-import json
-import re
 import sys
 from concurrent import futures
 
@@ -16,6 +13,7 @@ from parsers.excel_parser import ExcelParser
 from parsers.image_parser import ImageParser
 from parsers.text_parser import TextParser
 from splitter import TextSplitter
+from provenance import ProvenanceIndex
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,41 +30,6 @@ PARSERS = {
     "txt": TextParser(),
     "markdown": TextParser(),
 }
-
-_PAGE_RE = re.compile(r"<!-- PAGE (\d+) -->")
-_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
-
-
-class _Provenance:
-    """Page and section lookup for chunks of one text.
-
-    Finds every page marker and heading once, then answers each chunk with a
-    binary search, so the whole document costs O(n + chunks * log n). (The
-    old way rescanned the text before every chunk: quadratic, minutes for a
-    few MB of text.) A chunk gets the last marker and heading that start at
-    or before its own start.
-    """
-
-    def __init__(self, text: str):
-        pages = [(m.start(), int(m.group(1))) for m in _PAGE_RE.finditer(text)]
-        heads = [(m.start(), m.group(1).strip()) for m in _HEADING_RE.finditer(text)]
-        self._page_at = [p for p, _ in pages]
-        self._pages = [n for _, n in pages]
-        self._head_at = [p for p, _ in heads]
-        self._heads = [h for _, h in heads]
-
-    def metadata(self, start: int, end: int) -> str:
-        metadata = {}
-        i = bisect.bisect_right(self._page_at, start)
-        if i:
-            metadata["page"] = self._pages[i - 1]
-        i = bisect.bisect_right(self._head_at, start)
-        if i and self._heads[i - 1]:
-            metadata["section"] = self._heads[i - 1]
-        metadata["start"] = start
-        metadata["end"] = end
-        return json.dumps(metadata, ensure_ascii=False)
-
 
 BATCH_SIZE = 100
 
@@ -108,7 +71,7 @@ def parse_to_chunks(content: bytes, file_name: str, file_type: str,
     # Offsets, pages and sections all refer to the splitter's normalized text,
     # which is what the chunks were cut from.
     text, pieces = splitter.split_with_offsets(raw_text)
-    provenance = _Provenance(text)
+    provenance = ProvenanceIndex(text)
 
     chunks = []
     for i, (content, start, end) in enumerate(pieces):
@@ -118,7 +81,7 @@ def parse_to_chunks(content: bytes, file_name: str, file_type: str,
                 seq=i,
                 start=start,
                 end=end,
-                metadata=provenance.metadata(start, end),
+                metadata=provenance.metadata_for(start, end),
             )
         )
 

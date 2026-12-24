@@ -63,10 +63,11 @@ def test_page_and_section_of_each_chunk(server):
 
 def test_marker_or_heading_at_the_chunk_start_counts(server):
     text = "intro\n\n<!-- PAGE 2 -->\n\n# Alpha\ntext a\n\n# Beta\ntext b"
-    prov = server._Provenance(text)
+    from provenance import ProvenanceIndex
+    prov = ProvenanceIndex(text)
 
     def meta(at):
-        return json.loads(prov.metadata(at, at + 1))
+        return json.loads(prov.metadata_for(at, at + 1))
 
     beta, page2 = text.index("# Beta"), text.index("<!-- PAGE 2")
     assert meta(beta)["section"] == "Beta"           # starts with its heading
