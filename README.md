@@ -76,6 +76,7 @@ make docker-up        # start the full production stack
 make docker-down      # stop the full stack
 make frontend-dev     # start the Vite dev server
 make frontend-build   # type-check and build the frontend
+make check            # run what CI runs: Go, DocReader and frontend checks
 make test             # run Go tests
 make lint             # run golangci-lint
 make proto-gen        # regenerate protobuf stubs
@@ -132,11 +133,13 @@ Contributions are welcome. If you're new here, start with an issue labelled
 
 5. **Check your change** before pushing:
    ```bash
-   make test                              # Go tests
-   make lint                              # golangci-lint
-   make frontend-build                    # only if you changed frontend/
-   cd docreader && python -m pytest       # only if you changed docreader/
+   make check                             # what CI runs: gofmt, build, vet, Go tests,
+                                          # DocReader tests, frontend type check and tests
    ```
+   `make check` needs the generated proto code (`make proto-gen`), Python with
+   `docreader/requirements-dev.txt` (or `make check PYTHON=path/to/python`) and
+   `npm install` in `frontend/`. The Postgres, Qdrant and MinIO tests skip
+   unless `TEST_DATABASE_URL`, `TEST_QDRANT_ADDR` and `TEST_MINIO_*` are set.
    CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same
    checks on every pull request and must pass before merging: Go build, vet,
    gofmt and tests (with Postgres, Qdrant and MinIO, so the integration

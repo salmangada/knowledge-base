@@ -53,6 +53,27 @@ func (s *DocumentService) summariesEnabled() bool {
 	return s.summaries != nil && s.config.KnowledgeBase.SummarizeDocuments
 }
 
+// summaryPrefs is the part of the settings service that holds a user's
+// summary switch (SettingsService.SummarizeDocuments).
+type summaryPrefs interface {
+	SummarizeDocuments(ctx context.Context, userID string) (bool, error)
+}
+
+// userWantsSummaries reports the user's summary switch. Summaries stay on
+// when the switch can't be read, as they were before it existed.
+func (s *DocumentService) userWantsSummaries(ctx context.Context, userID string) bool {
+	prefs, ok := s.keys.(summaryPrefs)
+	if !ok {
+		return true
+	}
+	on, err := prefs.SummarizeDocuments(ctx, userID)
+	if err != nil {
+		trace.Logf(ctx, "Reading the summary setting of user %s: %v; summarizing", userID, err)
+		return true
+	}
+	return on
+}
+
 // sectionSpan is a run of chunks summarized together: positions first..last
 // in the document's chunk list.
 type sectionSpan struct {
@@ -132,6 +153,10 @@ func spanTitle(chunks []*models.Chunk) string {
 // lends its summary instead. Errors other than a lost lease or a cancelled
 // context are the caller's to log: a document is usable without a summary.
 func (s *DocumentService) summarizeStage(ctx context.Context, doc *models.Document) error {
+	if !s.userWantsSummaries(ctx, doc.UserID) {
+		trace.Logf(ctx, "Summaries are off for this user: skipping the summary of %s", doc.FileName)
+		return nil
+	}
 	model := s.modelFor(ctx)
 	if model == nil {
 		trace.Logf(ctx, "No model available for %s: skipping the summary", doc.FileName)

@@ -1,4 +1,4 @@
-.PHONY: chat-eval run build dev-infra dev-infra-down dev-infra-reranker dev-infra-gpu proto-gen test lint loadtest frontend-dev frontend-build docker-up docker-down
+.PHONY: check chat-eval run build dev-infra dev-infra-down dev-infra-reranker dev-infra-gpu proto-gen test lint loadtest frontend-dev frontend-build docker-up docker-down
 
 # Go backend
 run:
@@ -9,6 +9,23 @@ build:
 
 test:
 	go test ./... -v
+
+# Run what CI runs: Go format, proto copies, build, vet and race tests;
+# DocReader tests; frontend type check and tests. Needs the generated proto
+# code (make proto-gen). Postgres, Qdrant and MinIO tests run only when
+# TEST_DATABASE_URL / TEST_QDRANT_ADDR / TEST_MINIO_* are set, as in CI.
+PYTHON ?= python3
+check:
+	@test -f proto/docreader/docreader.pb.go || { echo "Generated proto code is missing: run make proto-gen"; exit 1; }
+	@unformatted=$$(gofmt -l $$(git ls-files '*.go')); \
+		if [ -n "$$unformatted" ]; then echo "Run gofmt -w on:"; echo "$$unformatted"; exit 1; fi
+	diff -u proto/docreader.proto docreader/proto/docreader.proto
+	go build ./...
+	go vet ./...
+	go test -race -count=1 ./...
+	cd docreader && $(PYTHON) -m pytest -q tests
+	cd frontend && npx vue-tsc --noEmit && npm test
+	@echo "All checks passed"
 
 lint:
 	golangci-lint run ./...

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -40,6 +41,10 @@ type ChunkRepository interface {
 	// FullTextSearch ranks chunks of the given knowledge bases by keyword
 	// match. A non-empty docIDs limits it to those documents.
 	FullTextSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]FullTextResult, error)
+	// FuzzySearch matches the query's words that no chunk of the knowledge
+	// bases contains (typos, partial words) by trigram similarity. It returns
+	// those words and the chunks containing a similar word, best first.
+	FuzzySearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]string, []FullTextResult, error)
 }
 
 type chunkRepository struct {
@@ -166,6 +171,78 @@ func (r *chunkRepository) FullTextSearch(ctx context.Context, query string, kbID
 	var results []FullTextResult
 	err := r.db.SelectContext(ctx, &results, ChunkFullTextSearch, query, pq.Array(kbIDs), topK, pq.Array(docIDs), keywordCompounds(query))
 	return results, err
+}
+
+func (r *chunkRepository) FuzzySearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]string, []FullTextResult, error) {
+	terms := fuzzyTerms(query)
+	if len(terms) == 0 || len(kbIDs) == 0 {
+		return nil, nil, nil
+	}
+	var unknown []string
+	if err := r.db.SelectContext(ctx, &unknown, ChunkUnknownTerms, pq.Array(terms), pq.Array(kbIDs)); err != nil {
+		return nil, nil, err
+	}
+	if len(unknown) == 0 {
+		return nil, nil, nil
+	}
+	if docIDs == nil {
+		docIDs = []string{}
+	}
+	// One "content %> $n" per word, OR-ed: each is a scan of
+	// idx_chunks_content_trgm. Scoring every match is what costs (a word
+	// similar to one in most chunks matched 100k chunks in 7.8 s), so at most
+	// fuzzyCandidates matches are scored: 0.24 s in that worst case, ~10 ms
+	// for a word in a few chunks.
+	args := []any{pq.Array(kbIDs), pq.Array(docIDs), topK, fuzzyCandidates}
+	conds := make([]string, 0, len(unknown))
+	sims := make([]string, 0, len(unknown))
+	for _, t := range unknown {
+		args = append(args, t)
+		conds = append(conds, fmt.Sprintf("c.content %%> $%d", len(args)))
+		sims = append(sims, fmt.Sprintf("word_similarity($%d, c.content)", len(args)))
+	}
+	q := `SELECT ` + strings.ReplaceAll(chunkSelectColumnsC, "c.", "m.") + `, GREATEST(` + strings.ReplaceAll(strings.Join(sims, ", "), "c.content", "m.content") + `) AS rank
+		FROM (
+			SELECT c.* FROM chunks c` + searchableDocJoin + `
+			WHERE (` + strings.Join(conds, " OR ") + `)
+				AND c.knowledge_base_id = ANY($1)
+				AND (cardinality($2::text[]) = 0 OR c.document_id = ANY($2))
+			LIMIT $4
+		) m
+		ORDER BY rank DESC
+		LIMIT $3`
+	var results []FullTextResult
+	if err := r.db.SelectContext(ctx, &results, q, args...); err != nil {
+		return unknown, nil, err
+	}
+	return unknown, results, nil
+}
+
+// maxFuzzyTerms caps the words one query matches by similarity.
+const maxFuzzyTerms = 6
+
+// fuzzyCandidates caps the matching chunks scored per fuzzy search.
+const fuzzyCandidates = 300
+
+// fuzzyTerms returns the query's words worth matching by similarity: letters
+// and digits only, at least 4 characters (shorter words match too much), not
+// question words or fillers, each once.
+func fuzzyTerms(query string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, w := range strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		if len(w) < 4 || compoundSkip[w] || seen[w] {
+			continue
+		}
+		seen[w] = true
+		out = append(out, w)
+		if len(out) == maxFuzzyTerms {
+			break
+		}
+	}
+	return out
 }
 
 // compoundSkip are words never joined into a compound: question words and

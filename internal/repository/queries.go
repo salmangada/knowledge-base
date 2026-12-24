@@ -85,7 +85,7 @@ const (
 	// resets the ingest state, so the document is processed from the start.
 	DocSetStatusIf = `
 		UPDATE documents SET status = $1, error_message = '', stage = '', attempts = 0,
-			next_attempt_at = NULL, locked_until = NULL, lease_token = '', updated_at = $2
+			next_attempt_at = NULL, locked_until = NULL, lease_token = '', llm_calls = 0, updated_at = $2
 		WHERE id = $3 AND status = ANY($4) AND deleted_at IS NULL`
 
 	// DocClaimNext takes the oldest document that is pending and due, or
@@ -158,6 +158,10 @@ const (
 
 	DocCountQueued = `
 		SELECT COUNT(*) FROM documents WHERE deleted_at IS NULL AND status IN ('pending', 'processing')`
+
+	// DocAddLLMCalls adds model calls to a document's count.
+	DocAddLLMCalls = `
+		UPDATE documents SET llm_calls = llm_calls + $2 WHERE id = $1`
 
 	DocSoftDelete = `
 		UPDATE documents SET deleted_at = $1 WHERE id = $2`
@@ -240,6 +244,16 @@ const (
 				AND n.chunk_index BETWEEN h.chunk_index - $2 AND h.chunk_index + $2
 			WHERE h.id = ANY($1))
 		ORDER BY c.document_id, c.chunk_index`
+
+	// ChunkUnknownTerms keeps the words of $1 that no searchable chunk of the
+	// knowledge bases $2 contains (after stemming); stop words are dropped.
+	ChunkUnknownTerms = `
+		SELECT t FROM unnest($1::text[]) AS t
+		WHERE numnode(plainto_tsquery('english', t)) > 0
+			AND NOT EXISTS (
+				SELECT 1 FROM chunks c` + searchableDocJoin + `
+				WHERE c.knowledge_base_id = ANY($2)
+					AND c.search_vector @@ plainto_tsquery('english', t))`
 
 	// ChunkFullTextSearch matches chunks containing ANY of the query's words
 	// (websearch_to_tsquery alone requires all of them, so "what is X used

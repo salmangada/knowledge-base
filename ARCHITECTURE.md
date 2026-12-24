@@ -182,6 +182,22 @@ summaries, comparisons and choosing documents:
   lost lease stops the stage, and the retry writes only the missing sections.
 - A ready copy of the same file lends its summary and sections
   (`SummaryRepository.CopyFrom`) instead of new model calls.
+- **Per-user switch.** Settings → Documents → "Summarize documents"
+  (`summarize_documents` in the user's settings; on unless turned off). Off,
+  the stage is skipped and summarize/compare questions use excerpts. The
+  server-wide `knowledge_base.summarize_documents: false` turns it off for
+  everyone.
+
+### Model calls per document
+
+Every model call made while a document is processed (generated questions,
+summary, resume profile, graph entities) is counted: `runClaimed` puts a
+counter on the context (`llm.WithCallCounter`), the traced client of
+`llm.ResolveContext` adds one per `Chat`/`ChatStream`, and the attempt's
+total is added to `documents.llm_calls` (migration 000012), failed attempts
+included. Processing a document again from the start resets the count. The
+document list shows it ("12 model calls"), and the log prints it per
+attempt.
 
 Stored in `documents.summary` and `document_sections` (migration 000011);
 deleted with the document's other derived data.
@@ -528,6 +544,24 @@ LIMIT $3
 - `normalizeKeywordScores` maps ranks to 0..1 using 5th/95th percentile bounds
   so outlier scores don't squash the distribution.
 
+**Typos and partial words (`pg_trgm`, migration 000013).** Full-text search
+only matches whole (stemmed) words, so "bigtabel" or "kestr" find nothing.
+`FuzzySearch` runs next to it:
+
+1. `fuzzyTerms` takes the query's words of 4+ letters that aren't fillers
+   (at most 6), and `ChunkUnknownTerms` keeps those that no searchable chunk
+   of the knowledge bases contains. Usually there are none, and nothing more
+   runs.
+2. Each unknown word is matched by trigram word similarity
+   (`content %> word`, default threshold 0.6) on the GIN index
+   `idx_chunks_content_trgm`. At most 300 matches are scored
+   (`word_similarity`), and the best `topK` become their own list in the
+   fusion (`MatchType: "fuzzy"`), next to vector, keyword and graph.
+
+On 100k chunks: about 10 ms for a word in a few chunks; 0.24 s in the worst
+case, a word similar to one in nearly every chunk (7.8 s before the 300
+cap). On that test data the index was 20 MB next to a 172 MB table; varied real text gives a larger index.
+
 ### Graph search
 
 `searchGraph` tokenizes the query, asks Neo4j for matching entities, and
@@ -784,10 +818,11 @@ the research endpoint also serves signed-out users.
 2. Merge adjacent chunks from the same document when their indexes are
    consecutive.
 
-After merging, `filterTopK` keeps the best `rerank_top_k` (8) results and
+After merging, `filterTopK` keeps the best `rerank_top_k` (16) results and
 then `withinBudget` drops the lowest-ranked ones past
-`context_budget_chars` (12,000 chars, about 3k tokens; the first result is
-always kept). Answers are generated at `answer_temperature` (0.2), so they
+`context_budget_chars` (20,000 chars, about 5k tokens; the first result is
+always kept). With ~330-char chunks merged up to 850 chars, 16 passages
+reach the budget only when most are merged. Answers are generated at `answer_temperature` (0.2), so they
 stay close to the sources.
 
 ---
@@ -1015,7 +1050,7 @@ Reading the results (the run above is one local DocReader process):
 | `chunk_size` | characters per chunk | 512 |
 | `chunk_overlap` | overlapping characters | 50 |
 | `embedding_top_k` | retrieval candidates fed to rerank | 20 |
-| `rerank_top_k` | chunks kept after rerank/MMR | 8 |
+| `rerank_top_k` | passages kept for the answer (after rerank/MMR when on) | 16 |
 | `vector_threshold` | minimum cosine similarity | 0.3 |
 | `rerank_threshold` | minimum composite score (LLM path) | 0.5 |
 | `max_rounds` | conversation history turns | 5 |
@@ -1024,8 +1059,8 @@ Reading the results (the run above is one local DocReader process):
 | `enable_query_expansion` | local query expansion | true |
 | `enable_planner` | plan each question: lookup, summarize, compare or clarify | true |
 | `answer_temperature` | sampling temperature of the answer | 0.2 |
-| `context_budget_chars` | max characters of lookup context (0 = no cap) | 12000 |
-| `summarize_documents` | write section and document summaries at ingest (≤ 25 model calls per document) | true |
+| `context_budget_chars` | max characters of lookup context (0 = no cap) | 20000 |
+| `summarize_documents` | write section and document summaries at ingest (≤ 25 model calls per document); users can also turn it off for themselves | true |
 | `BATCH_EMBED_SIZE` | embeddings per batch | 5 |
 | `CONCURRENCY_POOL_SIZE` | embedding goroutine pool | 5 |
 | `RERANKER_URL` | cross-encoder endpoint | empty = LLM fallback |

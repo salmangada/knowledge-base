@@ -28,6 +28,7 @@ const sections = [
   { id: 'defaults', label: 'Default model' },
   { id: 'providers', label: 'Model providers' },
   { id: 'search', label: 'Search engines' },
+  { id: 'documents', label: 'Documents' },
 ]
 
 const searchEngines: { key: 'tavily' | 'serpapi' | 'brave'; label: string; docs: string }[] = [
@@ -98,6 +99,13 @@ function saveProvider(key: string) {
     await apply(providerPatch(key, providerFields[key]))
     resetProvider(key)
   })
+}
+
+// Document summaries: the switch saves at once.
+const summariesAvailable = computed(() => store.settings?.documents?.summaries_available !== false)
+const summarizeOn = computed(() => store.settings?.documents?.summarize !== false)
+function toggleSummaries() {
+  run('documents', () => apply({ summarize_documents: !summarizeOn.value }))
 }
 
 function syncFromStore() {
@@ -453,6 +461,56 @@ const memberSince = computed(() =>
               <h3 class="text-sm font-semibold text-gray-900">SearXNG</h3>
               <span class="text-sm text-gray-500">{{ store.settings?.search?.searxng?.configured ? 'Provided by this server' : 'Not set up on this server' }}</span>
             </div>
+          </div>
+        </section>
+
+        <!-- Documents -->
+        <section id="documents" class="scroll-mt-20 animate-source-in" style="animation-delay: 240ms">
+          <div class="flex items-center justify-between gap-3">
+            <h2 class="text-sm font-semibold text-gray-900">Documents</h2>
+            <Transition name="toast">
+              <span v-if="flashed['documents']" class="inline-flex items-center gap-1 text-xs font-medium text-primary-700">
+                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7" /></svg>
+                Saved
+              </span>
+            </Transition>
+          </div>
+          <p class="mb-3 mt-0.5 text-xs text-gray-500">How new uploads are processed. Each document shows the model calls it took.</p>
+          <div class="rounded-2xl border border-border bg-white p-5 shadow-card">
+            <div class="flex items-start justify-between gap-4">
+              <div class="min-w-0">
+                <h3 class="text-sm font-semibold text-gray-900">Summarize documents</h3>
+                <p class="mt-0.5 text-xs text-gray-500">
+                  <template v-if="summariesAvailable">
+                    Writes a summary of each document after indexing, used for "summarize" and "compare" questions and to find
+                    the right document. Costs 1 model call for a short document and up to 25 for a long one. Off: those
+                    questions use excerpts instead. Applies to documents processed from now on.
+                  </template>
+                  <template v-else>Turned off on this server for everyone.</template>
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="summariesAvailable && summarizeOn"
+                aria-label="Summarize documents"
+                :disabled="!summariesAvailable || busy['documents'] || !store.settings"
+                @click="toggleSummaries"
+                :class="[
+                  'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors',
+                  summariesAvailable && summarizeOn ? 'bg-primary-600' : 'bg-gray-200',
+                  (!summariesAvailable || busy['documents']) && 'opacity-50 cursor-not-allowed',
+                ]"
+              >
+                <span
+                  :class="[
+                    'inline-block h-5 w-5 rounded-full bg-white shadow transition-transform',
+                    summariesAvailable && summarizeOn ? 'translate-x-5' : 'translate-x-0.5',
+                  ]"
+                />
+              </button>
+            </div>
+            <p v-if="errors['documents']" class="mt-2 text-xs text-red-600" role="alert">{{ errors['documents'] }}</p>
           </div>
         </section>
       </div>

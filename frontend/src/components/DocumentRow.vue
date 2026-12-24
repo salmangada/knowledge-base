@@ -84,6 +84,13 @@ function formatSize(bytes: number): string {
           <span class="shrink-0">·</span>
           <span class="shrink-0">{{ document.chunk_count }} chunk{{ document.chunk_count === 1 ? '' : 's' }}</span>
         </template>
+        <template v-if="(document.llm_calls ?? 0) > 0">
+          <span class="hidden sm:inline shrink-0">·</span>
+          <span
+            class="hidden sm:inline shrink-0"
+            title="Model calls made while processing this document (questions, summary, profile), retries included"
+          >{{ document.llm_calls }} model call{{ document.llm_calls === 1 ? '' : 's' }}</span>
+        </template>
         <span class="hidden sm:inline shrink-0">·</span>
         <span class="hidden sm:inline shrink-0" :title="new Date(document.created_at).toLocaleString()">{{ relativeTime(document.created_at) }}</span>
       </div>

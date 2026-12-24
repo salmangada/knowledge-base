@@ -107,7 +107,11 @@ func newMigratedTestSchema(t *testing.T) (*sqlx.DB, string) {
 // schemas (other packages run in parallel) still need them.
 func ensureSharedExtensions(t *testing.T, db *sqlx.DB) {
 	t.Helper()
-	if _, err := db.Exec(`CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public`); err != nil {
-		t.Fatalf("create extension: %v", err)
+	// Extensions are per database: created in one test's schema, they would
+	// be invisible to the next. In public, every test schema sees them.
+	for _, ext := range []string{`"uuid-ossp"`, `pg_trgm`} {
+		if _, err := db.Exec(`CREATE EXTENSION IF NOT EXISTS ` + ext + ` WITH SCHEMA public`); err != nil {
+			t.Fatalf("create extension %s: %v", ext, err)
+		}
 	}
 }

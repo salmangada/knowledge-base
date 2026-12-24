@@ -71,6 +71,7 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 
 	var vectorResults []*vectorstore.SearchResult
 	var keywordResults []*vectorstore.SearchResult
+	var fuzzyResults []*vectorstore.SearchResult
 	var graphResults []*vectorstore.SearchResult
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -120,6 +121,11 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 				trace.Logf(ctx, "Keyword search returned %d results", len(keywordResults))
 			}
 		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fuzzyResults = s.fuzzySearch(ctx, query, kbIDs, docIDs, topK)
+		}()
 	}
 
 	// Step 4: Search Neo4j if enabled (entity-based search)
@@ -143,8 +149,9 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 		}
 	}
 
-	// Step 6: Reciprocal Rank Fusion across vector, keyword, and graph sources.
-	allResults := fuseRRF(vectorResults, keywordResults, graphResults)
+	// Step 6: Reciprocal Rank Fusion across vector, keyword, fuzzy and graph
+	// sources.
+	allResults := fuseRRF(vectorResults, keywordResults, fuzzyResults, graphResults)
 
 	// Step 7: Vector hits carry only IDs; fetch their text from Postgres. This
 	// runs before the topK cut so dropped hits do not leave the list short.
@@ -325,6 +332,36 @@ func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs, 
 			ChunkID:         r.ID,
 			ChunkIndex:      r.ChunkIndex,
 			MatchType:       "keyword",
+		})
+	}
+	return results
+}
+
+// fuzzySearch matches query words that no chunk contains (typos, partial
+// words) by trigram similarity. It is its own list in the fusion, so these
+// matches add to the keyword list instead of competing with its ranks.
+func (s *SearchService) fuzzySearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) []*vectorstore.SearchResult {
+	terms, rows, err := s.chunkRepo.FuzzySearch(ctx, query, kbIDs, docIDs, topK)
+	if err != nil {
+		trace.Logf(ctx, "Fuzzy keyword search error: %v", err)
+		return nil
+	}
+	if len(terms) == 0 {
+		return nil
+	}
+	trace.Logf(ctx, "Fuzzy keyword search for unknown words %v returned %d results", terms, len(rows))
+	results := make([]*vectorstore.SearchResult, 0, len(rows))
+	for _, r := range rows {
+		results = append(results, &vectorstore.SearchResult{
+			ID:              r.ID,
+			Content:         r.Content,
+			Score:           r.Rank,
+			OriginalScore:   r.Rank,
+			DocumentID:      r.DocumentID,
+			KnowledgeBaseID: r.KnowledgeBaseID,
+			ChunkID:         r.ID,
+			ChunkIndex:      r.ChunkIndex,
+			MatchType:       "fuzzy",
 		})
 	}
 	return results

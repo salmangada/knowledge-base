@@ -43,6 +43,8 @@ export interface Document {
   stage?: '' | 'parsed' | 'enriched' | 'embedded' | 'summarized'
   error_message?: string
   chunk_count: number
+  // Model calls of the latest processing (questions, summary, profile), retries included.
+  llm_calls?: number
   created_at: string
 }
 

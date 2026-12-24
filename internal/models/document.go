@@ -31,6 +31,9 @@ type Document struct {
 	Status       DocumentStatus `db:"status" json:"status"`
 	ErrorMessage string         `db:"error_message" json:"error_message,omitempty"`
 	ChunkCount   int            `db:"chunk_count" json:"chunk_count"`
+	// LLMCalls counts the model calls of the document's latest processing
+	// (questions, summary, resume profile, graph entities), retries included.
+	LLMCalls int `db:"llm_calls" json:"llm_calls"`
 	// Summary is written at ingest (migration 000011); "" until then.
 	Summary   string       `db:"summary" json:"summary,omitempty"`
 	CreatedAt time.Time    `db:"created_at" json:"created_at"`

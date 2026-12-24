@@ -7,13 +7,13 @@ conversation:
   embedding_top_k: 20
   vector_threshold: 0.3
   rerank_threshold: 0.5
-  rerank_top_k: 8
+  rerank_top_k: 16
   enable_rewrite: true
   enable_rerank: false
   enable_query_expansion: true
   enable_planner: true
   answer_temperature: 0.2
-  context_budget_chars: 12000
+  context_budget_chars: 20000
   keyword_threshold: 0.1
 
 knowledge_base:

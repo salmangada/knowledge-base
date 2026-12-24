@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/salman/knowledge-base/internal/service/llm"
 	"log"
 	"os"
 	"strings"
@@ -175,9 +176,17 @@ func (s *DocumentService) runClaimed(shutdown context.Context, doc *models.Docum
 		s.keepLease(ctx, doc, opts.Lease, &lost, cancel)
 	}()
 
-	err = s.process(ctx, doc)
+	// A new variable: the lease goroutine above holds ctx.
+	counted, calls := llm.WithCallCounter(ctx)
+	err = s.process(counted, doc)
 	cancel()
 	<-renewed
+	if n := calls.Load(); n > 0 {
+		trace.Logf(ctx, "Processing %s made %d model call(s)", doc.ID, n)
+		if aerr := s.docRepo.AddLLMCalls(outcome, doc.ID, n); aerr != nil {
+			log.Printf("Document ingest: could not record model calls for %s: %v", doc.ID, aerr)
+		}
+	}
 
 	switch {
 	case err == nil:

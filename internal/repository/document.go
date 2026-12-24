@@ -19,6 +19,8 @@ type DocumentRepository interface {
 	UpdateStatus(ctx context.Context, id string, status models.DocumentStatus, errMsg string) error
 	UpdateChunkCount(ctx context.Context, id string, count int) error
 	Delete(ctx context.Context, id string) error
+	// AddLLMCalls adds n model calls to the document's count.
+	AddLLMCalls(ctx context.Context, id string, n int64) error
 	// ListAllByKnowledgeBase lists every document of a knowledge base, in any status.
 	ListAllByKnowledgeBase(ctx context.Context, kbID string) ([]*models.Document, error)
 	// ListInDeletedKnowledgeBases lists up to limit documents whose knowledge
@@ -250,6 +252,11 @@ func (r *documentRepository) UpdateChunkCount(ctx context.Context, id string, co
 
 func (r *documentRepository) Delete(ctx context.Context, id string) error {
 	_, err := r.db.ExecContext(ctx, DocSoftDelete, time.Now(), id)
+	return err
+}
+
+func (r *documentRepository) AddLLMCalls(ctx context.Context, id string, n int64) error {
+	_, err := r.db.ExecContext(ctx, DocAddLLMCalls, id, n)
 	return err
 }
 

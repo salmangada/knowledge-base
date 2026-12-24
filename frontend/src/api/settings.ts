@@ -41,6 +41,12 @@ export interface Settings {
     searxng: { configured: boolean }
   }
   readiness: Readiness
+  documents?: {
+    // Write a summary of each new document (the user's switch).
+    summarize: boolean
+    // false when the server has summaries off for everyone
+    summaries_available: boolean
+  }
 }
 
 export interface ProviderSettingsUpdate {
@@ -61,6 +67,7 @@ export interface SettingsUpdate {
   providers?: Record<string, ProviderSettingsUpdate>
   embedding?: KeyUpdate
   search?: Record<string, KeyUpdate>
+  summarize_documents?: boolean
 }
 
 export const SEARCH_ENGINE_KEYS = ['tavily', 'serpapi', 'brave'] as const

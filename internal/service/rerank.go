@@ -137,6 +137,8 @@ func (r *RerankService) rerank(ctx context.Context, query string, results []*vec
 				sourceWeight = 0.9
 			case "keyword":
 				sourceWeight = 0.95
+			case "fuzzy":
+				sourceWeight = 0.9
 			case "history":
 				sourceWeight = 0.85
 			}

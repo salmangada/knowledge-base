@@ -28,7 +28,15 @@ type UserSettings struct {
 	Providers       map[string]ProviderSettings `json:"providers"`
 	Embedding       EmbeddingSettings           `json:"embedding"`
 	Search          map[string]SearchSettings   `json:"search"`
-	UpdatedAt       time.Time                   `json:"updated_at"`
+	// SummarizeDocuments turns document summaries off for this user when
+	// false; nil means on (the default).
+	SummarizeDocuments *bool     `json:"summarize_documents,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// SummariesOn reports whether this user's documents get summaries.
+func (s *UserSettings) SummariesOn() bool {
+	return s == nil || s.SummarizeDocuments == nil || *s.SummarizeDocuments
 }
 
 func NewUserSettings(userID string) *UserSettings {
