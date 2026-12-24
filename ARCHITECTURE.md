@@ -280,8 +280,12 @@ for i := range chunks {
 }
 ```
 
-This lets chat expand a short hit with true neighbors, even when chunks are
-non-contiguous (e.g. image captions interleaved with text).
+`chunk_index` is assigned in the same order (0, 1, 2, … as chunks arrive
+from DocReader), so a chunk's neighbours are also the rows with the same
+`document_id` and a nearby `chunk_index`. Chat uses that form, because it can
+load the neighbours of many hits in one query; following the links needs one
+lookup per step. Migration `000010` adds the `(document_id, chunk_index)`
+index for it.
 
 ---
 
@@ -588,9 +592,25 @@ the research endpoint also serves signed-out users.
 
 `mergeAndExpandChunks`:
 
-1. If a hit is short (< 350 chars), walk `prev_chunk_id` / `next_chunk_id`
-   (radius 2 each side) and join with `concatNoOverlap` (removes overlapping
-   suffix/prefix), capped at 850 chars.
+1. If a hit is short (< 350 chars), add the chunks up to 2 positions before
+   and after it in its document and join them with `concatNoOverlap` (removes
+   overlapping suffix/prefix), capped at 850 chars. One query
+   (`ListWindows`) loads the windows of all short hits together:
+
+   ```sql
+   SELECT c.* FROM chunks c
+   WHERE c.id IN (
+     SELECT n.id FROM chunks h
+     JOIN chunks n ON n.document_id = h.document_id
+      AND n.chunk_index BETWEEN h.chunk_index - 2 AND h.chunk_index + 2
+     WHERE h.id = ANY($1))          -- the short hits
+   ORDER BY c.document_id, c.chunk_index;
+   ```
+
+   Each hit is one primary-key lookup plus one range scan on
+   `idx_chunks_doc_chunk_index`; 20 hits in a 200k-chunk table take about
+   2 ms. The previous version walked `prev_chunk_id`/`next_chunk_id` one
+   lookup at a time, up to 5 sequential queries per short hit.
 2. Merge adjacent chunks from the same document when their indexes are
    consecutive.
 

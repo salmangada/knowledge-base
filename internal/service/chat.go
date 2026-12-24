@@ -285,76 +285,56 @@ func (s *ChatService) mergeAndExpandChunks(ctx context.Context, pCtx *chatPipeli
 	}
 
 	const (
-		minLen = 350 // Minimum content length in chars
-		maxLen = 850 // Maximum merged content length
+		minLen         = 350 // Minimum content length in chars
+		maxLen         = 850 // Maximum merged content length
+		neighborRadius = 2   // chunks read on each side of a short chunk
 	)
 
-	// Step 1: Expand short chunks by walking prev/next chunk links.
+	// Step 1: Expand short chunks with the chunks around them. One query loads
+	// the window of every short hit; walking prev/next links instead cost a
+	// round trip per neighbour, one after another.
+	var short []*vectorstore.SearchResult
+	var shortIDs []string
 	for _, result := range pCtx.rerankResults {
 		if len(result.Content) >= minLen || result.DocumentID == "" || result.ChunkID == "" {
 			continue
 		}
-
-		base, err := s.chunkRepo.GetByID(ctx, result.ChunkID)
+		short = append(short, result)
+		shortIDs = append(shortIDs, result.ChunkID)
+	}
+	if len(short) > 0 {
+		window, err := s.chunkRepo.ListWindows(ctx, shortIDs, neighborRadius)
 		if err != nil {
-			continue
+			trace.Logf(ctx, "Loading neighbours of %d short chunks failed: %v", len(short), err)
 		}
-
-		var prevIDs []string
-		cursor := base.PrevChunkID
-		for i := 0; i < 2 && cursor != ""; i++ {
-			prevIDs = append(prevIDs, cursor)
-			prev, err := s.chunkRepo.GetByID(ctx, cursor)
-			if err != nil {
-				break
-			}
-			cursor = prev.PrevChunkID
-		}
-
-		var ids []string
-		for i := len(prevIDs) - 1; i >= 0; i-- {
-			ids = append(ids, prevIDs[i])
-		}
-		ids = append(ids, base.ID)
-
-		cursor = base.NextChunkID
-		for i := 0; i < 2 && cursor != ""; i++ {
-			ids = append(ids, cursor)
-			next, err := s.chunkRepo.GetByID(ctx, cursor)
-			if err != nil {
-				break
-			}
-			cursor = next.NextChunkID
-		}
-
-		if len(ids) <= 1 {
-			continue
-		}
-		chunks, err := s.chunkRepo.ListByIDs(ctx, ids)
-		if err != nil {
-			continue
-		}
-		byID := make(map[string]*models.Chunk, len(chunks))
-		for _, c := range chunks {
+		byID := make(map[string]*models.Chunk, len(window))
+		byDoc := make(map[string][]*models.Chunk)
+		for _, c := range window {
 			byID[c.ID] = c
+			byDoc[c.DocumentID] = append(byDoc[c.DocumentID], c) // in chunk_index order
 		}
 
-		var merged string
-		for _, id := range ids {
-			c, ok := byID[id]
-			if !ok || c.Content == "" {
+		for _, result := range short {
+			base, ok := byID[result.ChunkID]
+			if !ok {
 				continue
 			}
-			merged = concatNoOverlap(merged, c.Content)
-			if len(merged) > maxLen {
-				merged = merged[:maxLen]
-				break
+			var merged string
+			for _, c := range byDoc[base.DocumentID] {
+				if c.ChunkIndex < base.ChunkIndex-neighborRadius || c.ChunkIndex > base.ChunkIndex+neighborRadius || c.Content == "" {
+					continue
+				}
+				merged = concatNoOverlap(merged, c.Content)
+				if len(merged) > maxLen {
+					merged = merged[:maxLen]
+					break
+				}
 			}
-		}
 
-		if merged != "" && len(merged) > len(result.Content) {
-			trace.Logf(ctx, "Expanded chunk %s: %d -> %d chars", result.ChunkID, len(result.Content), len(merged))
-			result.Content = merged
+			if merged != "" && len(merged) > len(result.Content) {
+				trace.Logf(ctx, "Expanded chunk %s: %d -> %d chars", result.ChunkID, len(result.Content), len(merged))
+				result.Content = merged
+			}
 		}
 	}
 

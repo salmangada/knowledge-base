@@ -31,7 +31,11 @@ type ChunkRepository interface {
 	MarkEmbedded(ctx context.Context, ids []string) error
 	// UpdateMetadata stores the Metadata of each given chunk.
 	UpdateMetadata(ctx context.Context, chunks []*models.Chunk) error
-	GetNeighborsByDocAndIndex(ctx context.Context, docID string, chunkIndex int, radius int) ([]*models.Chunk, error)
+	// ListWindows returns each given chunk together with the chunks up to
+	// radius positions before and after it in its document, in one query.
+	// Overlapping windows share rows; the result is ordered by document and
+	// chunk_index. Unknown IDs are skipped.
+	ListWindows(ctx context.Context, ids []string, radius int) ([]*models.Chunk, error)
 	FullTextSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]FullTextResult, error)
 }
 
@@ -136,14 +140,15 @@ func (r *chunkRepository) DeleteByDocumentID(ctx context.Context, docID string) 
 	return err
 }
 
-func (r *chunkRepository) GetNeighborsByDocAndIndex(ctx context.Context, docID string, chunkIndex int, radius int) ([]*models.Chunk, error) {
-	var chunks []*models.Chunk
-	low := chunkIndex - radius
-	if low < 0 {
-		low = 0
+func (r *chunkRepository) ListWindows(ctx context.Context, ids []string, radius int) ([]*models.Chunk, error) {
+	if len(ids) == 0 {
+		return []*models.Chunk{}, nil
 	}
-	high := chunkIndex + radius
-	err := r.db.SelectContext(ctx, &chunks, ChunkSelectNeighbors, docID, low, high)
+	if radius < 0 {
+		radius = 0
+	}
+	var chunks []*models.Chunk
+	err := r.db.SelectContext(ctx, &chunks, ChunkSelectWindows, pq.Array(ids), radius)
 	return chunks, err
 }
 

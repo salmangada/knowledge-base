@@ -3,6 +3,8 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -316,4 +318,46 @@ func newTestKB(t *testing.T, db *sqlx.DB) string {
 		t.Fatal(err)
 	}
 	return id
+}
+
+func TestChunkListWindows(t *testing.T) {
+	db := newMigratedTestDB(t)
+	repo := NewChunkRepository(db)
+	ctx := context.Background()
+
+	ids := map[string]string{} // "doc/index" -> id
+	var chunks []*models.Chunk
+	for _, doc := range []string{"d1", "d2"} {
+		for i := 0; i < 8; i++ {
+			id := uuid.NewString()
+			ids[fmt.Sprintf("%s/%d", doc, i)] = id
+			chunks = append(chunks, &models.Chunk{ID: id, DocumentID: doc, KnowledgeBaseID: "kb1", Content: fmt.Sprintf("%s-%d", doc, i), ChunkIndex: i, Metadata: "{}"})
+		}
+	}
+	if err := repo.BatchCreate(ctx, chunks); err != nil {
+		t.Fatal(err)
+	}
+
+	// d1/2 and d1/3 overlap (0..5), d2/7 is at the end, plus an unknown ID.
+	got, err := repo.ListWindows(ctx, []string{ids["d1/2"], ids["d1/3"], ids["d2/7"], uuid.NewString()}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	for _, c := range got {
+		seen = append(seen, c.Content)
+	}
+	want := "d1-0 d1-1 d1-2 d1-3 d1-4 d1-5 d2-5 d2-6 d2-7"
+	if strings.Join(seen, " ") != want {
+		t.Fatalf("windows = %v\nwant      %s (each chunk once, ordered, within the document)", seen, want)
+	}
+
+	if none, err := repo.ListWindows(ctx, nil, 2); err != nil || len(none) != 0 {
+		t.Fatalf("no IDs = %d chunks, %v", len(none), err)
+	}
+
+	var indexDef string
+	if err := db.GetContext(ctx, &indexDef, `SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_chunks_doc_chunk_index'`); err != nil {
+		t.Fatalf("index from migration 000010 is missing: %v", err)
+	}
 }

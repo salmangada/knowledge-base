@@ -211,10 +211,20 @@ const (
 	ChunkDeleteByDocID = `
 		DELETE FROM chunks WHERE document_id = $1`
 
-	ChunkSelectNeighbors = `
-		SELECT ` + chunkSelectColumns + ` FROM chunks WHERE document_id = $1
-		AND chunk_index BETWEEN $2 AND $3
-		ORDER BY chunk_index ASC`
+	// ChunkSelectWindows returns, for every chunk ID in $1, the chunks of the
+	// same document whose chunk_index is within $2 of it. Overlapping windows
+	// return each chunk once (IN de-duplicates). Positions come from the hit
+	// rows themselves, so the caller needs no chunk_index of its own. The
+	// BETWEEN self-join is a range scan on idx_chunks_doc_chunk_index; a
+	// generate_series form made the planner scan the whole table.
+	ChunkSelectWindows = `
+		SELECT ` + chunkSelectColumnsC + ` FROM chunks c
+		WHERE c.id IN (
+			SELECT n.id FROM chunks h
+			JOIN chunks n ON n.document_id = h.document_id
+				AND n.chunk_index BETWEEN h.chunk_index - $2 AND h.chunk_index + $2
+			WHERE h.id = ANY($1))
+		ORDER BY c.document_id, c.chunk_index`
 
 	ChunkFullTextSearch = `
 		SELECT c.id, c.document_id, c.knowledge_base_id, c.content, c.chunk_index, c.token_count, c.metadata, c.created_at,
