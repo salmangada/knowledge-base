@@ -905,6 +905,10 @@ func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
 	return s.docRepo.Delete(ctx, id)
 }
 
+// DetectFileType maps a file name to the type DocReader parses it as
+// ("pdf", "markdown", ...), or "unknown".
+func DetectFileType(filename string) string { return detectFileType(filename) }
+
 func detectFileType(filename string) string {
 	ext := strings.ToLower(filepath.Ext(filename))
 	switch ext {

@@ -19,8 +19,9 @@ Knowledge Base system, accurate to the current implementation.
 12. [Keys](#keys)
 13. [Model Settings](#model-settings)
 14. [Evaluation Harness](#evaluation-harness)
-15. [Configuration Reference](#configuration-reference)
-16. [Key Fixes & Upgrades](#key-fixes--upgrades)
+15. [Load Testing DocReader](#load-testing-docreader)
+16. [Configuration Reference](#configuration-reference)
+17. [Key Fixes & Upgrades](#key-fixes--upgrades)
 
 ---
 
@@ -741,6 +742,43 @@ MAP          = mean average precision
 Jobs run in a goroutine and transition `pending → processing → completed |
 failed`, persisting the report in `eval_jobs`. The UI polls every 6 seconds.
 The CLI remains available via `go run ./cmd/eval`.
+
+---
+
+## Load Testing DocReader
+
+`cmd/loadtest` streams files to DocReader with the client the server uses
+(`ParseStream`), at several concurrency levels, and reports throughput and
+latency per level:
+
+```bash
+make loadtest ARGS="-gen-mb 2 -c 1,2,4"            # generated 2 MB markdown
+make loadtest ARGS="-file samples/,big.pdf -n 20"  # your files, taken in turn
+```
+
+```
+ conc    ok   err  docs/min    MB/s      p50      p95      p99      max  chunks/doc
+    1     8     0     122.8    4.09    482ms    513ms    513ms    513ms        4317
+    2     8     0      83.5    2.78    1.38s    1.52s    1.52s    1.52s        4317
+    4    16     0      67.8    2.26    3.66s    3.98s     4.1s     4.1s        4317
+```
+
+Flags: `-addr` (default `$DOCREADER_ADDR`), `-c` levels, `-n` parses per
+level, `-timeout`, `-chunk-size`, `-overlap`, `-warmup` (one untimed parse
+first, so OCR model loading is not measured). Failures are counted by gRPC
+code under each row. Run `docker stats` alongside for CPU and memory.
+
+Reading the results (the run above is one local DocReader process):
+
+- **Throughput falls as concurrency rises.** Parsing is CPU-bound Python, so
+  the GIL lets one parse run at a time; more parallel parses only contend.
+  Scale by running more DocReader processes or containers, not more
+  requests per process, and keep `INGEST_WORKERS` near what one process
+  sustains times the number of processes.
+- **Memory grows with concurrency:** each parse holds its file, the text and
+  all chunks.
+- **A timed-out parse keeps running in DocReader**, slowing later requests;
+  restart DocReader between runs that hit timeouts.
 
 ---
 

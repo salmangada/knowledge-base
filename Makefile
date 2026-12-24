@@ -1,4 +1,4 @@
-.PHONY: run build dev-infra dev-infra-down dev-infra-gpu proto-gen test lint frontend-dev frontend-build docker-up docker-down
+.PHONY: run build dev-infra dev-infra-down dev-infra-gpu proto-gen test lint loadtest frontend-dev frontend-build docker-up docker-down
 
 # Go backend
 run:
@@ -12,6 +12,10 @@ test:
 
 lint:
 	golangci-lint run ./...
+
+# DocReader load test, e.g. make loadtest ARGS="-gen-mb 2 -c 1,2,4"
+loadtest:
+	go run ./cmd/loadtest $(ARGS)
 
 # Proto generation
 proto-gen:
