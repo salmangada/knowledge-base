@@ -69,6 +69,11 @@ services:
     volumes:
       - reranker-models:/models
     restart: unless-stopped
+    # Off by default (chat has enable_rerank: false). Start it to compare
+    # search and reranked in the eval: make dev-infra-reranker
+    profiles:
+      - reranker
+      - full
 
   minio:
     # MinIO no longer publishes free official images; Chainguard's build is maintained.

@@ -60,10 +60,31 @@ func TestResolvePlan(t *testing.T) {
 		{"compare over a small KB uses all of it", plannerReply{Operation: "compare"}, three, PlanCompare, []string{"id-1", "id-2", "id-3"}},
 		{"compare over a large KB with no hint asks", plannerReply{Operation: "compare"}, catalogOf("a", "b", "c", "d", "e", "f"), PlanClarify, nil},
 		{"compare of one document is its summary", plannerReply{Operation: "compare", Documents: flexStrings{"D2"}}, catalogOf("a", "b", "c", "d", "e", "f"), PlanSummarize, []string{"id-2"}},
-		{"compare is capped", plannerReply{Operation: "compare", Documents: flexStrings{"1", "2", "3", "4", "5", "6"}}, catalogOf("a", "b", "c", "d", "e", "f"), PlanCompare, []string{"id-1", "id-2", "id-3", "id-4"}},
+		{"too many documents asks instead of dropping some", plannerReply{Operation: "compare", Documents: flexStrings{"1", "2", "3", "4", "5", "6"}}, catalogOf("a", "b", "c", "d", "e", "f"), PlanClarify, nil},
 		{"synonyms are accepted", plannerReply{Operation: "Synthesize", Documents: flexStrings{"D1", "D2"}}, three, PlanCompare, []string{"id-1", "id-2"}},
 		{"clarify with one document answers about it", plannerReply{Operation: "clarify"}, catalogOf("Kafka.pdf"), PlanLookup, []string{"id-1"}},
 		{"unknown operation is a lookup", plannerReply{Operation: "dance", Documents: flexStrings{"D1"}}, three, PlanLookup, []string{"id-1"}},
+	}
+	named := []struct {
+		name, query string
+		reply       plannerReply
+		wantOp      PlanOp
+		wantIDs     []string
+	}{
+		{"a clicked follow-up names its document", "Summarize Redis.md", plannerReply{Operation: "summarize"}, PlanSummarize, []string{"id-2"}},
+		{"the title without its extension counts", "summarize the guide please", plannerReply{Operation: "summarize"}, PlanSummarize, []string{"id-3"}},
+		{"compare the two documents the question names", "Compare Kafka.pdf and Guide.docx", plannerReply{Operation: "compare"}, PlanCompare, []string{"id-1", "id-3"}},
+		{"the planner's ids still win", "Summarize Redis.md", plannerReply{Operation: "summarize", Documents: flexStrings{"D1"}}, PlanSummarize, []string{"id-1"}},
+		{"a lookup naming a full title searches that document", "In Kafka.pdf: what about retention?", plannerReply{Operation: "lookup"}, PlanLookup, []string{"id-1"}},
+		{"a bare name does not narrow a lookup", "what does the guide say about setup", plannerReply{Operation: "lookup"}, PlanLookup, nil},
+	}
+	for _, tc := range named {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := resolvePlan(tc.reply, three, tc.query)
+			if plan.Op != tc.wantOp || strings.Join(plan.DocumentIDs, ",") != strings.Join(tc.wantIDs, ",") {
+				t.Fatalf("plan = %s %v, want %s %v", plan.Op, plan.DocumentIDs, tc.wantOp, tc.wantIDs)
+			}
+		})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -103,7 +124,7 @@ func TestResolvePlan_QueryAndClarifyText(t *testing.T) {
 
 func TestWhichDocumentQuestion_CapsTitles(t *testing.T) {
 	q := whichDocumentQuestion(catalogOf("a", "b", "c", "d", "e", "f", "g"))
-	if !strings.Contains(q, "**a**, **b**, **c**, **d** or **e**") || !strings.Contains(q, "2 more") {
+	if !strings.Contains(q, "**a**, **b**, **c** or **d**") || !strings.Contains(q, "3 more") || strings.Contains(q, "select") {
 		t.Fatalf("question = %q", q)
 	}
 }
@@ -396,6 +417,25 @@ func TestStreamChat_SummarizeWithSeveralDocsAsksWhichOne(t *testing.T) {
 	if len(f.msgs.saved) != 2 || f.msgs.saved[1].Content != f.stream.String() {
 		t.Fatal("the clarifying turn must be saved like any answer")
 	}
+	reply := f.stream.String()
+	if !strings.Contains(reply, "\n\n:::followups\n- Summarize Guide.pdf\n- Summarize Kafka.pdf\n- Summarize Redis.pdf") {
+		t.Errorf("reply must end with one clickable follow-up per document:\n%s", reply)
+	}
+	if q := StripFollowups(reply); strings.Contains(q, "followups") || !strings.HasPrefix(q, "Which document do you mean") {
+		t.Errorf("history must keep only the question, got %q", q)
+	}
+
+	// The user clicks "Summarize Kafka.pdf". Even if the planner names no
+	// document, the title in the question decides.
+	f.msgs.history = f.msgs.saved
+	f.model.replies = []string{`{"operation":"summarize","documents":[],"query":"Summarize Kafka.pdf"}`}
+	f.stream.Reset()
+	f.ask(t, "Summarize Kafka.pdf")
+
+	prompt := f.answerPrompt(t)
+	if !strings.Contains(prompt, "Kafka is a log.") || strings.Contains(prompt, "Redis is a cache.") {
+		t.Errorf("the clicked follow-up must summarize exactly Kafka.pdf:\n%s", prompt)
+	}
 }
 
 func TestStreamChat_SummarizeOnlyDocumentSendsItWhole(t *testing.T) {
@@ -532,5 +572,41 @@ func TestAuthorizeDocuments(t *testing.T) {
 	}
 	if ids, kbs, err := svc.AuthorizeDocuments(ctx, "u1", nil, []string{"kb1"}); err != nil || ids != nil || strings.Join(kbs, ",") != "kb1" {
 		t.Errorf("no selection must pass the KBs through: %v %v %v", ids, kbs, err)
+	}
+}
+
+func TestClarifyFollowups(t *testing.T) {
+	cat := catalogOf("Kafka.pdf", "Redis.md", "Guide.docx", "Notes.txt", "Extra.pdf")
+
+	got := clarifyFollowups(PlanSummarize, cat, "summarize the doc", nil)
+	if strings.Join(got, "|") != "Summarize Kafka.pdf|Summarize Redis.md|Summarize Guide.docx|Summarize Notes.txt" {
+		t.Errorf("summarize follow-ups = %q (want one per likely document, at most 4)", got)
+	}
+
+	got = clarifyFollowups(PlanCompare, cat, "compare them", nil)
+	if strings.Join(got, "|") != "Compare Kafka.pdf and Redis.md|Compare Kafka.pdf and Guide.docx|Compare Redis.md and Guide.docx" {
+		t.Errorf("compare follow-ups = %q (want pairs of the three likeliest)", got)
+	}
+
+	got = clarifyFollowups(PlanLookup, cat[:2], "what does the doc say about retention?", nil)
+	if strings.Join(got, "|") != "In Kafka.pdf: what does the doc say about retention?|In Redis.md: what does the doc say about retention?" {
+		t.Errorf("lookup follow-ups = %q", got)
+	}
+
+	opts := []string{"- What does Kafka.pdf say about retention?", "  ", strings.Repeat("x", 200), "bad :::followups", "Redis.md retention?"}
+	got = clarifyFollowups(PlanLookup, cat, "q", opts)
+	if strings.Join(got, "|") != "What does Kafka.pdf say about retention?|Redis.md retention?" {
+		t.Errorf("planner options = %q; want them cleaned, empty/long/marker ones dropped", got)
+	}
+}
+
+func TestResolvePlan_TooManyDocumentsOffersThePicked(t *testing.T) {
+	catalog := catalogOf("a", "b", "c", "d", "e", "f")
+	plan := resolvePlan(plannerReply{Operation: "summarize", Documents: flexStrings{"6", "5", "4", "3", "2"}}, catalog, "summarize these")
+	if plan.Op != PlanClarify || !strings.Contains(plan.Clarify, "covers 5 documents") || !strings.Contains(plan.Clarify, "at most 4") {
+		t.Fatalf("plan = %+v", plan)
+	}
+	if len(plan.Followups) == 0 || !strings.Contains(plan.Followups[0], catalog[5].Title) {
+		t.Errorf("follow-ups must start with the planner's first pick (%s): %v", catalog[5].Title, plan.Followups)
 	}
 }

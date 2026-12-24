@@ -307,7 +307,21 @@ func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) e
 			return err
 		}
 	}
-	if doc.Stage == models.StageEmbedded {
+	if doc.Stage == models.StageEmbedded && s.summariesEnabled() {
+		// Best effort: a document without a summary is still usable (chat
+		// falls back to excerpts), so only a shutdown or a lost lease stops
+		// here; other failures are logged and the document goes on.
+		if err := s.summarizeStage(ctx, doc); err != nil {
+			if ctx.Err() != nil || errors.Is(err, repository.ErrLeaseLost) {
+				return err
+			}
+			trace.Logf(ctx, "Summary of %s failed (the document stays usable without one): %v", doc.FileName, err)
+		}
+		if err := s.advance(ctx, doc, models.StageSummarized); err != nil {
+			return err
+		}
+	}
+	if doc.Stage == models.StageEmbedded || doc.Stage == models.StageSummarized {
 		return s.finalizeStage(ctx, doc)
 	}
 	return permanent(fmt.Errorf("unknown processing stage %q", doc.Stage))

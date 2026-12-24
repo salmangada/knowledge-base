@@ -28,14 +28,17 @@ type DocumentService struct {
 	chunkRepo         repository.ChunkRepository
 	kbRepo            repository.KnowledgeBaseRepository
 	resumeProfileRepo repository.ResumeProfileRepository
-	docReader         *DocReaderClient
-	embedding         *EmbeddingService
-	qdrant            *vectorstore.QdrantStore
-	neo4j             *vectorstore.Neo4jStore
-	base              map[llm.Provider]llm.Client // server-level clients (Ollama only)
-	keys              userKeys
-	config            *config.Config
-	files             storage.Store
+	// summaries stores document and section summaries (SetSummaries); nil
+	// turns the summary stage off.
+	summaries repository.SummaryRepository
+	docReader *DocReaderClient
+	embedding *EmbeddingService
+	qdrant    *vectorstore.QdrantStore
+	neo4j     *vectorstore.Neo4jStore
+	base      map[llm.Provider]llm.Client // server-level clients (Ollama only)
+	keys      userKeys
+	config    *config.Config
+	files     storage.Store
 
 	// process runs the pipeline for one claimed document (runStages); tests
 	// replace it.
@@ -874,6 +877,11 @@ func (s *DocumentService) purgeDocumentData(ctx context.Context, doc *models.Doc
 			trace.Logf(ctx, "Failed to delete resume profile: %v", err)
 		}
 	}
+	if s.summaries != nil {
+		if err := s.summaries.DeleteByDocumentID(ctx, doc.ID); err != nil {
+			trace.Logf(ctx, "Failed to delete summaries: %v", err)
+		}
+	}
 	if err := s.chunkRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
 		trace.Logf(ctx, "Failed to delete chunks: %v", err)
 		return err
@@ -886,14 +894,9 @@ func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
 	if err != nil {
 		return err
 	}
-
-	_ = s.purgeDocumentData(ctx, doc) // failures are logged
-
-	// Delete the stored file (disk or object storage, wherever it was saved).
-	if err := s.files.Delete(ctx, doc.FilePath); err != nil {
-		trace.Logf(ctx, "Failed to delete file for document %s: %v", doc.ID, err)
+	if err := s.removeDocument(ctx, doc); err != nil {
+		return err
 	}
-
 	// The count only rises when processing succeeds, so only a ready
 	// document takes one away.
 	if doc.Status == models.DocStatusReady {
@@ -901,8 +904,85 @@ func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
 			trace.Logf(ctx, "Failed to decrement KB doc count: %v", err)
 		}
 	}
+	return nil
+}
 
-	return s.docRepo.Delete(ctx, id)
+// removeDocument deletes a document and everything derived from it. The row
+// is marked deleted first: from then on the ingest queue skips it, a worker
+// holding it loses its lease at its next write, and no upload copies from
+// it. Then its vectors, graph entities, resume profile, summaries, chunks and
+// stored file are removed. Running it again on a removed document is safe.
+func (s *DocumentService) removeDocument(ctx context.Context, doc *models.Document) error {
+	if !doc.DeletedAt.Valid {
+		if err := s.docRepo.Delete(ctx, doc.ID); err != nil {
+			return err
+		}
+	}
+	_ = s.purgeDocumentData(ctx, doc) // failures are logged
+	if doc.FilePath != "" {
+		if err := s.files.Delete(ctx, doc.FilePath); err != nil {
+			trace.Logf(ctx, "Failed to delete file for document %s: %v", doc.ID, err)
+		}
+	}
+	return nil
+}
+
+// DeleteKnowledgeBase deletes a knowledge base of the user and every document
+// in it, with all their data. The knowledge base is hidden first, so no
+// upload, search or chat reaches it while its documents are removed; a
+// removal that stops halfway is finished by PurgeDeletedKnowledgeBases.
+func (s *DocumentService) DeleteKnowledgeBase(ctx context.Context, userID, kbID string) error {
+	if err := s.ownedKB(ctx, userID, kbID); err != nil {
+		return err
+	}
+	if err := s.kbRepo.Delete(ctx, kbID); err != nil {
+		return err
+	}
+	// Finish even if the client goes away.
+	ctx = context.WithoutCancel(ctx)
+	docs, err := s.docRepo.ListAllByKnowledgeBase(ctx, kbID)
+	if err != nil {
+		trace.Logf(ctx, "Listing documents of deleted knowledge base %s: %v", kbID, err)
+		return nil // the knowledge base is gone; the startup sweep removes the rest
+	}
+	for _, doc := range docs {
+		if err := s.removeDocument(ctx, doc); err != nil {
+			trace.Logf(ctx, "Removing document %s of deleted knowledge base %s: %v", doc.ID, kbID, err)
+		}
+	}
+	trace.Logf(ctx, "Deleted knowledge base %s and its %d documents", kbID, len(docs))
+	return nil
+}
+
+// PurgeDeletedKnowledgeBases removes the documents, with all their data, of
+// knowledge bases that were deleted without them: by a delete that stopped
+// halfway, or before knowledge base deletes removed their documents. It runs
+// at startup and returns how many documents it removed.
+func (s *DocumentService) PurgeDeletedKnowledgeBases(ctx context.Context) (int, error) {
+	removed := 0
+	seen := map[string]bool{}
+	for {
+		docs, err := s.docRepo.ListInDeletedKnowledgeBases(ctx, 100)
+		if err != nil {
+			return removed, err
+		}
+		progress := false
+		for _, doc := range docs {
+			if seen[doc.ID] {
+				continue // its chunks would not go; don't loop on it
+			}
+			seen[doc.ID] = true
+			progress = true
+			if err := s.removeDocument(ctx, doc); err != nil {
+				trace.Logf(ctx, "Removing document %s of a deleted knowledge base: %v", doc.ID, err)
+				continue
+			}
+			removed++
+		}
+		if !progress {
+			return removed, nil
+		}
+	}
 }
 
 // DetectFileType maps a file name to the type DocReader parses it as

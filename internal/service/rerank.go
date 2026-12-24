@@ -32,6 +32,25 @@ type RerankResult struct {
 }
 
 func (r *RerankService) Rerank(ctx context.Context, query string, results []*vectorstore.SearchResult) ([]*vectorstore.SearchResult, error) {
+	return r.rerank(ctx, query, results, true)
+}
+
+// ErrNoCrossEncoder: RerankCrossEncoderOnly could not reach the cross-encoder.
+var ErrNoCrossEncoder = fmt.Errorf("cross-encoder reranker unavailable")
+
+// CrossEncoderAvailable reports whether the cross-encoder service answers.
+func (r *RerankService) CrossEncoderAvailable(ctx context.Context) bool {
+	return r != nil && r.crossEncoder != nil && r.crossEncoder.Healthy(ctx)
+}
+
+// RerankCrossEncoderOnly reranks with the cross-encoder and never falls back
+// to asking the chat model, which would spend the user's model credits; it
+// returns ErrNoCrossEncoder instead.
+func (r *RerankService) RerankCrossEncoderOnly(ctx context.Context, query string, results []*vectorstore.SearchResult) ([]*vectorstore.SearchResult, error) {
+	return r.rerank(ctx, query, results, false)
+}
+
+func (r *RerankService) rerank(ctx context.Context, query string, results []*vectorstore.SearchResult, allowLLM bool) ([]*vectorstore.SearchResult, error) {
 	if len(results) == 0 {
 		return results, nil
 	}
@@ -69,6 +88,9 @@ func (r *RerankService) Rerank(ctx context.Context, query string, results []*vec
 	}
 
 	// Stage 2: LLM reranking fallback.
+	if len(rerankResults) == 0 && !allowLLM {
+		return nil, ErrNoCrossEncoder
+	}
 	if len(rerankResults) == 0 {
 		client := llm.ResolveContext(ctx, r.llmClients, "")
 		if client == nil {

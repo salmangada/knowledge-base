@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -44,6 +45,10 @@ type QueryPlan struct {
 	DocumentIDs []string
 	// Clarify is the question asked back (PlanClarify).
 	Clarify string
+	// Followups are ready-made questions offered with a clarifying question,
+	// each naming one document, so the user can pick with one click (the UI
+	// shows them as buttons from the :::followups block).
+	Followups []string
 	// Source says how the plan was made: "llm", "rules" (no planner call
 	// needed) or "fallback" (the planner failed; the old rewrite was used).
 	Source string
@@ -56,14 +61,16 @@ const (
 	// maxPlanDocs caps the documents one summary or comparison covers, so
 	// each still gets a useful share of the context.
 	maxPlanDocs = 4
-	// maxClarifyTitles caps the titles suggested in a clarifying question.
-	maxClarifyTitles = 5
+	// maxClarifyTitles caps the documents a clarifying question names and
+	// offers as follow-ups (the UI shows at most 4 follow-ups).
+	maxClarifyTitles = 4
 )
 
 // catalogDoc is one document the planner may choose.
 type catalogDoc struct {
 	ID       string
 	Title    string
+	Summary  string // written at ingest; "" for older documents
 	Chunks   int
 	Selected bool // chosen by the user for this chat
 	Cited    bool // a source of the previous answer
@@ -85,7 +92,7 @@ func needsPlanning(query string, hasHistory bool) bool {
 
 const defaultPlannerPrompt = `You decide how to answer a question about the user's documents. Reply with JSON only.
 
-Documents (id: title):
+Documents (id: title — what it is about, when known):
 {{.Documents}}
 
 Conversation so far:
@@ -103,9 +110,10 @@ Fields:
 - "documents": ids of the documents the question is about. "this document" or "the doc" usually means one marked (selected); "it", "they" or "these" in a follow-up usually means the ones marked (cited), which the previous answer used. Leave it empty when the question is about the knowledge base in general.
 - "query": the question rewritten to stand alone, with pronouns and references resolved.
 - "clarify": only for "clarify", one short question asking which document the user means.
+- "options": only for "clarify", 2 to 4 versions of the user's question, each naming one likely document by its exact title, for the user to pick from.
 
 Reply format:
-{"operation": "lookup", "documents": [], "query": "...", "clarify": ""}`
+{"operation": "lookup", "documents": [], "query": "...", "clarify": "", "options": []}`
 
 // plannerReply is the planner model's JSON. Documents tolerates ids given as
 // numbers or objects.
@@ -114,6 +122,7 @@ type plannerReply struct {
 	Documents flexStrings `json:"documents"`
 	Query     string      `json:"query"`
 	Clarify   string      `json:"clarify"`
+	Options   flexStrings `json:"options"`
 }
 
 // planQuestion decides how to answer the question in pCtx. It never fails: if
@@ -178,7 +187,7 @@ func (s *ChatService) buildCatalog(ctx context.Context, pCtx *chatPipelineContex
 		}
 		for _, d := range docs {
 			catalog = append(catalog, catalogDoc{
-				ID: d.ID, Title: firstNonEmpty(d.Title, d.FileName), Chunks: d.ChunkCount,
+				ID: d.ID, Title: firstNonEmpty(d.Title, d.FileName), Summary: d.Summary, Chunks: d.ChunkCount,
 				Selected: selected[d.ID], Cited: cited[d.ID],
 			})
 		}
@@ -245,8 +254,13 @@ func (s *ChatService) callPlanner(ctx context.Context, pCtx *chatPipelineContext
 	return reply, nil
 }
 
+// catalogGistChars caps the one-line description of each catalog entry.
+const catalogGistChars = 160
+
 // catalogLines renders the catalog with short ids (D1, D2, …), which models
-// copy back more reliably than UUIDs.
+// copy back more reliably than UUIDs, and, when the document has a summary,
+// what it is about, so "the doc about retention" resolves even when no
+// title says so.
 func catalogLines(catalog []catalogDoc) string {
 	var b strings.Builder
 	for i, d := range catalog {
@@ -256,6 +270,9 @@ func catalogLines(catalog []catalogDoc) string {
 		}
 		if d.Cited {
 			b.WriteString(" (cited)")
+		}
+		if gist := summaryGist(d.Summary, catalogGistChars); gist != "" {
+			b.WriteString(" — " + gist)
 		}
 		b.WriteString("\n")
 	}
@@ -318,10 +335,22 @@ func resolvePlan(reply plannerReply, catalog []catalogDoc, userQuery string) *Qu
 		op = PlanSummarize
 	}
 
+	// Documents the question names by title: a clicked follow-up such as
+	// "Summarize Kafka.pdf" must land even if the planner names no ids.
+	mentioned := mentionedDocs(userQuery, catalog, false)
+	named := mentionedDocs(userQuery, catalog, true) // full titles only
+	if len(selected) > 0 {
+		mentioned = intersectIDs(mentioned, selected)
+		named = intersectIDs(named, selected)
+	}
+
 	// impliedDocs is what "the document" means without the planner naming
-	// one: the only document, or the only source of the previous answer.
+	// one: the documents the question names, the only document, or the only
+	// source of the previous answer.
 	impliedDocs := func() []string {
 		switch {
+		case len(mentioned) > 0:
+			return mentioned
 		case len(catalog) == 1:
 			return []string{catalog[0].ID}
 		case len(cited) == 1:
@@ -336,13 +365,15 @@ func resolvePlan(reply plannerReply, catalog []catalogDoc, userQuery string) *Qu
 			docs = impliedDocs()
 		}
 		if len(docs) == 0 {
-			return clarifyPlan(plan, catalog, "")
+			return clarifyPlan(plan, catalog, PlanSummarize, userQuery, "", nil)
 		}
 		plan.Op = PlanSummarize
 
 	case PlanCompare:
 		if len(docs) < 2 {
 			switch {
+			case len(mentioned) >= 2:
+				docs = mentioned
 			case len(cited) >= 2:
 				docs = cited
 			case len(catalog) >= 2 && len(catalog) <= maxPlanDocs:
@@ -355,7 +386,7 @@ func resolvePlan(reply plannerReply, catalog []catalogDoc, userQuery string) *Qu
 		case len(docs) == 1:
 			plan.Op = PlanSummarize // "what does this suggest" about one document
 		default:
-			return clarifyPlan(plan, catalog, "")
+			return clarifyPlan(plan, catalog, PlanCompare, userQuery, "", nil)
 		}
 
 	case PlanClarify:
@@ -364,27 +395,60 @@ func resolvePlan(reply plannerReply, catalog []catalogDoc, userQuery string) *Qu
 			plan.Op, plan.DocumentIDs = PlanLookup, implied
 			return plan
 		}
-		return clarifyPlan(plan, catalog, reply.Clarify)
+		return clarifyPlan(plan, catalog, PlanLookup, userQuery, reply.Clarify, reply.Options)
 
 	default:
 		plan.Op = PlanLookup
+		if len(docs) == 0 {
+			// "In Kafka.pdf: what about retention?" searches that document.
+			// Only full titles narrow a lookup: a bare word like "notes"
+			// is too common in ordinary questions.
+			docs = named
+		}
 	}
 
 	if plan.Op != PlanLookup && len(docs) > maxPlanDocs {
-		docs = docs[:maxPlanDocs]
+		// Never drop documents silently: "compare the docs" over a large KB
+		// asks which ones, offering the ones the planner picked.
+		verb := "summarize"
+		if plan.Op == PlanCompare {
+			verb = "compare"
+		}
+		question := fmt.Sprintf("That covers %d documents, and I can %s at most %d at once. Which ones do you mean? Pick below, or name them in your question.",
+			len(docs), verb, maxPlanDocs)
+		return clarifyPlan(plan, pickCatalog(catalog, docs), plan.Op, userQuery, question, nil)
 	}
 	plan.DocumentIDs = docs
 	return plan
 }
 
+// pickCatalog returns the catalog entries with the given ids, in id order.
+func pickCatalog(catalog []catalogDoc, ids []string) []catalogDoc {
+	byID := make(map[string]catalogDoc, len(catalog))
+	for _, d := range catalog {
+		byID[d.ID] = d
+	}
+	out := make([]catalogDoc, 0, len(ids))
+	for _, id := range ids {
+		if d, ok := byID[id]; ok {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // clarifyPlan makes plan a clarifying question: the model's own wording when
-// it gave one, else a question listing the likeliest documents.
-func clarifyPlan(plan *QueryPlan, catalog []catalogDoc, question string) *QueryPlan {
+// it gave one, else a question naming the likeliest documents, with
+// follow-ups that each name one of them. intent is what the question asked
+// for (summarize, compare, or lookup when the model chose to clarify), and
+// shapes the follow-ups.
+func clarifyPlan(plan *QueryPlan, catalog []catalogDoc, intent PlanOp, userQuery, question string, options []string) *QueryPlan {
 	plan.Op, plan.DocumentIDs = PlanClarify, nil
 	plan.Clarify = strings.TrimSpace(question)
 	if plan.Clarify == "" {
 		plan.Clarify = whichDocumentQuestion(catalog)
 	}
+	plan.Followups = clarifyFollowups(intent, catalog, userQuery, options)
 	return plan
 }
 
@@ -408,7 +472,72 @@ func whichDocumentQuestion(catalog []catalogDoc) string {
 	if more := len(catalog) - len(names); more > 0 {
 		list += fmt.Sprintf(" (or one of %d more)", more)
 	}
-	return "Which document do you mean: " + list + "? You can also name it, or select it for this chat."
+	return "Which document do you mean: " + list + "? Pick one below, or name it in your question."
+}
+
+// clarifyFollowups returns up to maxClarifyTitles questions the user can
+// click, each naming documents by title so the next turn resolves them:
+// the planner's own options when it gave usable ones, else, for the
+// likeliest documents, "Summarize X", "Compare X and Y", or the user's
+// question about X.
+func clarifyFollowups(intent PlanOp, catalog []catalogDoc, userQuery string, options []string) []string {
+	var out []string
+	add := func(q string) {
+		q = strings.Join(strings.Fields(strings.TrimLeft(q, "-*• ")), " ")
+		if len(q) > 3 && len(q) <= 150 && len(out) < maxClarifyTitles && !strings.Contains(q, FollowupsMarker) {
+			out = append(out, q)
+		}
+	}
+	for _, o := range options {
+		add(o)
+	}
+	if len(out) > 0 {
+		return out
+	}
+
+	top := catalog
+	if len(top) > maxClarifyTitles {
+		top = top[:maxClarifyTitles]
+	}
+	switch intent {
+	case PlanSummarize:
+		for _, d := range top {
+			add("Summarize " + d.Title)
+		}
+	case PlanCompare:
+		// Pairs of the three likeliest documents.
+		for i := 0; i < len(top) && i < 3; i++ {
+			for j := i + 1; j < len(top) && j < 3; j++ {
+				add("Compare " + top[i].Title + " and " + top[j].Title)
+			}
+		}
+	default:
+		question := strings.TrimRight(strings.TrimSpace(userQuery), "?.! ")
+		for _, d := range top {
+			add(fmt.Sprintf("In %s: %s?", d.Title, question))
+		}
+	}
+	return out
+}
+
+// mentionedDocs returns the catalog documents whose title appears in the
+// question (case-insensitive), in catalog order. Unless fullOnly, a title
+// also counts without its file extension when that is still distinctive
+// (5+ characters).
+func mentionedDocs(query string, catalog []catalogDoc, fullOnly bool) []string {
+	q := strings.ToLower(query)
+	var out []string
+	for _, d := range catalog {
+		title := strings.ToLower(strings.TrimSpace(d.Title))
+		if title == "" {
+			continue
+		}
+		bare := strings.TrimSuffix(title, filepath.Ext(title))
+		if strings.Contains(q, title) || (!fullOnly && len(bare) >= 5 && strings.Contains(q, bare)) {
+			out = append(out, d.ID)
+		}
+	}
+	return out
 }
 
 // matchCatalog maps the planner's document references to catalog IDs, in

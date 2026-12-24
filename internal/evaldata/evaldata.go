@@ -48,3 +48,78 @@ func Load() (Dataset, error) {
 	}
 	return dataset, nil
 }
+
+//go:embed planner.json
+var plannerJSON []byte
+
+//go:embed answers.json
+var answersJSON []byte
+
+// PlannerDoc is a document in the planner eval's catalog.
+type PlannerDoc struct {
+	Title   string `json:"title"`
+	Summary string `json:"summary,omitempty"`
+}
+
+// PlannerTurn is an earlier question and answer; Cited are the titles of
+// the documents the answer referenced.
+type PlannerTurn struct {
+	Question string   `json:"question"`
+	Answer   string   `json:"answer"`
+	Cited    []string `json:"cited,omitempty"`
+}
+
+// PlannerCase is one question with the plans that count as right. WantOp
+// lists the acceptable operations; WantDocs, when set, is the exact set of
+// documents (by title); DocsWithin, when set, bounds them.
+type PlannerCase struct {
+	Name       string        `json:"name"`
+	Catalog    []string      `json:"catalog,omitempty"` // titles; default: the whole catalog
+	Selected   []string      `json:"selected,omitempty"`
+	History    []PlannerTurn `json:"history,omitempty"`
+	Question   string        `json:"question"`
+	WantOp     []string      `json:"want_op"`
+	WantDocs   []string      `json:"want_docs,omitempty"`
+	DocsWithin []string      `json:"docs_within,omitempty"`
+}
+
+type PlannerDataset struct {
+	Catalog []PlannerDoc  `json:"catalog"`
+	Cases   []PlannerCase `json:"cases"`
+}
+
+// AnswerSource is one passage given to the answer model, as Source [n].
+type AnswerSource struct {
+	Title string `json:"title"`
+	Text  string `json:"text"`
+}
+
+// AnswerCase is a question with fixed sources. Facts are what a right
+// answer states; Unanswerable means the sources do not answer it, so the
+// answer should say so. MustCite lists source numbers the answer must cite.
+// Task is "", "summarize" or "compare", as the planner would set it.
+type AnswerCase struct {
+	Name         string         `json:"name"`
+	Question     string         `json:"question"`
+	Task         string         `json:"task,omitempty"`
+	Sources      []AnswerSource `json:"sources"`
+	Facts        []string       `json:"facts,omitempty"`
+	Unanswerable bool           `json:"unanswerable,omitempty"`
+	MustCite     []int          `json:"must_cite,omitempty"`
+}
+
+type AnswerDataset struct {
+	Cases []AnswerCase `json:"cases"`
+}
+
+func LoadPlanner() (PlannerDataset, error) {
+	var d PlannerDataset
+	err := json.Unmarshal(plannerJSON, &d)
+	return d, err
+}
+
+func LoadAnswers() (AnswerDataset, error) {
+	var d AnswerDataset
+	err := json.Unmarshal(answersJSON, &d)
+	return d, err
+}

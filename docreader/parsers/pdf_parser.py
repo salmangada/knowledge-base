@@ -5,6 +5,7 @@ from typing import Optional
 
 from .base import BaseParser
 from .markitdown_parser import MarkItDownParser
+from .pdf_cleanup import clean_pdf_text
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +169,11 @@ class PDFParser(BaseParser):
         return self._mineru
 
     def parse(self, file_content: bytes, file_name: str) -> str:
+        # Running headers, page numbers and tables split by a page break are
+        # page furniture: removed or joined before the text is chunked.
+        return clean_pdf_text(self._parse_chain(file_content, file_name))
+
+    def _parse_chain(self, file_content: bytes, file_name: str) -> str:
         # 1. MinerU, if configured (best quality, needs a GPU).
         mineru = self._get_mineru()
         if mineru:

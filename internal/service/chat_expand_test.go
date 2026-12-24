@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/salman/knowledge-base/internal/config"
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/vectorstore"
@@ -149,5 +150,32 @@ func TestMergeAndExpand_NoShortHitsNoQuery(t *testing.T) {
 
 	if repo.calls != 0 {
 		t.Fatalf("ListWindows called %d times with no short hits", repo.calls)
+	}
+}
+
+func TestWithinBudget(t *testing.T) {
+	r := func(n int) *vectorstore.SearchResult {
+		return &vectorstore.SearchResult{Content: strings.Repeat("x", n)}
+	}
+	in := []*vectorstore.SearchResult{r(5000), r(5000), r(3000), r(100)}
+	if got := withinBudget(in, 12000); len(got) != 2 {
+		t.Errorf("kept %d results, want the 2 that fit 12000 chars", len(got))
+	}
+	if got := withinBudget([]*vectorstore.SearchResult{r(20000), r(10)}, 12000); len(got) != 1 {
+		t.Errorf("kept %d; the best result is always kept, alone when it is over budget", len(got))
+	}
+	if got := withinBudget(in, 0); len(got) != 4 {
+		t.Errorf("budget 0 must keep all, kept %d", len(got))
+	}
+}
+
+func TestAnswerTemperature(t *testing.T) {
+	svc := &ChatService{config: &config.Config{}}
+	if got := svc.answerTemperature(); got != defaultAnswerTemperature {
+		t.Errorf("unset temperature = %v, want default %v", got, defaultAnswerTemperature)
+	}
+	svc.config.Conversation.AnswerTemperature = 0.5
+	if got := svc.answerTemperature(); got != 0.5 {
+		t.Errorf("configured temperature = %v, want 0.5", got)
 	}
 }

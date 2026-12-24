@@ -102,6 +102,7 @@ func NewRouter(
 		api.POST("/eval/jobs", evalHandler.CreateJob)
 		api.GET("/eval/jobs", evalHandler.ListJobs)
 		api.GET("/eval/jobs/:id", evalHandler.GetJob)
+		api.DELETE("/eval/jobs/:id", evalHandler.DeleteJob)
 	}
 
 	return r

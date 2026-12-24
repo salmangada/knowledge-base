@@ -62,3 +62,6 @@ export const createEvalJob = (kbIds: string[] = [], dataset?: EvalDataset) =>
 export const listEvalJobs = () => api.get<{ jobs: EvalJob[] }>('/eval/jobs')
 
 export const getEvalJob = (id: string) => api.get<EvalJob>(`/eval/jobs/${id}`)
+
+// Only finished (completed or failed) evaluations can be deleted.
+export const deleteEvalJob = (id: string) => api.delete(`/eval/jobs/${id}`)

@@ -24,6 +24,8 @@ type fakeDocRepo struct {
 	mu      sync.Mutex
 	docs    map[string]*models.Document
 	deleted []string
+	// deletedKBs: knowledge bases ListInDeletedKnowledgeBases treats as deleted.
+	deletedKBs map[string]bool
 	// limitErr, when set, is what both limit checks return.
 	limitErr error
 }
@@ -176,9 +178,10 @@ func (r *fakeChunkRepo) ListByDocumentID(context.Context, string) ([]*models.Chu
 
 type fakeKBRepo struct {
 	repository.KnowledgeBaseRepository
-	kbs    map[string]*models.KnowledgeBase
-	mu     sync.Mutex
-	deltas []int
+	kbs        map[string]*models.KnowledgeBase
+	mu         sync.Mutex
+	deltas     []int
+	deletedIDs []string
 }
 
 func (r *fakeKBRepo) GetByID(_ context.Context, id string) (*models.KnowledgeBase, error) {

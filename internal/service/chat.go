@@ -29,8 +29,13 @@ type ChatService struct {
 	docRepo           repository.DocumentRepository
 	kbRepo            repository.KnowledgeBaseRepository
 	resumeProfileRepo repository.ResumeProfileRepository
+	summaries         repository.SummaryRepository // optional (SetSummaries)
 	config            *config.Config
 }
+
+// SetSummaries lets summaries and comparisons use the section summaries
+// written at ingest; without it they use excerpts.
+func (s *ChatService) SetSummaries(repo repository.SummaryRepository) { s.summaries = repo }
 
 func NewChatService(
 	searchSvc *SearchService,
@@ -171,7 +176,7 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 
 	switch pCtx.plan.Op {
 	case PlanClarify:
-		return s.replyDirectly(ctx, pCtx, pCtx.plan.Clarify)
+		return s.replyDirectly(ctx, pCtx, pCtx.plan.Clarify, pCtx.plan.Followups)
 
 	case PlanSummarize, PlanCompare:
 		emitThinking(ctx, eventBus, planThinking(pCtx.plan, pCtx.catalog))
@@ -475,6 +480,34 @@ func (s *ChatService) filterTopK(pCtx *chatPipelineContext) {
 	if len(pCtx.rerankResults) > topK {
 		pCtx.rerankResults = pCtx.rerankResults[:topK]
 	}
+	pCtx.rerankResults = withinBudget(pCtx.rerankResults, s.config.Conversation.ContextBudgetChars)
+}
+
+// withinBudget keeps the best results, in order, while their text fits in
+// budget characters. The first result is always kept; budget <= 0 keeps all.
+func withinBudget(results []*vectorstore.SearchResult, budget int) []*vectorstore.SearchResult {
+	if budget <= 0 {
+		return results
+	}
+	used := 0
+	for i, r := range results {
+		used += len(r.Content)
+		if i > 0 && used > budget {
+			return results[:i]
+		}
+	}
+	return results
+}
+
+// defaultAnswerTemperature applies when answer_temperature is not set.
+const defaultAnswerTemperature = 0.2
+
+// answerTemperature is the configured temperature of the chat answer.
+func (s *ChatService) answerTemperature() float64 {
+	if t := s.config.Conversation.AnswerTemperature; t > 0 {
+		return t
+	}
+	return defaultAnswerTemperature
 }
 
 func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
@@ -588,7 +621,7 @@ func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineCont
 
 	opts := llm.Options{
 		Model:       pCtx.request.Model,
-		Temperature: 0.7,
+		Temperature: s.answerTemperature(),
 		MaxTokens:   4096,
 	}
 

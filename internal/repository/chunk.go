@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -163,6 +164,39 @@ func (r *chunkRepository) FullTextSearch(ctx context.Context, query string, kbID
 	}
 
 	var results []FullTextResult
-	err := r.db.SelectContext(ctx, &results, ChunkFullTextSearch, query, pq.Array(kbIDs), topK, pq.Array(docIDs))
+	err := r.db.SelectContext(ctx, &results, ChunkFullTextSearch, query, pq.Array(kbIDs), topK, pq.Array(docIDs), keywordCompounds(query))
 	return results, err
+}
+
+// compoundSkip are words never joined into a compound: question words and
+// fillers that only add terms no document contains.
+var compoundSkip = map[string]bool{
+	"a": true, "an": true, "the": true, "is": true, "are": true, "was": true, "were": true, "be": true,
+	"what": true, "which": true, "who": true, "how": true, "why": true, "when": true, "where": true,
+	"do": true, "does": true, "did": true, "can": true, "of": true, "for": true, "to": true, "in": true,
+	"on": true, "at": true, "by": true, "with": true, "and": true, "or": true, "it": true, "this": true,
+	"that": true, "me": true, "my": true, "i": true, "you": true, "about": true, "from": true,
+}
+
+// maxCompounds caps the compound terms added to one keyword query.
+const maxCompounds = 8
+
+// keywordCompounds returns adjacent query words joined ("big table" ->
+// "bigtable"), as a to_tsquery OR list, so a search for two words also finds
+// a document that writes them as one. Only letters and digits are kept, so
+// the result is always valid to_tsquery input; "" when there are none.
+func keywordCompounds(query string) string {
+	var words []string
+	for _, w := range strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		if !compoundSkip[w] {
+			words = append(words, w)
+		}
+	}
+	var out []string
+	for i := 0; i+1 < len(words) && len(out) < maxCompounds; i++ {
+		out = append(out, words[i]+words[i+1])
+	}
+	return strings.Join(out, " | ")
 }

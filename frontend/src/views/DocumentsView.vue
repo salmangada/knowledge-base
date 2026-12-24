@@ -524,7 +524,7 @@ function startChat() {
     <ConfirmDialog
       :open="!!confirmKB"
       title="Delete knowledge base?"
-      :description="confirmKB ? `“${confirmKB.name}” and its ${confirmKB.doc_count} document${confirmKB.doc_count === 1 ? '' : 's'} will no longer be available to chat.` : ''"
+      :description="confirmKB ? `“${confirmKB.name}” and all its documents will be deleted, with their files, chunks and vectors. This can't be undone.` : ''"
       confirm-label="Delete knowledge base"
       :loading="deleting"
       @close="confirmKB = null"

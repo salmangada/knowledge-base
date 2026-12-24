@@ -19,6 +19,11 @@ type DocumentRepository interface {
 	UpdateStatus(ctx context.Context, id string, status models.DocumentStatus, errMsg string) error
 	UpdateChunkCount(ctx context.Context, id string, count int) error
 	Delete(ctx context.Context, id string) error
+	// ListAllByKnowledgeBase lists every document of a knowledge base, in any status.
+	ListAllByKnowledgeBase(ctx context.Context, kbID string) ([]*models.Document, error)
+	// ListInDeletedKnowledgeBases lists up to limit documents whose knowledge
+	// base was deleted but whose data is still there.
+	ListInDeletedKnowledgeBases(ctx context.Context, limit int) ([]*models.Document, error)
 	// ListByUserAndStatus lists a user's documents in a status; kbID "" means all knowledge bases.
 	ListByUserAndStatus(ctx context.Context, userID, kbID string, status models.DocumentStatus) ([]*models.Document, error)
 	// SetStatusIf atomically moves a document to `to` only if its status is one of `from`.
@@ -246,6 +251,18 @@ func (r *documentRepository) UpdateChunkCount(ctx context.Context, id string, co
 func (r *documentRepository) Delete(ctx context.Context, id string) error {
 	_, err := r.db.ExecContext(ctx, DocSoftDelete, time.Now(), id)
 	return err
+}
+
+func (r *documentRepository) ListAllByKnowledgeBase(ctx context.Context, kbID string) ([]*models.Document, error) {
+	var docs []*models.Document
+	err := r.db.SelectContext(ctx, &docs, DocSelectAllByKB, kbID)
+	return docs, err
+}
+
+func (r *documentRepository) ListInDeletedKnowledgeBases(ctx context.Context, limit int) ([]*models.Document, error) {
+	var docs []*models.Document
+	err := r.db.SelectContext(ctx, &docs, DocSelectInDeletedKBs, limit)
+	return docs, err
 }
 
 func (r *documentRepository) ListByUserAndStatus(ctx context.Context, userID, kbID string, status models.DocumentStatus) ([]*models.Document, error) {

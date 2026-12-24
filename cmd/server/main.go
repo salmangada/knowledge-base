@@ -108,12 +108,26 @@ func main() {
 	settingsSvc := service.NewSettingsService(userSettingsRepo, cfg, embeddingSvc.Info())
 	settingsSvc.SetEmbedder(embeddingSvc)
 	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, resumeProfileRepo, docReaderClient, embeddingSvc, qdrantStore, neo4jStore, llmClients, settingsSvc, cfg)
+	summaryRepo := repository.NewSummaryRepository(db)
+	docSvc.SetSummaries(summaryRepo)
+	chatSvc.SetSummaries(summaryRepo)
 	docSvc.SetStorage(mustDocumentStorage(cfg))
 	if n, err := docSvc.RecoverOnStartup(context.Background()); err != nil {
 		log.Printf("Warning: could not count queued documents: %v", err)
 	} else if n > 0 {
 		log.Printf("Resuming %d queued document(s) from an earlier run", n)
 	}
+	// Remove what deleted knowledge bases left behind (older deletes kept
+	// their documents; a delete can also stop halfway).
+	go func() {
+		n, err := docSvc.PurgeDeletedKnowledgeBases(context.Background())
+		if err != nil {
+			log.Printf("Warning: cleaning up deleted knowledge bases: %v", err)
+		}
+		if n > 0 {
+			log.Printf("Removed %d document(s) left in deleted knowledge bases", n)
+		}
+	}()
 	stopIngest := docSvc.StartIngest(service.IngestOptions{
 		Workers:    cfg.DocReader.IngestWorkers,
 		MaxPerUser: cfg.DocReader.IngestMaxPerUser,
@@ -127,7 +141,7 @@ func main() {
 	docHandler := handler.NewDocumentHandler(docSvc)
 	chatHandler := handler.NewChatHandler(chatSvc, settingsSvc)
 	searchHandler := handler.NewSearchHandler(searchSvc, kbRepo, settingsSvc)
-	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo, resumeProfileRepo)
+	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo, resumeProfileRepo, docSvc)
 	settingsHandler := handler.NewSettingsHandler(settingsSvc)
 	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo, rerankSvc, evalJobRepo, settingsSvc)
 

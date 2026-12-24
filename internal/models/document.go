@@ -31,9 +31,11 @@ type Document struct {
 	Status       DocumentStatus `db:"status" json:"status"`
 	ErrorMessage string         `db:"error_message" json:"error_message,omitempty"`
 	ChunkCount   int            `db:"chunk_count" json:"chunk_count"`
-	CreatedAt    time.Time      `db:"created_at" json:"created_at"`
-	UpdatedAt    time.Time      `db:"updated_at" json:"updated_at"`
-	DeletedAt    sql.NullTime   `db:"deleted_at" json:"-"`
+	// Summary is written at ingest (migration 000011); "" until then.
+	Summary   string       `db:"summary" json:"summary,omitempty"`
+	CreatedAt time.Time    `db:"created_at" json:"created_at"`
+	UpdatedAt time.Time    `db:"updated_at" json:"updated_at"`
+	DeletedAt sql.NullTime `db:"deleted_at" json:"-"`
 
 	// Ingest queue state (see migration 000009).
 	Stage         IngestStage  `db:"stage" json:"stage"`
@@ -51,5 +53,20 @@ const (
 	StageNone     IngestStage = ""         // nothing done yet: parse (or copy) next
 	StageParsed   IngestStage = "parsed"   // chunks stored: generate questions next
 	StageEnriched IngestStage = "enriched" // questions stored: embed next
-	StageEmbedded IngestStage = "embedded" // vectors stored: finalize next
+	StageEmbedded IngestStage = "embedded" // vectors stored: summarize (if enabled) or finalize next
+	// StageSummarized: the summary stage ran (it may have written no summary,
+	// e.g. without a model): finalize next.
+	StageSummarized IngestStage = "summarized"
 )
+
+// DocumentSection is the summary of one section of a document: chunks
+// first_chunk..last_chunk (chunk_index values, inclusive).
+type DocumentSection struct {
+	DocumentID string    `db:"document_id" json:"document_id"`
+	Seq        int       `db:"seq" json:"seq"`
+	Title      string    `db:"title" json:"title"`
+	FirstChunk int       `db:"first_chunk" json:"first_chunk"`
+	LastChunk  int       `db:"last_chunk" json:"last_chunk"`
+	Summary    string    `db:"summary" json:"summary"`
+	CreatedAt  time.Time `db:"created_at" json:"created_at"`
+}

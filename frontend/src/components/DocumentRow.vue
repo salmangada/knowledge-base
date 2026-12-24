@@ -29,7 +29,8 @@ const STAGE_STEP: Record<string, string> = {
   '': 'Parsing',
   parsed: 'Generating questions',
   enriched: 'Embedding',
-  embedded: 'Finishing',
+  embedded: 'Summarizing',
+  summarized: 'Finishing',
 }
 
 const statusLabel = computed(() => {

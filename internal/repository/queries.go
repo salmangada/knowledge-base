@@ -161,6 +161,21 @@ const (
 
 	DocSoftDelete = `
 		UPDATE documents SET deleted_at = $1 WHERE id = $2`
+
+	// DocSelectAllByKB lists every document of a knowledge base, in any status.
+	DocSelectAllByKB = `
+		SELECT * FROM documents WHERE knowledge_base_id = $1 AND deleted_at IS NULL ORDER BY created_at`
+
+	// DocSelectInDeletedKBs finds documents whose knowledge base was deleted
+	// but which still have data: not yet deleted themselves, or deleted with
+	// chunks left behind (a delete that stopped halfway).
+	DocSelectInDeletedKBs = `
+		SELECT d.* FROM documents d
+		JOIN knowledge_bases k ON k.id = d.knowledge_base_id
+		WHERE k.deleted_at IS NOT NULL
+			AND (d.deleted_at IS NULL OR EXISTS (SELECT 1 FROM chunks c WHERE c.document_id = d.id))
+		ORDER BY d.created_at
+		LIMIT $1`
 )
 
 // Chunk queries
@@ -226,11 +241,24 @@ const (
 			WHERE h.id = ANY($1))
 		ORDER BY c.document_id, c.chunk_index`
 
+	// ChunkFullTextSearch matches chunks containing ANY of the query's words
+	// (websearch_to_tsquery alone requires all of them, so "what is X used
+	// for" missed chunks without "use"); ts_rank puts chunks matching more
+	// words first. A query with a negation ("-word") keeps the AND form,
+	// since OR-ing a negation matches almost everything. $5 adds compound
+	// spellings of adjacent words ("big table" -> bigtable), as a to_tsquery
+	// OR list built by keywordCompounds.
 	ChunkFullTextSearch = `
+		WITH q AS (
+			SELECT CASE WHEN strpos(w::text, '!') > 0 THEN w
+			            ELSE replace(w::text, ' & ', ' | ')::tsquery END
+			       || to_tsquery('english', $5) AS tsq
+			FROM websearch_to_tsquery('english', $1) AS w
+		)
 		SELECT c.id, c.document_id, c.knowledge_base_id, c.content, c.chunk_index, c.token_count, c.metadata, c.created_at,
-			ts_rank(c.search_vector, websearch_to_tsquery('english', $1)) AS rank
-		FROM chunks c` + searchableDocJoin + `
-		WHERE c.search_vector @@ websearch_to_tsquery('english', $1)
+			ts_rank(c.search_vector, q.tsq) AS rank
+		FROM q, chunks c` + searchableDocJoin + `
+		WHERE c.search_vector @@ q.tsq
 			AND c.knowledge_base_id = ANY($2)
 			AND (cardinality($4::text[]) = 0 OR c.document_id = ANY($4))
 		ORDER BY rank DESC

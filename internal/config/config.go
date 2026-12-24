@@ -119,13 +119,23 @@ type ConversationConfig struct {
 	// EnablePlanner lets a model call decide, per question, between a lookup,
 	// a summary, a comparison or a clarifying question (planner.go). It
 	// replaces the rewrite call for follow-ups. Off: lookups only, as before.
-	EnablePlanner    bool    `mapstructure:"enable_planner"`
-	KeywordThreshold float64 `mapstructure:"keyword_threshold"`
+	EnablePlanner bool `mapstructure:"enable_planner"`
+	// AnswerTemperature is the sampling temperature of the chat answer. Low
+	// keeps answers close to the sources' wording and numbers.
+	AnswerTemperature float64 `mapstructure:"answer_temperature"`
+	// ContextBudgetChars caps the passages a lookup sends to the answer
+	// model, after top-K; 0 means no cap.
+	ContextBudgetChars int     `mapstructure:"context_budget_chars"`
+	KeywordThreshold   float64 `mapstructure:"keyword_threshold"`
 }
 
 type KnowledgeBaseConfig struct {
 	ChunkSize    int `mapstructure:"chunk_size"`
 	ChunkOverlap int `mapstructure:"chunk_overlap"`
+	// SummarizeDocuments writes a summary of each document, and of its
+	// sections, at ingest: at most 25 model calls per document. Chat uses
+	// them for summaries, comparisons and choosing documents.
+	SummarizeDocuments bool `mapstructure:"summarize_documents"`
 }
 
 type PromptsConfig struct {

@@ -1,0 +1,53 @@
+{
+  "catalog": [
+    {"title": "Kafka.pdf", "summary": "Kafka operations handbook covering brokers, partitions, replication and topic retention."},
+    {"title": "Redis.md", "summary": "Notes on how we run Redis: caching, persistence and eviction policies."},
+    {"title": "Onboarding Guide.docx", "summary": "Guide for new engineers: accounts, laptop setup and first-week tasks."},
+    {"title": "Q3 Incident Report.pdf", "summary": "Report on the September 12 payment outage, its cause and follow-up actions."},
+    {"title": "Postgres Tuning.md"},
+    {"title": "Security Policy.pdf", "summary": "Company security policy: passwords, MFA, data classification and log retention."}
+  ],
+  "cases": [
+    {"name": "summarize-ambiguous", "question": "summarize the doc", "want_op": ["clarify"]},
+    {"name": "summarize-only-doc", "catalog": ["Kafka.pdf"], "question": "summarize the doc", "want_op": ["summarize"], "want_docs": ["Kafka.pdf"]},
+    {"name": "summarize-by-title", "question": "Summarize Kafka.pdf", "want_op": ["summarize"], "want_docs": ["Kafka.pdf"]},
+    {"name": "overview-by-name", "question": "give me an overview of the onboarding guide", "want_op": ["summarize"], "want_docs": ["Onboarding Guide.docx"]},
+    {"name": "summarize-by-topic", "question": "summarize the doc about the payment outage", "want_op": ["summarize"], "want_docs": ["Q3 Incident Report.pdf"]},
+    {"name": "tldr-no-summary", "question": "tl;dr of the postgres tuning notes", "want_op": ["summarize"], "want_docs": ["Postgres Tuning.md"]},
+    {"name": "summarize-two", "question": "summarize the security and onboarding docs", "want_op": ["summarize"], "want_docs": ["Security Policy.pdf", "Onboarding Guide.docx"]},
+    {"name": "lookup-retention", "question": "what is the retention period for kafka topics?", "want_op": ["lookup"]},
+    {"name": "lookup-eviction", "question": "how does redis evict keys?", "want_op": ["lookup"]},
+    {"name": "lookup-partitions", "question": "how many partitions should a topic have?", "want_op": ["lookup"]},
+    {"name": "lookup-oncall", "question": "who was on call during the outage?", "want_op": ["lookup"]},
+    {"name": "lookup-named-doc", "question": "what does the security policy say about MFA?", "want_op": ["lookup"]},
+    {"name": "compare-by-title", "question": "compare Kafka.pdf and Redis.md", "want_op": ["compare"], "want_docs": ["Kafka.pdf", "Redis.md"]},
+    {"name": "compare-by-name", "question": "what's the difference between the kafka handbook and the redis notes?", "want_op": ["compare"], "want_docs": ["Kafka.pdf", "Redis.md"]},
+    {"name": "compare-ambiguous", "question": "compare the docs", "want_op": ["clarify"]},
+    {"name": "about-everything", "question": "what are these documents about?", "want_op": ["clarify"]},
+    {"name": "summarize-two-topics", "question": "summarize everything about kafka and redis", "want_op": ["summarize", "compare"], "want_docs": ["Kafka.pdf", "Redis.md"]},
+
+    {"name": "followup-summarize-it", "history": [{"question": "what is kafka retention?", "answer": "Topics keep data for 7 days [1].", "cited": ["Kafka.pdf"]}],
+     "question": "summarize it", "want_op": ["summarize"], "want_docs": ["Kafka.pdf"]},
+    {"name": "followup-these-two", "history": [{"question": "how do kafka and redis store data?", "answer": "Kafka writes a log [1]; Redis snapshots [2].", "cited": ["Kafka.pdf", "Redis.md"]}],
+     "question": "what do these 2 docs suggest?", "want_op": ["compare"], "want_docs": ["Kafka.pdf", "Redis.md"]},
+    {"name": "followup-new-topic", "history": [{"question": "what is kafka retention?", "answer": "Topics keep data for 7 days [1].", "cited": ["Kafka.pdf"]}],
+     "question": "and how does redis handle persistence?", "want_op": ["lookup"]},
+    {"name": "followup-compare-it", "history": [{"question": "what is kafka retention?", "answer": "Topics keep data for 7 days [1].", "cited": ["Kafka.pdf"]}],
+     "question": "compare it with the redis notes", "want_op": ["compare"], "want_docs": ["Kafka.pdf", "Redis.md"]},
+    {"name": "followup-detail", "history": [{"question": "why did payments fail in september?", "answer": "A certificate expired [1].", "cited": ["Q3 Incident Report.pdf"]}],
+     "question": "what were the follow-up actions?", "want_op": ["lookup"]},
+    {"name": "followup-simpler", "history": [{"question": "how does kafka replication work?", "answer": "Each partition has a leader and followers [1].", "cited": ["Kafka.pdf"]}],
+     "question": "explain that in simpler words", "want_op": ["lookup"]},
+    {"name": "clarify-answered-in-words", "history": [{"question": "summarize the doc", "answer": "Which document do you mean: Kafka.pdf, Redis.md or Onboarding Guide.docx? Pick one below, or name it in your question."}],
+     "question": "the onboarding one", "want_op": ["summarize"], "want_docs": ["Onboarding Guide.docx"]},
+    {"name": "clarify-button-clicked", "history": [{"question": "summarize the doc", "answer": "Which document do you mean: Kafka.pdf, Redis.md or Onboarding Guide.docx? Pick one below, or name it in your question."}],
+     "question": "Summarize Redis.md", "want_op": ["summarize"], "want_docs": ["Redis.md"]},
+    {"name": "followup-thanks-summarize", "history": [{"question": "do we require MFA?", "answer": "Yes, MFA is required for all accounts [1].", "cited": ["Security Policy.pdf"]}],
+     "question": "thanks! now summarize it", "want_op": ["summarize"], "want_docs": ["Security Policy.pdf"]},
+
+    {"name": "selected-summarize", "selected": ["Redis.md"], "question": "summarize this", "want_op": ["summarize"], "want_docs": ["Redis.md"]},
+    {"name": "selected-compare", "selected": ["Kafka.pdf", "Redis.md"], "question": "compare them", "want_op": ["compare"], "want_docs": ["Kafka.pdf", "Redis.md"]},
+    {"name": "selected-lookup", "selected": ["Kafka.pdf"], "question": "what is the retention?", "want_op": ["lookup"], "want_docs": ["Kafka.pdf"]},
+    {"name": "selected-limits-scope", "selected": ["Redis.md"], "question": "summarize Kafka.pdf", "want_op": ["summarize", "clarify"], "docs_within": ["Redis.md"]}
+  ]
+}
