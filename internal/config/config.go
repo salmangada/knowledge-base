@@ -116,18 +116,34 @@ type ConversationConfig struct {
 	EnableRewrite        bool    `mapstructure:"enable_rewrite"`
 	EnableRerank         bool    `mapstructure:"enable_rerank"`
 	EnableQueryExpansion bool    `mapstructure:"enable_query_expansion"`
-	KeywordThreshold     float64 `mapstructure:"keyword_threshold"`
+	// EnablePlanner lets a model call decide, per question, between a lookup,
+	// a summary, a comparison or a clarifying question (planner.go). It
+	// replaces the rewrite call for follow-ups. Off: lookups only, as before.
+	EnablePlanner bool `mapstructure:"enable_planner"`
+	// AnswerTemperature is the sampling temperature of the chat answer. Low
+	// keeps answers close to the sources' wording and numbers.
+	AnswerTemperature float64 `mapstructure:"answer_temperature"`
+	// ContextBudgetChars caps the passages a lookup sends to the answer
+	// model, after top-K; 0 means no cap.
+	ContextBudgetChars int     `mapstructure:"context_budget_chars"`
+	KeywordThreshold   float64 `mapstructure:"keyword_threshold"`
 }
 
 type KnowledgeBaseConfig struct {
 	ChunkSize    int `mapstructure:"chunk_size"`
 	ChunkOverlap int `mapstructure:"chunk_overlap"`
+	// SummarizeDocuments writes a summary of each document, and of its
+	// sections, at ingest: at most 25 model calls per document. Chat uses
+	// them for summaries, comparisons and choosing documents.
+	SummarizeDocuments bool `mapstructure:"summarize_documents"`
 }
 
 type PromptsConfig struct {
-	System                string `mapstructure:"system"`
-	ContextTemplate       string `mapstructure:"context_template"`
-	Rewrite               string `mapstructure:"rewrite"`
+	System          string `mapstructure:"system"`
+	ContextTemplate string `mapstructure:"context_template"`
+	Rewrite         string `mapstructure:"rewrite"`
+	// Planner overrides the built-in planner prompt (defaultPlannerPrompt).
+	Planner               string `mapstructure:"planner"`
 	Rerank                string `mapstructure:"rerank"`
 	EntityExtraction      string `mapstructure:"entity_extraction"`
 	ResumeExtraction      string `mapstructure:"resume_extraction"`
@@ -182,6 +198,11 @@ type DocReaderConfig struct {
 	// ParseTimeoutMinutes caps one document parse. Large PDFs (hundreds of
 	// pages, scanned pages that need OCR) can take many minutes on CPU.
 	ParseTimeoutMinutes int
+	// IngestWorkers is how many documents are processed at once.
+	IngestWorkers int
+	// IngestMaxPerUser caps how many of one user's documents are processed
+	// at once, so one large upload cannot hold every worker; 0 means no cap.
+	IngestMaxPerUser int
 }
 
 type RerankerConfig struct {
@@ -215,6 +236,10 @@ type JWTConfig struct {
 type StorageConfig struct {
 	UploadDir     string
 	MaxFileSizeMB int
+	// MaxDocsPerKB caps the documents in one knowledge base; 0 means no limit.
+	MaxDocsPerKB int
+	// MaxStorageMBPerUser caps the total size of a user's files; 0 means no limit.
+	MaxStorageMBPerUser int
 	// Backend is "local" (files in UploadDir) or "minio" (any S3-compatible store).
 	Backend string
 	S3      S3StorageConfig
@@ -284,6 +309,8 @@ func Load() (*Config, error) {
 	cfg.DocReader = DocReaderConfig{
 		Addr:                getEnv("DOCREADER_ADDR", "localhost:50051"),
 		ParseTimeoutMinutes: getEnvInt("DOCREADER_TIMEOUT_MINUTES", 30),
+		IngestWorkers:       getEnvInt("INGEST_WORKERS", 2),
+		IngestMaxPerUser:    getEnvInt("INGEST_MAX_PER_USER", 1),
 	}
 
 	cfg.Reranker = RerankerConfig{
@@ -305,9 +332,11 @@ func Load() (*Config, error) {
 	}
 
 	cfg.Storage = StorageConfig{
-		UploadDir:     getEnv("UPLOAD_DIR", "./uploads"),
-		MaxFileSizeMB: getEnvInt("MAX_FILE_SIZE_MB", 50),
-		Backend:       strings.ToLower(strings.TrimSpace(getEnv("STORAGE_BACKEND", "local"))),
+		UploadDir:           getEnv("UPLOAD_DIR", "./uploads"),
+		MaxFileSizeMB:       getEnvInt("MAX_FILE_SIZE_MB", 50),
+		MaxDocsPerKB:        getEnvInt("MAX_DOCS_PER_KB", 100),
+		MaxStorageMBPerUser: getEnvInt("MAX_STORAGE_MB_PER_USER", 2048),
+		Backend:             strings.ToLower(strings.TrimSpace(getEnv("STORAGE_BACKEND", "local"))),
 		S3: S3StorageConfig{
 			Endpoint:  getEnv("MINIO_ENDPOINT", ""),
 			AccessKey: getEnv("MINIO_ACCESS_KEY", ""),

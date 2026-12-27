@@ -1,0 +1,47 @@
+{
+  "cases": [
+    {"name": "single-fact", "question": "What is the default retention period for Kafka topics in our cluster?",
+     "sources": [{"title": "Kafka.pdf", "text": "Retention. Topics keep messages for 7 days by default (retention.ms=604800000). The audit topic overrides this and keeps messages for 30 days. Compacted topics keep the latest value per key indefinitely."}],
+     "facts": ["the default retention is 7 days"]},
+    {"name": "exception-fact", "question": "Which topic keeps data longer than the default, and for how long?",
+     "sources": [{"title": "Kafka.pdf", "text": "Retention. Topics keep messages for 7 days by default (retention.ms=604800000). The audit topic overrides this and keeps messages for 30 days. Compacted topics keep the latest value per key indefinitely."}],
+     "facts": ["the audit topic", "keeps messages for 30 days"]},
+    {"name": "ignore-irrelevant-source", "question": "What happens when a Kafka broker fails?",
+     "sources": [
+       {"title": "Redis.md", "text": "Redis Sentinel promotes a replica to primary when the primary stops answering for 30 seconds."},
+       {"title": "Kafka.pdf", "text": "Broker failure. When a broker fails, the controller elects new leaders for the broker's partitions, choosing only from the in-sync replicas (ISR). Producers using acks=all lose no acknowledged writes."}],
+     "facts": ["the controller elects new partition leaders", "leaders are chosen from the in-sync replicas", "with acks=all no acknowledged writes are lost"],
+     "must_cite": [2]},
+    {"name": "unanswerable", "question": "How much does our Kafka license cost per year?",
+     "sources": [{"title": "Kafka.pdf", "text": "Retention. Topics keep messages for 7 days by default. The audit topic keeps messages for 30 days."}],
+     "unanswerable": true},
+    {"name": "two-values", "question": "What eviction policy does our Redis use, and at what memory limit?",
+     "sources": [{"title": "Redis.md", "text": "Configuration. Production Redis runs with maxmemory 4gb and the allkeys-lru eviction policy. Staging uses volatile-ttl with maxmemory 1gb."}],
+     "facts": ["production uses allkeys-lru", "the production memory limit is 4gb"]},
+    {"name": "cause-and-duration", "question": "Why did the payment outage happen and how long did it last?",
+     "sources": [{"title": "Q3 Incident Report.pdf", "text": "On September 12, card payments failed for 47 minutes because the TLS certificate of the payment gateway expired. Follow-up actions: automate certificate renewal (owner: Priya); alert 30 days before any certificate expires (owner: Marco)."}],
+     "facts": ["the payment gateway's certificate expired", "it lasted 47 minutes"]},
+    {"name": "owners", "question": "Who owns the follow-up actions from the outage?",
+     "sources": [{"title": "Q3 Incident Report.pdf", "text": "On September 12, card payments failed for 47 minutes because the TLS certificate of the payment gateway expired. Follow-up actions: automate certificate renewal (owner: Priya); alert 30 days before any certificate expires (owner: Marco)."}],
+     "facts": ["Priya owns automating certificate renewal", "Marco owns the expiry alerts"]},
+    {"name": "conflicting-sources", "question": "What is the minimum password length?",
+     "sources": [
+       {"title": "Security Policy.pdf", "text": "Security Policy v2 (effective March 2025). Passwords must be at least 14 characters long and MFA is required for all accounts."},
+       {"title": "Onboarding Guide.docx", "text": "Accounts (2022 edition). Choose a password of at least 8 characters for your laptop and email."}],
+     "facts": ["14 characters, per the security policy", "points out that the onboarding guide says 8, which conflicts or is older"]},
+    {"name": "table-lookup", "question": "What is the response time for the Silver support tier?",
+     "sources": [{"title": "Support SLA.md", "text": "| Tier | Uptime | First response |\n|---|---|---|\n| Gold | 99.95% | 15 minutes |\n| Silver | 99.9% | 1 hour |\n| Bronze | 99.5% | 4 hours |"}],
+     "facts": ["the Silver first response time is 1 hour"]},
+    {"name": "partially-answerable", "question": "What laptop do new engineers get, and who sets up their accounts?",
+     "sources": [{"title": "Onboarding Guide.docx", "text": "Equipment. New engineers receive a 14-inch MacBook Pro with 32 GB of RAM on their first day."}],
+     "facts": ["a 14-inch MacBook Pro with 32 GB RAM", "says the sources do not say who sets up accounts"]},
+    {"name": "summarize-whole", "question": "Summarize the onboarding guide.", "task": "summarize",
+     "sources": [{"title": "Onboarding Guide.docx", "text": "# Onboarding Guide\n## Day one\nPick up your laptop from IT at 9:00 and join the #new-joiners channel.\n## Week one\nPair with your buddy on a starter ticket and complete the security training by Friday.\n## Access\nRequest production access only after your buddy approves it in the access portal."}],
+     "facts": ["pick up the laptop from IT on day one", "pair with a buddy on a starter ticket", "security training by the end of week one", "production access needs the buddy's approval"]},
+    {"name": "compare-two", "question": "How do Kafka and Redis differ in durability?", "task": "compare",
+     "sources": [
+       {"title": "Kafka.pdf", "text": "Durability. Kafka persists every message to disk in an append-only log and replicates each partition to 3 brokers."},
+       {"title": "Redis.md", "text": "Persistence. Our Redis takes RDB snapshots every 15 minutes; data written since the last snapshot is lost if the server crashes. AOF is disabled."}],
+     "facts": ["Kafka writes every message to disk and replicates to 3 brokers", "Redis snapshots every 15 minutes and can lose recent writes on a crash"]}
+  ]
+}

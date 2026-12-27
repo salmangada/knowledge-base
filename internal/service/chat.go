@@ -29,8 +29,13 @@ type ChatService struct {
 	docRepo           repository.DocumentRepository
 	kbRepo            repository.KnowledgeBaseRepository
 	resumeProfileRepo repository.ResumeProfileRepository
+	summaries         repository.SummaryRepository // optional (SetSummaries)
 	config            *config.Config
 }
+
+// SetSummaries lets summaries and comparisons use the section summaries
+// written at ingest; without it they use excerpts.
+func (s *ChatService) SetSummaries(repo repository.SummaryRepository) { s.summaries = repo }
 
 func NewChatService(
 	searchSvc *SearchService,
@@ -62,8 +67,11 @@ type ChatRequest struct {
 	SessionID        string   `json:"session_id"`
 	Query            string   `json:"query"`
 	KnowledgeBaseIDs []string `json:"knowledge_base_ids"`
-	Model            string   `json:"model,omitempty"`
-	Provider         string   `json:"provider,omitempty"`
+	// DocumentIDs are documents the user selected for this question. They
+	// limit every search and are what "this document" means.
+	DocumentIDs []string `json:"document_ids,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	Provider    string   `json:"provider,omitempty"`
 }
 
 type chatPipelineContext struct {
@@ -73,6 +81,9 @@ type chatPipelineContext struct {
 	history        []llm.Message
 	rawMessages    []*models.Message // Raw messages for history reference extraction
 	rewrittenQuery string
+	plan           *QueryPlan
+	catalog        []catalogDoc // documents the planner chose from
+	taskNote       string       // what the context is, for summaries and comparisons
 	searchResults  []*vectorstore.SearchResult
 	rerankResults  []*vectorstore.SearchResult
 	finalContext   string
@@ -92,7 +103,45 @@ func (s *ChatService) AuthorizeChat(ctx context.Context, userID, sessionID strin
 	return RequireOwnedKBs(ctx, s.kbRepo, userID, kbIDs)
 }
 
-// StreamChat runs the chat pipeline. Callers must pass AuthorizeChat first.
+// AuthorizeDocuments checks the documents a user selected for a chat: each
+// must exist, belong to userID and, when knowledge bases are given, be in one
+// of them. With no knowledge bases, the documents' own are used. It returns
+// the document IDs (deduplicated, in order) and the knowledge bases to
+// search, or ErrDocNotFound.
+func (s *ChatService) AuthorizeDocuments(ctx context.Context, userID string, docIDs, kbIDs []string) ([]string, []string, error) {
+	docIDs = uniqueIDs(docIDs)
+	if len(docIDs) == 0 {
+		return nil, kbIDs, nil
+	}
+	if s.docRepo == nil {
+		return nil, nil, ErrDocNotFound
+	}
+	allowed := map[string]bool{}
+	for _, id := range kbIDs {
+		allowed[id] = true
+	}
+	var docKBs []string
+	for _, id := range docIDs {
+		doc, err := s.docRepo.GetByID(ctx, id)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				return nil, nil, ErrDocNotFound
+			}
+			return nil, nil, err
+		}
+		if doc.UserID != userID || (len(kbIDs) > 0 && !allowed[doc.KnowledgeBaseID]) {
+			return nil, nil, ErrDocNotFound
+		}
+		docKBs = append(docKBs, doc.KnowledgeBaseID)
+	}
+	if len(kbIDs) == 0 {
+		kbIDs = uniqueIDs(docKBs)
+	}
+	return docIDs, kbIDs, nil
+}
+
+// StreamChat runs the chat pipeline. Callers must pass AuthorizeChat (and,
+// with selected documents, AuthorizeDocuments) first.
 func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID string, eventBus *event.EventBus) error {
 	req.Provider, req.Model = applyPreferences(ctx, s.llmClients, req.Provider, req.Model)
 
@@ -116,45 +165,33 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 		return fmt.Errorf("load history: %w", err)
 	}
 
-	// Stage 2: Rewrite query for context resolution
-	if len(pCtx.history) > 0 && s.config.Conversation.EnableRewrite {
+	// Stage 2: Plan the answer: a lookup, a summary, a comparison or a
+	// clarifying question, and over which documents. For follow-ups this also
+	// makes the question self-contained (it replaces the rewrite call).
+	if len(pCtx.history) > 0 && (s.config.Conversation.EnableRewrite || s.config.Conversation.EnablePlanner) {
 		emitThinking(ctx, eventBus, "Understanding your question")
 	}
-	if err := s.rewriteQuery(ctx, pCtx); err != nil {
-		trace.Logf(ctx, "Query rewrite failed (using original): %v", err)
-		pCtx.rewrittenQuery = req.Query
-	}
+	pCtx.plan = s.planQuestion(ctx, pCtx)
+	pCtx.rewrittenQuery = pCtx.plan.Query
 
-	// Stage 3: Hybrid search (vector + keyword + graph)
-	if len(req.KnowledgeBaseIDs) > 0 {
-		emitThinking(ctx, eventBus, "Searching your knowledge base")
-		if err := s.search(ctx, pCtx); err != nil {
-			trace.Logf(ctx, "Search failed: %v", err)
+	switch pCtx.plan.Op {
+	case PlanClarify:
+		return s.replyDirectly(ctx, pCtx, pCtx.plan.Clarify, pCtx.plan.Followups)
+
+	case PlanSummarize, PlanCompare:
+		emitThinking(ctx, eventBus, planThinking(pCtx.plan, pCtx.catalog))
+		s.gatherDocuments(ctx, pCtx, pCtx.plan)
+		if len(pCtx.rerankResults) == 0 {
+			// None of the documents could be read: search instead of
+			// answering without context.
+			trace.Logf(ctx, "No document context gathered; falling back to lookup")
+			pCtx.taskNote = ""
+			s.runLookup(ctx, pCtx)
 		}
+
+	default:
+		s.runLookup(ctx, pCtx)
 	}
-
-	// Stage 3.5: Add history references for continuity
-	s.addHistoryReferences(ctx, pCtx)
-
-	// Stage 4: Rerank results
-	if len(pCtx.searchResults) > 0 && s.config.Conversation.EnableRerank {
-		emitThinking(ctx, eventBus, fmt.Sprintf("Ranking %d passages", len(pCtx.searchResults)))
-		if err := s.rerank(ctx, pCtx); err != nil {
-			trace.Logf(ctx, "Rerank failed (using original order): %v", err)
-			pCtx.rerankResults = pCtx.searchResults
-		}
-	} else {
-		pCtx.rerankResults = pCtx.searchResults
-	}
-
-	// Stage 4.5: Merge & Expand short chunks with neighbors
-	s.mergeAndExpandChunks(ctx, pCtx)
-
-	// Stage 5: Filter top-K
-	s.filterTopK(pCtx)
-
-	// Stage 5.5: Send short documents whole instead of as fragments
-	s.expandSmallDocuments(ctx, pCtx)
 
 	// Emit references (with document titles so the UI can label sources)
 	s.buildReferences(ctx, pCtx)
@@ -183,6 +220,44 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	}
 
 	return nil
+}
+
+// runLookup is the search path: hybrid search over the plan's scope, earlier
+// answers' sources, rerank, neighbour expansion, top-K and whole small
+// documents.
+func (s *ChatService) runLookup(ctx context.Context, pCtx *chatPipelineContext) {
+	eventBus := pCtx.eventBus
+
+	// Stage 3: Hybrid search (vector + keyword + graph)
+	if len(pCtx.request.KnowledgeBaseIDs) > 0 {
+		emitThinking(ctx, eventBus, "Searching your knowledge base")
+		if err := s.search(ctx, pCtx); err != nil {
+			trace.Logf(ctx, "Search failed: %v", err)
+		}
+	}
+
+	// Stage 3.5: Add history references for continuity
+	s.addHistoryReferences(ctx, pCtx)
+
+	// Stage 4: Rerank results
+	if len(pCtx.searchResults) > 0 && s.config.Conversation.EnableRerank {
+		emitThinking(ctx, eventBus, fmt.Sprintf("Ranking %d passages", len(pCtx.searchResults)))
+		if err := s.rerank(ctx, pCtx); err != nil {
+			trace.Logf(ctx, "Rerank failed (using original order): %v", err)
+			pCtx.rerankResults = pCtx.searchResults
+		}
+	} else {
+		pCtx.rerankResults = pCtx.searchResults
+	}
+
+	// Stage 4.5: Merge & Expand short chunks with neighbors
+	s.mergeAndExpandChunks(ctx, pCtx)
+
+	// Stage 5: Filter top-K
+	s.filterTopK(pCtx)
+
+	// Stage 5.5: Send short documents whole instead of as fragments
+	s.expandSmallDocuments(ctx, pCtx)
 }
 
 func (s *ChatService) loadHistory(ctx context.Context, pCtx *chatPipelineContext) error {
@@ -256,7 +331,11 @@ func (s *ChatService) search(ctx context.Context, pCtx *chatPipelineContext) err
 	query := pCtx.rewrittenQuery
 	topK := s.config.Conversation.EmbeddingTopK
 
-	results, err := s.searchSvc.HybridSearch(ctx, query, pCtx.request.KnowledgeBaseIDs, topK)
+	var scope []string
+	if pCtx.plan != nil {
+		scope = pCtx.plan.DocumentIDs
+	}
+	results, err := s.searchSvc.HybridSearchInDocs(ctx, query, pCtx.request.KnowledgeBaseIDs, scope, topK)
 	if err != nil {
 		return err
 	}
@@ -285,76 +364,56 @@ func (s *ChatService) mergeAndExpandChunks(ctx context.Context, pCtx *chatPipeli
 	}
 
 	const (
-		minLen = 350 // Minimum content length in chars
-		maxLen = 850 // Maximum merged content length
+		minLen         = 350 // Minimum content length in chars
+		maxLen         = 850 // Maximum merged content length
+		neighborRadius = 2   // chunks read on each side of a short chunk
 	)
 
-	// Step 1: Expand short chunks by walking prev/next chunk links.
+	// Step 1: Expand short chunks with the chunks around them. One query loads
+	// the window of every short hit; walking prev/next links instead cost a
+	// round trip per neighbour, one after another.
+	var short []*vectorstore.SearchResult
+	var shortIDs []string
 	for _, result := range pCtx.rerankResults {
 		if len(result.Content) >= minLen || result.DocumentID == "" || result.ChunkID == "" {
 			continue
 		}
-
-		base, err := s.chunkRepo.GetByID(ctx, result.ChunkID)
+		short = append(short, result)
+		shortIDs = append(shortIDs, result.ChunkID)
+	}
+	if len(short) > 0 {
+		window, err := s.chunkRepo.ListWindows(ctx, shortIDs, neighborRadius)
 		if err != nil {
-			continue
+			trace.Logf(ctx, "Loading neighbours of %d short chunks failed: %v", len(short), err)
 		}
-
-		var prevIDs []string
-		cursor := base.PrevChunkID
-		for i := 0; i < 2 && cursor != ""; i++ {
-			prevIDs = append(prevIDs, cursor)
-			prev, err := s.chunkRepo.GetByID(ctx, cursor)
-			if err != nil {
-				break
-			}
-			cursor = prev.PrevChunkID
-		}
-
-		var ids []string
-		for i := len(prevIDs) - 1; i >= 0; i-- {
-			ids = append(ids, prevIDs[i])
-		}
-		ids = append(ids, base.ID)
-
-		cursor = base.NextChunkID
-		for i := 0; i < 2 && cursor != ""; i++ {
-			ids = append(ids, cursor)
-			next, err := s.chunkRepo.GetByID(ctx, cursor)
-			if err != nil {
-				break
-			}
-			cursor = next.NextChunkID
-		}
-
-		if len(ids) <= 1 {
-			continue
-		}
-		chunks, err := s.chunkRepo.ListByIDs(ctx, ids)
-		if err != nil {
-			continue
-		}
-		byID := make(map[string]*models.Chunk, len(chunks))
-		for _, c := range chunks {
+		byID := make(map[string]*models.Chunk, len(window))
+		byDoc := make(map[string][]*models.Chunk)
+		for _, c := range window {
 			byID[c.ID] = c
+			byDoc[c.DocumentID] = append(byDoc[c.DocumentID], c) // in chunk_index order
 		}
 
-		var merged string
-		for _, id := range ids {
-			c, ok := byID[id]
-			if !ok || c.Content == "" {
+		for _, result := range short {
+			base, ok := byID[result.ChunkID]
+			if !ok {
 				continue
 			}
-			merged = concatNoOverlap(merged, c.Content)
-			if len(merged) > maxLen {
-				merged = merged[:maxLen]
-				break
+			var merged string
+			for _, c := range byDoc[base.DocumentID] {
+				if c.ChunkIndex < base.ChunkIndex-neighborRadius || c.ChunkIndex > base.ChunkIndex+neighborRadius || c.Content == "" {
+					continue
+				}
+				merged = concatNoOverlap(merged, c.Content)
+				if len(merged) > maxLen {
+					merged = merged[:maxLen]
+					break
+				}
 			}
-		}
 
-		if merged != "" && len(merged) > len(result.Content) {
-			trace.Logf(ctx, "Expanded chunk %s: %d -> %d chars", result.ChunkID, len(result.Content), len(merged))
-			result.Content = merged
+			if merged != "" && len(merged) > len(result.Content) {
+				trace.Logf(ctx, "Expanded chunk %s: %d -> %d chars", result.ChunkID, len(result.Content), len(merged))
+				result.Content = merged
+			}
 		}
 	}
 
@@ -421,6 +480,34 @@ func (s *ChatService) filterTopK(pCtx *chatPipelineContext) {
 	if len(pCtx.rerankResults) > topK {
 		pCtx.rerankResults = pCtx.rerankResults[:topK]
 	}
+	pCtx.rerankResults = withinBudget(pCtx.rerankResults, s.config.Conversation.ContextBudgetChars)
+}
+
+// withinBudget keeps the best results, in order, while their text fits in
+// budget characters. The first result is always kept; budget <= 0 keeps all.
+func withinBudget(results []*vectorstore.SearchResult, budget int) []*vectorstore.SearchResult {
+	if budget <= 0 {
+		return results
+	}
+	used := 0
+	for i, r := range results {
+		used += len(r.Content)
+		if i > 0 && used > budget {
+			return results[:i]
+		}
+	}
+	return results
+}
+
+// defaultAnswerTemperature applies when answer_temperature is not set.
+const defaultAnswerTemperature = 0.2
+
+// answerTemperature is the configured temperature of the chat answer.
+func (s *ChatService) answerTemperature() float64 {
+	if t := s.config.Conversation.AnswerTemperature; t > 0 {
+		return t
+	}
+	return defaultAnswerTemperature
 }
 
 func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
@@ -448,7 +535,7 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 		template = strings.Replace(template, "{{.Profile}}", profileSummary, 1)
 		template = strings.Replace(template, "{{.Context}}", contextBuilder.String(), 1)
 		template = strings.Replace(template, "{{.Question}}", pCtx.rewrittenQuery, 1)
-		pCtx.finalContext = template
+		pCtx.finalContext = withTaskNote(pCtx.taskNote, template)
 		return
 	}
 
@@ -456,7 +543,15 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 	template = strings.Replace(template, "{{.Context}}", contextBuilder.String(), 1)
 	template = strings.Replace(template, "{{.Question}}", pCtx.rewrittenQuery, 1)
 
-	pCtx.finalContext = template
+	pCtx.finalContext = withTaskNote(pCtx.taskNote, template)
+}
+
+// withTaskNote puts a summary's or comparison's task note before the context.
+func withTaskNote(note, prompt string) string {
+	if note == "" {
+		return prompt
+	}
+	return note + "\n\n" + prompt
 }
 
 // buildResumeProfileSummary renders the saved profile of every resume among
@@ -526,7 +621,7 @@ func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineCont
 
 	opts := llm.Options{
 		Model:       pCtx.request.Model,
-		Temperature: 0.7,
+		Temperature: s.answerTemperature(),
 		MaxTokens:   4096,
 	}
 

@@ -1,21 +1,32 @@
 package handler
 
 import (
+	"context"
+	"errors"
+
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
+	"github.com/salman/knowledge-base/internal/service"
 )
 
 type KnowledgeBaseHandler struct {
 	kbRepo      repository.KnowledgeBaseRepository
 	profileRepo repository.ResumeProfileRepository
+	deleter     kbDeleter
 }
 
-func NewKnowledgeBaseHandler(kbRepo repository.KnowledgeBaseRepository, profileRepo repository.ResumeProfileRepository) *KnowledgeBaseHandler {
-	return &KnowledgeBaseHandler{kbRepo: kbRepo, profileRepo: profileRepo}
+// kbDeleter deletes a knowledge base together with its documents and their
+// data (DocumentService.DeleteKnowledgeBase).
+type kbDeleter interface {
+	DeleteKnowledgeBase(ctx context.Context, userID, kbID string) error
+}
+
+func NewKnowledgeBaseHandler(kbRepo repository.KnowledgeBaseRepository, profileRepo repository.ResumeProfileRepository, deleter kbDeleter) *KnowledgeBaseHandler {
+	return &KnowledgeBaseHandler{kbRepo: kbRepo, profileRepo: profileRepo, deleter: deleter}
 }
 
 type createKBRequest struct {
@@ -124,7 +135,11 @@ func (h *KnowledgeBaseHandler) Delete(c *gin.Context) {
 	if h.ownedKB(c, id) == nil {
 		return
 	}
-	if err := h.kbRepo.Delete(c.Request.Context(), id); err != nil {
+	if err := h.deleter.DeleteKnowledgeBase(c.Request.Context(), c.GetString("userID"), id); err != nil {
+		if errors.Is(err, service.ErrKBNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "knowledge base not found"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete knowledge base"})
 		return
 	}

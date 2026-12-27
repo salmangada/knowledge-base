@@ -59,12 +59,30 @@ type tracedClient struct{ inner Client }
 
 func (t *tracedClient) Provider() Provider { return t.inner.Provider() }
 
+// callCounterKey carries the counter of WithCallCounter.
+type callCounterKey struct{}
+
+// WithCallCounter returns a context whose model calls are counted: every
+// Chat and ChatStream on a client from ResolveContext adds one.
+func WithCallCounter(ctx context.Context) (context.Context, *atomic.Int64) {
+	n := new(atomic.Int64)
+	return context.WithValue(ctx, callCounterKey{}, n), n
+}
+
+func countCall(ctx context.Context) {
+	if n, ok := ctx.Value(callCounterKey{}).(*atomic.Int64); ok {
+		n.Add(1)
+	}
+}
+
 func (t *tracedClient) Chat(ctx context.Context, messages []Message, opts Options) (string, error) {
+	countCall(ctx)
 	t.logPrompt(ctx, "chat", messages, opts)
 	return t.inner.Chat(ctx, messages, opts)
 }
 
 func (t *tracedClient) ChatStream(ctx context.Context, messages []Message, opts Options) (<-chan StreamChunk, error) {
+	countCall(ctx)
 	t.logPrompt(ctx, "stream", messages, opts)
 	return t.inner.ChatStream(ctx, messages, opts)
 }

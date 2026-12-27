@@ -40,8 +40,28 @@ const (
 // Document queries
 const (
 	DocInsert = `
-		INSERT INTO documents (id, knowledge_base_id, user_id, title, file_name, file_type, file_size, file_path, status, error_message, chunk_count, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
+		INSERT INTO documents (id, knowledge_base_id, user_id, title, file_name, file_type, file_size, file_path, status, error_message, chunk_count, content_hash, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`
+
+	// DocLockUserUploads serializes one user's uploads until the transaction
+	// ends, so the limit and duplicate checks cannot race each other.
+	DocLockUserUploads = `
+		SELECT pg_advisory_xact_lock(hashtext('doc-upload:' || $1))`
+
+	DocSelectByKBAndHash = `
+		SELECT * FROM documents WHERE knowledge_base_id = $1 AND content_hash = $2 AND deleted_at IS NULL LIMIT 1`
+
+	DocSumSizeByUser = `
+		SELECT COALESCE(SUM(file_size), 0) FROM documents WHERE user_id = $1 AND deleted_at IS NULL`
+
+	// DocSelectReadyCopy finds a ready document of the user with the same
+	// file contents, other than the document being processed.
+	DocSelectReadyCopy = `
+		SELECT * FROM documents
+		WHERE user_id = $1 AND content_hash = $2 AND content_hash <> '' AND id <> $3
+			AND status = 'ready' AND deleted_at IS NULL
+		ORDER BY updated_at DESC
+		LIMIT 1`
 
 	DocSelectByID = `
 		SELECT * FROM documents WHERE id = $1 AND deleted_at IS NULL`
@@ -61,24 +81,123 @@ const (
 	DocSelectByUserAndStatus = `
 		SELECT * FROM documents WHERE user_id = $1 AND status = $2 AND ($3::text = '' OR knowledge_base_id = $3) AND deleted_at IS NULL ORDER BY created_at ASC`
 
-	// DocSetStatusIf is a single atomic compare-and-set on the status.
+	// DocSetStatusIf is a single atomic compare-and-set on the status. It also
+	// resets the ingest state, so the document is processed from the start.
 	DocSetStatusIf = `
-		UPDATE documents SET status = $1, error_message = '', updated_at = $2 WHERE id = $3 AND status = ANY($4) AND deleted_at IS NULL`
+		UPDATE documents SET status = $1, error_message = '', stage = '', attempts = 0,
+			next_attempt_at = NULL, locked_until = NULL, lease_token = '', llm_calls = 0, updated_at = $2
+		WHERE id = $3 AND status = ANY($4) AND deleted_at IS NULL`
 
-	DocMarkInterrupted = `
-		UPDATE documents SET status = 'failed', error_message = $1, updated_at = $2 WHERE status IN ('pending', 'processing') AND deleted_at IS NULL`
+	// DocClaimNext takes the oldest document that is pending and due, or
+	// processing with an expired lease (its worker died), and leases it to
+	// the caller. SKIP LOCKED lets several workers claim at once without
+	// waiting on each other. $3 > 0 skips users who already have that many
+	// documents processing, so one user's large upload cannot hold every
+	// worker.
+	DocClaimNext = `
+		UPDATE documents SET status = 'processing', lease_token = $1,
+			locked_until = now() + make_interval(secs => $2::double precision),
+			attempts = attempts + 1, updated_at = now()
+		WHERE id = (
+			SELECT id FROM documents
+			WHERE deleted_at IS NULL
+				AND ((status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= now()))
+					OR (status = 'processing' AND (locked_until IS NULL OR locked_until < now())))
+				AND ($3 <= 0 OR user_id NOT IN (
+					SELECT user_id FROM documents
+					WHERE status = 'processing' AND deleted_at IS NULL AND locked_until >= now()
+					GROUP BY user_id HAVING COUNT(*) >= $3))
+			ORDER BY created_at
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1)
+		RETURNING *`
+
+	// leaseHeld is the condition every write by a worker must meet: it still
+	// holds the lease ($1 = id, $2 = lease token) and the document exists.
+	leaseHeld = `id = $1 AND lease_token = $2 AND status = 'processing' AND deleted_at IS NULL`
+
+	DocRenewLease = `
+		UPDATE documents SET locked_until = now() + make_interval(secs => $3::double precision)
+		WHERE ` + leaseHeld
+
+	DocSetStage = `
+		UPDATE documents SET stage = $3, updated_at = now() WHERE ` + leaseHeld
+
+	// DocCompleteIngest marks the document ready and counts it in its
+	// knowledge base in one statement, so the count cannot drift.
+	DocCompleteIngest = `
+		WITH done AS (
+			UPDATE documents SET status = 'ready', error_message = '', chunk_count = $3,
+				locked_until = NULL, lease_token = '', next_attempt_at = NULL, updated_at = now()
+			WHERE ` + leaseHeld + `
+			RETURNING knowledge_base_id
+		), counted AS (
+			UPDATE knowledge_bases SET doc_count = doc_count + 1, updated_at = now()
+			WHERE id IN (SELECT knowledge_base_id FROM done) AND deleted_at IS NULL
+			RETURNING id
+		)
+		SELECT COUNT(*) FROM done`
+
+	DocRetryIngest = `
+		UPDATE documents SET status = 'pending', error_message = $3,
+			next_attempt_at = now() + make_interval(secs => $4::double precision),
+			locked_until = NULL, lease_token = '', updated_at = now()
+		WHERE ` + leaseHeld
+
+	DocFailIngest = `
+		UPDATE documents SET status = 'failed', error_message = $3,
+			locked_until = NULL, lease_token = '', next_attempt_at = NULL, updated_at = now()
+		WHERE ` + leaseHeld
+
+	// DocReleaseIngest hands a document back on shutdown; the interrupted
+	// attempt does not count.
+	DocReleaseIngest = `
+		UPDATE documents SET status = 'pending', attempts = GREATEST(attempts - 1, 0),
+			next_attempt_at = NULL, locked_until = NULL, lease_token = '', updated_at = now()
+		WHERE ` + leaseHeld
+
+	DocCountQueued = `
+		SELECT COUNT(*) FROM documents WHERE deleted_at IS NULL AND status IN ('pending', 'processing')`
+
+	// DocAddLLMCalls adds model calls to a document's count.
+	DocAddLLMCalls = `
+		UPDATE documents SET llm_calls = llm_calls + $2 WHERE id = $1`
 
 	DocSoftDelete = `
 		UPDATE documents SET deleted_at = $1 WHERE id = $2`
+
+	// DocSelectAllByKB lists every document of a knowledge base, in any status.
+	DocSelectAllByKB = `
+		SELECT * FROM documents WHERE knowledge_base_id = $1 AND deleted_at IS NULL ORDER BY created_at`
+
+	// DocSelectInDeletedKBs finds documents whose knowledge base was deleted
+	// but which still have data: not yet deleted themselves, or deleted with
+	// chunks left behind (a delete that stopped halfway).
+	DocSelectInDeletedKBs = `
+		SELECT d.* FROM documents d
+		JOIN knowledge_bases k ON k.id = d.knowledge_base_id
+		WHERE k.deleted_at IS NOT NULL
+			AND (d.deleted_at IS NULL OR EXISTS (SELECT 1 FROM chunks c WHERE c.document_id = d.id))
+		ORDER BY d.created_at
+		LIMIT $1`
 )
 
 // Chunk queries
-const chunkSelectColumns = "id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, prev_chunk_id, next_chunk_id, created_at"
+const chunkSelectColumns = "id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, prev_chunk_id, next_chunk_id, embedded, created_at"
+
+// chunkSelectColumnsC is chunkSelectColumns qualified with the alias "c", for
+// queries that join documents.
+const chunkSelectColumnsC = "c.id, c.document_id, c.knowledge_base_id, c.content, c.chunk_index, c.token_count, c.metadata, c.prev_chunk_id, c.next_chunk_id, c.embedded, c.created_at"
+
+// searchableDocJoin limits chunks to documents that finished processing and
+// were not deleted, so search never shows half-indexed or deleted documents.
+const searchableDocJoin = `
+		JOIN documents d ON d.id = c.document_id AND d.status = 'ready' AND d.deleted_at IS NULL`
 
 const (
 	ChunkInsert = `
-		INSERT INTO chunks (id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, prev_chunk_id, next_chunk_id, created_at)
-		VALUES (:id, :document_id, :knowledge_base_id, :content, :chunk_index, :token_count, :metadata, :prev_chunk_id, :next_chunk_id, :created_at)`
+		INSERT INTO chunks (id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, prev_chunk_id, next_chunk_id, embedded, created_at)
+		VALUES (:id, :document_id, :knowledge_base_id, :content, :chunk_index, :token_count, :metadata, :prev_chunk_id, :next_chunk_id, :embedded, :created_at)`
 
 	ChunkSelectByID = `
 		SELECT ` + chunkSelectColumns + ` FROM chunks WHERE id = $1`
@@ -89,20 +208,73 @@ const (
 	ChunkSelectByIDs = `
 		SELECT ` + chunkSelectColumns + ` FROM chunks WHERE id IN (?)`
 
+	ChunkSelectSearchableByIDs = `
+		SELECT ` + chunkSelectColumnsC + ` FROM chunks c` + searchableDocJoin + `
+		WHERE c.id IN (?)`
+
+	ChunkSelectUnembedded = `
+		SELECT ` + chunkSelectColumns + ` FROM chunks
+		WHERE document_id = $1 AND NOT embedded
+		ORDER BY chunk_index ASC
+		LIMIT $2`
+
+	ChunkMarkEmbedded = `
+		UPDATE chunks SET embedded = true WHERE id = ANY($1)`
+
+	// ChunkUpdateMetadata sets each chunk's metadata from two parallel arrays.
+	ChunkUpdateMetadata = `
+		UPDATE chunks c SET metadata = v.metadata::jsonb
+		FROM unnest($1::text[], $2::text[]) AS v(id, metadata)
+		WHERE c.id = v.id`
+
 	ChunkDeleteByDocID = `
 		DELETE FROM chunks WHERE document_id = $1`
 
-	ChunkSelectNeighbors = `
-		SELECT ` + chunkSelectColumns + ` FROM chunks WHERE document_id = $1
-		AND chunk_index BETWEEN $2 AND $3
-		ORDER BY chunk_index ASC`
+	// ChunkSelectWindows returns, for every chunk ID in $1, the chunks of the
+	// same document whose chunk_index is within $2 of it. Overlapping windows
+	// return each chunk once (IN de-duplicates). Positions come from the hit
+	// rows themselves, so the caller needs no chunk_index of its own. The
+	// BETWEEN self-join is a range scan on idx_chunks_doc_chunk_index; a
+	// generate_series form made the planner scan the whole table.
+	ChunkSelectWindows = `
+		SELECT ` + chunkSelectColumnsC + ` FROM chunks c
+		WHERE c.id IN (
+			SELECT n.id FROM chunks h
+			JOIN chunks n ON n.document_id = h.document_id
+				AND n.chunk_index BETWEEN h.chunk_index - $2 AND h.chunk_index + $2
+			WHERE h.id = ANY($1))
+		ORDER BY c.document_id, c.chunk_index`
 
+	// ChunkUnknownTerms keeps the words of $1 that no searchable chunk of the
+	// knowledge bases $2 contains (after stemming); stop words are dropped.
+	ChunkUnknownTerms = `
+		SELECT t FROM unnest($1::text[]) AS t
+		WHERE numnode(plainto_tsquery('english', t)) > 0
+			AND NOT EXISTS (
+				SELECT 1 FROM chunks c` + searchableDocJoin + `
+				WHERE c.knowledge_base_id = ANY($2)
+					AND c.search_vector @@ plainto_tsquery('english', t))`
+
+	// ChunkFullTextSearch matches chunks containing ANY of the query's words
+	// (websearch_to_tsquery alone requires all of them, so "what is X used
+	// for" missed chunks without "use"); ts_rank puts chunks matching more
+	// words first. A query with a negation ("-word") keeps the AND form,
+	// since OR-ing a negation matches almost everything. $5 adds compound
+	// spellings of adjacent words ("big table" -> bigtable), as a to_tsquery
+	// OR list built by keywordCompounds.
 	ChunkFullTextSearch = `
-		SELECT id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, created_at,
-			ts_rank(search_vector, websearch_to_tsquery('english', $1)) AS rank
-		FROM chunks
-		WHERE search_vector @@ websearch_to_tsquery('english', $1)
-			AND knowledge_base_id = ANY($2)
+		WITH q AS (
+			SELECT CASE WHEN strpos(w::text, '!') > 0 THEN w
+			            ELSE replace(w::text, ' & ', ' | ')::tsquery END
+			       || to_tsquery('english', $5) AS tsq
+			FROM websearch_to_tsquery('english', $1) AS w
+		)
+		SELECT c.id, c.document_id, c.knowledge_base_id, c.content, c.chunk_index, c.token_count, c.metadata, c.created_at,
+			ts_rank(c.search_vector, q.tsq) AS rank
+		FROM q, chunks c` + searchableDocJoin + `
+		WHERE c.search_vector @@ q.tsq
+			AND c.knowledge_base_id = ANY($2)
+			AND (cardinality($4::text[]) = 0 OR c.document_id = ANY($4))
 		ORDER BY rank DESC
 		LIMIT $3`
 )

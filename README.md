@@ -71,10 +71,12 @@ make build            # build the binary
 make dev-infra        # start dev infra (rebuilds DocReader)
 make dev-infra-down   # stop dev infra
 make dev-infra-gpu    # dev infra + MinerU GPU profile
+make dev-infra-reranker  # optional cross-encoder reranker (off by default; the eval uses it when it runs)
 make docker-up        # start the full production stack
 make docker-down      # stop the full stack
 make frontend-dev     # start the Vite dev server
 make frontend-build   # type-check and build the frontend
+make check            # run what CI runs: Go, DocReader and frontend checks
 make test             # run Go tests
 make lint             # run golangci-lint
 make proto-gen        # regenerate protobuf stubs
@@ -86,7 +88,7 @@ make setup            # first-time setup
 ```bash
 docker compose -f docker-compose.dev.yml logs docreader   # parsing issues
 docker compose -f docker-compose.dev.yml logs qdrant      # vector issues
-docker compose -f docker-compose.dev.yml logs reranker    # first start downloads the model (can take a minute)
+docker compose -f docker-compose.dev.yml logs reranker    # only with make dev-infra-reranker; first start downloads the model
 curl http://localhost:11434/api/tags                       # Ollama models
 ```
 
@@ -131,14 +133,26 @@ Contributions are welcome. If you're new here, start with an issue labelled
 
 5. **Check your change** before pushing:
    ```bash
-   make test                              # Go tests
-   make lint                              # golangci-lint
-   make frontend-build                    # only if you changed frontend/
-   cd docreader && python -m pytest       # only if you changed docreader/
+   make check                             # what CI runs: gofmt, build, vet, Go tests,
+                                          # DocReader tests, frontend type check and tests
    ```
+   `make check` needs the generated proto code (`make proto-gen`), Python with
+   `docreader/requirements-dev.txt` (or `make check PYTHON=path/to/python`) and
+   `npm install` in `frontend/`. The Postgres, Qdrant and MinIO tests skip
+   unless `TEST_DATABASE_URL`, `TEST_QDRANT_ADDR` and `TEST_MINIO_*` are set.
+   CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same
+   checks on every pull request and must pass before merging: Go build, vet,
+   gofmt and tests (with Postgres, Qdrant and MinIO, so the integration
+   tests run too), the DocReader tests, and the frontend type check and tests.
+
+   The generated Go code in `proto/docreader/` is not committed. Run
+   `make proto-gen` after cloning and whenever the `.proto` changes; it needs
+   `protoc` 3.21.12 with `protoc-gen-go` v1.36.4 and `protoc-gen-go-grpc`
+   v1.5.1, the versions CI uses.
+
    If you change `proto/docreader.proto`:
    - copy it to `docreader/proto/docreader.proto`; the two files must stay
-     identical;
+     identical (CI checks this);
    - run `make proto-gen`;
    - rebuild DocReader with `make dev-infra`.
 

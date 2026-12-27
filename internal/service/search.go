@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/salman/knowledge-base/internal/config"
+	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
@@ -49,11 +50,18 @@ type SearchRequest struct {
 }
 
 func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]*vectorstore.SearchResult, error) {
+	return s.HybridSearchInDocs(ctx, query, kbIDs, nil, topK)
+}
+
+// HybridSearchInDocs is HybridSearch limited to the documents in docIDs; an
+// empty docIDs searches the whole knowledge bases. Every source (vector,
+// keyword, graph and query expansion) applies the same scope.
+func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]*vectorstore.SearchResult, error) {
 	if topK <= 0 {
 		topK = s.config.Conversation.EmbeddingTopK
 	}
 
-	trace.Logf(ctx, "HybridSearch: query=%q, kbIDs=%v, topK=%d", query, kbIDs, topK)
+	trace.Logf(ctx, "HybridSearch: query=%q, kbIDs=%v, docIDs=%v, topK=%d", query, kbIDs, docIDs, topK)
 
 	// Step 1: Embed the query
 	queryVector, err := s.embedding.Embed(ctx, query)
@@ -63,6 +71,7 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 
 	var vectorResults []*vectorstore.SearchResult
 	var keywordResults []*vectorstore.SearchResult
+	var fuzzyResults []*vectorstore.SearchResult
 	var graphResults []*vectorstore.SearchResult
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -71,8 +80,10 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	threshold := s.config.Conversation.VectorThreshold
 	trace.Logf(ctx, "HybridSearch: dimension=%d, threshold=%f", dimension, threshold)
 
-	// Step 1.5: Resolve candidate document IDs (for resume-type KBs)
-	candidateDocIDs := s.resolveCandidateDocIDs(ctx, query, kbIDs)
+	// Step 1.5: Resolve candidate document IDs (for resume-type KBs). They
+	// narrow only the vector search, as before; the caller's docIDs scope
+	// applies to every source.
+	candidateDocIDs := scopeDocIDs(s.resolveCandidateDocIDs(ctx, query, kbIDs), docIDs)
 	if len(candidateDocIDs) > 0 {
 		trace.Logf(ctx, "HybridSearch: resolved candidate doc IDs: %v", candidateDocIDs)
 	}
@@ -105,10 +116,15 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			keywordResults = s.keywordSearch(ctx, query, kbIDs, topK)
+			keywordResults = s.keywordSearch(ctx, query, kbIDs, docIDs, topK)
 			if len(keywordResults) > 0 {
 				trace.Logf(ctx, "Keyword search returned %d results", len(keywordResults))
 			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fuzzyResults = s.fuzzySearch(ctx, query, kbIDs, docIDs, topK)
 		}()
 	}
 
@@ -117,7 +133,7 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			graphResults = s.searchGraph(ctx, query, kbIDs)
+			graphResults = inDocs(s.searchGraph(ctx, query, kbIDs), docIDs)
 		}()
 	}
 
@@ -126,15 +142,20 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	// Step 5: Query expansion if vector recall is low
 	if s.config.Conversation.EnableQueryExpansion && QueryExpansionAllowed(ctx) && len(vectorResults) < max(1, topK/2) {
 		trace.Logf(ctx, "Low recall (%d < %d), expanding query", len(vectorResults), topK/2)
-		expansionResults := s.expandAndSearch(ctx, query, kbIDs, topK, dimension, threshold)
+		expansionResults := s.expandAndSearch(ctx, query, kbIDs, docIDs, topK, dimension, threshold)
 		if len(expansionResults) > 0 {
 			trace.Logf(ctx, "Query expansion added %d results", len(expansionResults))
 			vectorResults = append(vectorResults, expansionResults...)
 		}
 	}
 
-	// Step 6: Reciprocal Rank Fusion across vector, keyword, and graph sources.
-	allResults := fuseRRF(vectorResults, keywordResults, graphResults)
+	// Step 6: Reciprocal Rank Fusion across vector, keyword, fuzzy and graph
+	// sources.
+	allResults := fuseRRF(vectorResults, keywordResults, fuzzyResults, graphResults)
+
+	// Step 7: Vector hits carry only IDs; fetch their text from Postgres. This
+	// runs before the topK cut so dropped hits do not leave the list short.
+	allResults = s.hydrateResults(ctx, allResults)
 
 	// Limit to topK
 	if len(allResults) > topK {
@@ -142,6 +163,102 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 	}
 
 	return allResults, nil
+}
+
+// scopeDocIDs combines the resume candidates found from the query with the
+// caller's document scope. With a scope, candidates outside it are dropped;
+// if none remain, the scope itself is used, so a scoped search never widens.
+func scopeDocIDs(candidates, scope []string) []string {
+	if len(scope) == 0 {
+		return candidates
+	}
+	in := make(map[string]bool, len(scope))
+	for _, id := range scope {
+		in[id] = true
+	}
+	var both []string
+	for _, id := range candidates {
+		if in[id] {
+			both = append(both, id)
+		}
+	}
+	if len(both) > 0 {
+		return both
+	}
+	return scope
+}
+
+// inDocs keeps the results of the given documents; an empty docIDs keeps all.
+func inDocs(results []*vectorstore.SearchResult, docIDs []string) []*vectorstore.SearchResult {
+	if len(docIDs) == 0 {
+		return results
+	}
+	in := make(map[string]bool, len(docIDs))
+	for _, id := range docIDs {
+		in[id] = true
+	}
+	kept := results[:0]
+	for _, r := range results {
+		if in[r.DocumentID] {
+			kept = append(kept, r)
+		}
+	}
+	return kept
+}
+
+// hydrateResults fills the text and metadata of vector hits from Postgres,
+// the only place chunk text is stored, with one query for all of them. A hit
+// whose chunk is gone, or whose document is not ready (still processing,
+// failed or deleted), is dropped. Keyword hits already carry their text, and
+// graph hits have no chunk ID; both pass through unchanged.
+func (s *SearchService) hydrateResults(ctx context.Context, results []*vectorstore.SearchResult) []*vectorstore.SearchResult {
+	if s.chunkRepo == nil {
+		return results
+	}
+	var ids []string
+	for _, r := range results {
+		if needsHydration(r) {
+			ids = append(ids, r.ChunkID)
+		}
+	}
+	if len(ids) == 0 {
+		return results
+	}
+
+	chunks, err := s.chunkRepo.ListSearchableByIDs(ctx, ids)
+	if err != nil {
+		// Without the text these hits are useless to the caller; keep the rest.
+		trace.Logf(ctx, "Loading chunk text for %d vector hits failed: %v", len(ids), err)
+		chunks = nil
+	}
+	byID := make(map[string]*models.Chunk, len(chunks))
+	for _, c := range chunks {
+		byID[c.ID] = c
+	}
+
+	kept := results[:0]
+	dropped := 0
+	for _, r := range results {
+		if needsHydration(r) {
+			c, ok := byID[r.ChunkID]
+			if !ok {
+				dropped++
+				continue
+			}
+			r.Content = c.Content
+			r.Metadata = c.Metadata
+		}
+		kept = append(kept, r)
+	}
+	if dropped > 0 {
+		trace.Logf(ctx, "Dropped %d vector hits whose chunk is gone or not ready", dropped)
+	}
+	return kept
+}
+
+// needsHydration reports whether r is a vector hit still waiting for its text.
+func needsHydration(r *vectorstore.SearchResult) bool {
+	return r.ChunkID != "" && r.Content == ""
 }
 
 // fuseRRF combines multiple ranked result lists with Reciprocal Rank Fusion.
@@ -191,8 +308,8 @@ func fuseRRF(sources ...[]*vectorstore.SearchResult) []*vectorstore.SearchResult
 }
 
 // keywordSearch performs PostgreSQL full-text search and converts results to SearchResult
-func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs []string, topK int) []*vectorstore.SearchResult {
-	ftResults, err := s.chunkRepo.FullTextSearch(ctx, query, kbIDs, topK)
+func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) []*vectorstore.SearchResult {
+	ftResults, err := s.chunkRepo.FullTextSearch(ctx, query, kbIDs, docIDs, topK)
 	if err != nil {
 		trace.Logf(ctx, "Keyword search error: %v", err)
 		return nil
@@ -215,6 +332,36 @@ func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs [
 			ChunkID:         r.ID,
 			ChunkIndex:      r.ChunkIndex,
 			MatchType:       "keyword",
+		})
+	}
+	return results
+}
+
+// fuzzySearch matches query words that no chunk contains (typos, partial
+// words) by trigram similarity. It is its own list in the fusion, so these
+// matches add to the keyword list instead of competing with its ranks.
+func (s *SearchService) fuzzySearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) []*vectorstore.SearchResult {
+	terms, rows, err := s.chunkRepo.FuzzySearch(ctx, query, kbIDs, docIDs, topK)
+	if err != nil {
+		trace.Logf(ctx, "Fuzzy keyword search error: %v", err)
+		return nil
+	}
+	if len(terms) == 0 {
+		return nil
+	}
+	trace.Logf(ctx, "Fuzzy keyword search for unknown words %v returned %d results", terms, len(rows))
+	results := make([]*vectorstore.SearchResult, 0, len(rows))
+	for _, r := range rows {
+		results = append(results, &vectorstore.SearchResult{
+			ID:              r.ID,
+			Content:         r.Content,
+			Score:           r.Rank,
+			OriginalScore:   r.Rank,
+			DocumentID:      r.DocumentID,
+			KnowledgeBaseID: r.KnowledgeBaseID,
+			ChunkID:         r.ID,
+			ChunkIndex:      r.ChunkIndex,
+			MatchType:       "fuzzy",
 		})
 	}
 	return results
@@ -276,7 +423,7 @@ func normalizeKeywordScores(results []repository.FullTextResult) []float64 {
 }
 
 // expandAndSearch generates query variants and re-searches with relaxed threshold
-func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs []string, topK int, dimension int, threshold float64) []*vectorstore.SearchResult {
+func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int, dimension int, threshold float64) []*vectorstore.SearchResult {
 	expansions := expandQueries(query)
 	if len(expansions) == 0 {
 		return nil
@@ -305,7 +452,7 @@ func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs
 
 			// Search each KB
 			for _, kbID := range kbIDs {
-				results, err := s.qdrant.Search(ctx, dimension, vec, topK, relaxedThreshold, kbID)
+				results, err := s.qdrant.Search(ctx, dimension, vec, topK, relaxedThreshold, kbID, docIDs...)
 				if err != nil {
 					trace.Logf(ctx, "Expansion search error for KB %s: %v", kbID, err)
 					continue

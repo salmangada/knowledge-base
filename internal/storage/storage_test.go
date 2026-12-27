@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -22,6 +23,9 @@ func TestLocal_RoundTrip(t *testing.T) {
 	}
 	if got, err := l.Get(ctx, ref); err != nil || string(got) != "hello" {
 		t.Fatalf("get = %q, %v", got, err)
+	}
+	if got := readOpen(t, l, ref); got != "hello" {
+		t.Fatalf("open = %q", got)
 	}
 	if err := l.Delete(ctx, ref); err != nil {
 		t.Fatal(err)
@@ -42,6 +46,12 @@ func TestRouter_FollowsTheRef(t *testing.T) {
 	// A document saved on disk before switching backends is still readable.
 	if got, err := r.Get(ctx, old); err != nil || string(got) != "legacy" {
 		t.Fatalf("get legacy = %q, %v", got, err)
+	}
+	if got := readOpen(t, r, old); got != "legacy" {
+		t.Fatalf("open legacy = %q", got)
+	}
+	if _, err := r.Open(ctx, "s3://documents/u/k/d.pdf"); !errors.Is(err, ErrNoObjectStore) {
+		t.Fatalf("open: want ErrNoObjectStore, got %v", err)
 	}
 	// An object ref without an object store fails clearly instead of reading disk.
 	if _, err := r.Get(ctx, "s3://documents/u/k/d.pdf"); !errors.Is(err, ErrNoObjectStore) {
@@ -91,10 +101,32 @@ func TestS3_RoundTrip(t *testing.T) {
 	if got, err := r.Get(ctx, ref); err != nil || string(got) != "object" {
 		t.Fatalf("get = %q, %v", got, err)
 	}
+	if got := readOpen(t, r, ref); got != "object" {
+		t.Fatalf("open = %q", got)
+	}
 	if err := r.Delete(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Get(ctx, ref); err == nil {
 		t.Fatal("object must be gone after delete")
 	}
+	// Open reports a missing object at once, not on the first read.
+	if _, err := s.Open(ctx, ref); err == nil {
+		t.Fatal("open of a deleted object must fail")
+	}
+}
+
+// readOpen reads a whole file through Store.Open.
+func readOpen(t *testing.T, s Store, ref string) string {
+	t.Helper()
+	rc, err := s.Open(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("open %s: %v", ref, err)
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read %s: %v", ref, err)
+	}
+	return string(b)
 }

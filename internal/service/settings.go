@@ -58,6 +58,9 @@ type UpdateSettingsRequest struct {
 	DefaultProvider string                    `json:"default_provider"`
 	DefaultModel    *string                   `json:"default_model"` // nil leaves it unchanged; "" clears it
 	Providers       map[string]ProviderUpdate `json:"providers"`
+	// SummarizeDocuments, when present, turns document summaries on or off
+	// for the user's future processing.
+	SummarizeDocuments *bool `json:"summarize_documents"`
 }
 
 type SettingsService struct {
@@ -138,6 +141,11 @@ func (s *SettingsService) Get(ctx context.Context, userID string) (map[string]in
 		"embedding":        embedding,
 		"search":           search,
 		"readiness":        readiness,
+		"documents": map[string]interface{}{
+			"summarize": settings.SummariesOn(),
+			// false when the server has summaries off for everyone
+			"summaries_available": s.cfg.KnowledgeBase.SummarizeDocuments,
+		},
 	}, nil
 }
 
@@ -200,7 +208,22 @@ func (s *SettingsService) Save(ctx context.Context, userID string, req *UpdateSe
 		settings.Search[name] = models.SearchSettings{APIKey: v}
 	}
 
+	if req.SummarizeDocuments != nil {
+		on := *req.SummarizeDocuments
+		settings.SummarizeDocuments = &on
+	}
+
 	return s.repo.Upsert(ctx, settings)
+}
+
+// SummarizeDocuments reports whether the user's documents get summaries at
+// ingest (on unless the user turned them off).
+func (s *SettingsService) SummarizeDocuments(ctx context.Context, userID string) (bool, error) {
+	settings, err := s.repo.GetByUserID(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	return settings.SummariesOn(), nil
 }
 
 func isSearchEngine(name string) bool {

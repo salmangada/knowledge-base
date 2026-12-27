@@ -204,6 +204,31 @@ func (h *EvalHandler) GetJob(c *gin.Context) {
 	c.JSON(http.StatusOK, evalJobResponseFromModel(job))
 }
 
+// DeleteJob removes one of the caller's finished evaluations. A job still
+// queued or running answers 409: its runner would write the report back.
+func (h *EvalHandler) DeleteJob(c *gin.Context) {
+	userID := c.GetString("userID")
+	job, err := h.jobRepo.GetByID(c.Request.Context(), c.Param("id"))
+	if err != nil || job.UserID != userID {
+		c.JSON(http.StatusNotFound, gin.H{"error": "evaluation job not found"})
+		return
+	}
+	if job.Status != "completed" && job.Status != "failed" {
+		c.JSON(http.StatusConflict, gin.H{"error": "this evaluation is still running"})
+		return
+	}
+	deleted, err := h.jobRepo.Delete(c.Request.Context(), job.ID, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete evaluation"})
+		return
+	}
+	if !deleted {
+		c.JSON(http.StatusNotFound, gin.H{"error": "evaluation job not found"})
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 // jobContext builds the background context for an eval job: the job owner's
 // own keys, never the requester's request context.
 func jobContext(keys userKeys, userID, jobID string) (context.Context, error) {

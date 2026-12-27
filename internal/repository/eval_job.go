@@ -14,6 +14,9 @@ type EvalJobRepository interface {
 	GetByID(ctx context.Context, id string) (*models.EvalJob, error)
 	ListByUserID(ctx context.Context, userID string) ([]*models.EvalJob, error)
 	Update(ctx context.Context, job *models.EvalJob) error
+	// Delete removes a finished (completed or failed) job of the user. It
+	// reports false when there is no such job.
+	Delete(ctx context.Context, id, userID string) (bool, error)
 }
 
 type evalJobRepository struct {
@@ -61,4 +64,14 @@ func (r *evalJobRepository) Update(ctx context.Context, job *models.EvalJob) err
 		 WHERE id = $4`,
 		job.Status, job.Report, job.Error, job.ID)
 	return err
+}
+
+func (r *evalJobRepository) Delete(ctx context.Context, id, userID string) (bool, error) {
+	res, err := r.db.ExecContext(ctx,
+		`DELETE FROM eval_jobs WHERE id = $1 AND user_id = $2 AND status IN ('completed', 'failed')`, id, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }

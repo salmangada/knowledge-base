@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go (build, vet, test)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: kbtest
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kbtest"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      qdrant:
+        image: qdrant/qdrant:v1.13.2
+        ports: ["6334:6334"]
+    env:
+      # Integration tests skip when these are unset; here they all run.
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/kbtest?sslmode=disable
+      TEST_QDRANT_ADDR: localhost:6334
+      TEST_MINIO_ENDPOINT: localhost:9000
+      TEST_MINIO_ACCESS_KEY: testuser
+      TEST_MINIO_SECRET_KEY: testpassword
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      # proto/docreader/*.go is gitignored, so CI generates it. These are the
+      # protoc and plugin versions the generated code is made with; Ubuntu
+      # 24.04's protobuf-compiler is protoc 3.21.12.
+      - name: Install protoc and Go plugins
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.4
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          protoc --version
+
+      - name: Generate proto code
+        run: make proto-gen
+
+      - name: Check the two proto copies match
+        run: diff -u proto/docreader.proto docreader/proto/docreader.proto
+
+      # Service containers cannot take a command, and MinIO needs "server".
+      - name: Start MinIO
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=testuser -e MINIO_ROOT_PASSWORD=testpassword \
+            cgr.dev/chainguard/minio:latest server /data
+
+      - name: Wait for Qdrant and MinIO
+        run: |
+          for port in 6334 9000; do
+            for i in $(seq 1 60); do
+              (echo > /dev/tcp/localhost/$port) 2>/dev/null && break
+              sleep 1
+            done
+          done
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l $(git ls-files '*.go'))
+          if [ -n "$unformatted" ]; then echo "Run gofmt -w on:"; echo "$unformatted"; exit 1; fi
+
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
+  docreader:
+    name: DocReader (pytest)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: docreader
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: docreader/requirements-dev.txt
+
+      # The tests stub the parser libraries and generate the Python gRPC
+      # stubs themselves (tests/conftest.py), so only the dev requirements
+      # are needed.
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q tests
+
+  frontend:
+    name: Frontend (type check, tests)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - run: npx vue-tsc -b
+      - run: npm test

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { createEvalJob, listEvalJobs } from '../api/eval'
+import { createEvalJob, deleteEvalJob, listEvalJobs } from '../api/eval'
+import { errorMessage, useToastStore } from '../stores/toast'
 import type { EvalDataset, EvalJob } from '../api/eval'
 import { useDocumentStore } from '../stores/documents'
 import { relativeTime } from '../components/relativeTime'
@@ -18,6 +19,7 @@ import {
 } from '../components/eval/evalReport'
 
 const docStore = useDocumentStore()
+const toast = useToastStore()
 
 const jobs = ref<EvalJob[]>([])
 const loaded = ref(false)
@@ -95,6 +97,31 @@ onMounted(async () => {
   if (jobs.value.some(isActive)) startPolling()
 })
 onBeforeUnmount(stopPolling)
+
+// Delete asks twice: the first click arms the button for 3 seconds.
+const confirmDeleteId = ref<string | null>(null)
+const deletingId = ref<string | null>(null)
+
+async function askDeleteJob(job: EvalJob) {
+  if (confirmDeleteId.value !== job.id) {
+    confirmDeleteId.value = job.id
+    setTimeout(() => {
+      if (confirmDeleteId.value === job.id) confirmDeleteId.value = null
+    }, 3000)
+    return
+  }
+  confirmDeleteId.value = null
+  deletingId.value = job.id
+  try {
+    await deleteEvalJob(job.id)
+    jobs.value = jobs.value.filter((j) => j.id !== job.id)
+    if (selectedJobId.value === job.id) selectedJobId.value = jobs.value[0]?.id ?? null
+  } catch (err) {
+    toast.error('Could not delete evaluation', errorMessage(err))
+  } finally {
+    deletingId.value = null
+  }
+}
 
 function selectJob(id: string) {
   selectedJobId.value = id
@@ -284,7 +311,7 @@ function elapsed(job: EvalJob) {
             @click="selectJob(job.id)"
             @keydown.enter="selectJob(job.id)"
             :class="[
-              'flex items-center gap-3 rounded-xl px-2.5 py-2 cursor-pointer transition-colors',
+              'group flex items-center gap-3 rounded-xl px-2.5 py-2 cursor-pointer transition-colors',
               !showForm && selectedJobId === job.id ? 'bg-primary-50' : 'hover:bg-surface-secondary',
             ]"
           >
@@ -315,6 +342,26 @@ function elapsed(job: EvalJob) {
                 <template v-else>Running…</template>
               </span>
             </span>
+            <button
+              v-if="!isActive(job)"
+              type="button"
+              :disabled="deletingId === job.id"
+              @click.stop="askDeleteJob(job)"
+              @keydown.enter.stop
+              :class="[
+                'shrink-0 rounded transition-colors',
+                confirmDeleteId === job.id
+                  ? 'px-1.5 py-0.5 text-[11px] font-medium bg-red-600 text-white'
+                  : 'hidden group-hover:block p-1 text-gray-400 hover:text-red-600 hover:bg-white',
+              ]"
+              :title="confirmDeleteId === job.id ? 'Click again to delete' : 'Delete evaluation'"
+              :aria-label="confirmDeleteId === job.id ? 'Confirm delete evaluation' : 'Delete evaluation'"
+            >
+              <template v-if="confirmDeleteId === job.id">Delete?</template>
+              <svg v-else class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+              </svg>
+            </button>
           </div>
         </TransitionGroup>
 

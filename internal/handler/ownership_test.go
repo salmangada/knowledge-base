@@ -123,7 +123,7 @@ func TestOwnership_OtherUser404(t *testing.T) {
 	docSvc := service.NewDocumentService(docs, chunks, kbRepo, nil, nil, nil, nil, nil,
 		map[llm.Provider]llm.Client{}, keys, cfg)
 	dh := NewDocumentHandler(docSvc)
-	kh := NewKnowledgeBaseHandler(kbRepo, ownProfileRepo{})
+	kh := NewKnowledgeBaseHandler(kbRepo, ownProfileRepo{}, docSvc)
 
 	// The caller is user B; everything belongs to user A.
 	r := gin.New()

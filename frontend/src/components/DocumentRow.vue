@@ -21,15 +21,26 @@ const active = computed(() => props.document.status === 'pending' || props.docum
 const ready = computed(() => props.document.status === 'ready')
 
 const waiting = computed(() => props.document.status === 'awaiting_key')
+// A queued document whose last attempt failed and will be tried again.
+const retrying = computed(() => props.document.status === 'pending' && !!props.document.error_message)
+
+// What processing is doing now: the step after the last finished stage.
+const STAGE_STEP: Record<string, string> = {
+  '': 'Parsing',
+  parsed: 'Generating questions',
+  enriched: 'Embedding',
+  embedded: 'Summarizing',
+  summarized: 'Finishing',
+}
 
 const statusLabel = computed(() => {
   switch (props.document.status) {
     case 'awaiting_key':
       return 'Waiting for embedding key'
     case 'pending':
-      return 'Queued'
+      return retrying.value ? 'Retrying soon' : 'Queued'
     case 'processing':
-      return 'Indexing'
+      return STAGE_STEP[props.document.stage ?? ''] ?? 'Indexing'
     case 'ready':
       return 'Ready'
     case 'failed':
@@ -73,10 +84,20 @@ function formatSize(bytes: number): string {
           <span class="shrink-0">·</span>
           <span class="shrink-0">{{ document.chunk_count }} chunk{{ document.chunk_count === 1 ? '' : 's' }}</span>
         </template>
+        <template v-if="(document.llm_calls ?? 0) > 0">
+          <span class="hidden sm:inline shrink-0">·</span>
+          <span
+            class="hidden sm:inline shrink-0"
+            title="Model calls made while processing this document (questions, summary, profile), retries included"
+          >{{ document.llm_calls }} model call{{ document.llm_calls === 1 ? '' : 's' }}</span>
+        </template>
         <span class="hidden sm:inline shrink-0">·</span>
         <span class="hidden sm:inline shrink-0" :title="new Date(document.created_at).toLocaleString()">{{ relativeTime(document.created_at) }}</span>
       </div>
-      <p v-if="document.error_message" class="mt-1 text-xs text-red-600 line-clamp-2">{{ document.error_message }}</p>
+      <p
+        v-if="document.error_message"
+        :class="['mt-1 text-xs line-clamp-2', retrying ? 'text-amber-700' : 'text-red-600']"
+      >{{ document.error_message }}</p>
       <!-- Indeterminate bar while indexing -->
       <div v-if="active" class="mt-2 h-1 w-full max-w-xs overflow-hidden rounded-full bg-amber-100">
         <div class="h-full w-2/5 rounded-full bg-amber-400 progress-indeterminate" />

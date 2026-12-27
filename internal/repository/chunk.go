@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -21,9 +23,28 @@ type ChunkRepository interface {
 	GetByID(ctx context.Context, id string) (*models.Chunk, error)
 	ListByDocumentID(ctx context.Context, docID string) ([]*models.Chunk, error)
 	ListByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error)
+	// ListSearchableByIDs is ListByIDs limited to chunks of ready, non-deleted
+	// documents: the chunks search may show.
+	ListSearchableByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error)
 	DeleteByDocumentID(ctx context.Context, docID string) error
-	GetNeighborsByDocAndIndex(ctx context.Context, docID string, chunkIndex int, radius int) ([]*models.Chunk, error)
-	FullTextSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]FullTextResult, error)
+	// ListUnembedded returns up to limit chunks of a document whose vectors
+	// are not stored yet, in document order.
+	ListUnembedded(ctx context.Context, docID string, limit int) ([]*models.Chunk, error)
+	MarkEmbedded(ctx context.Context, ids []string) error
+	// UpdateMetadata stores the Metadata of each given chunk.
+	UpdateMetadata(ctx context.Context, chunks []*models.Chunk) error
+	// ListWindows returns each given chunk together with the chunks up to
+	// radius positions before and after it in its document, in one query.
+	// Overlapping windows share rows; the result is ordered by document and
+	// chunk_index. Unknown IDs are skipped.
+	ListWindows(ctx context.Context, ids []string, radius int) ([]*models.Chunk, error)
+	// FullTextSearch ranks chunks of the given knowledge bases by keyword
+	// match. A non-empty docIDs limits it to those documents.
+	FullTextSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]FullTextResult, error)
+	// FuzzySearch matches the query's words that no chunk of the knowledge
+	// bases contains (typos, partial words) by trigram similarity. It returns
+	// those words and the chunks containing a similar word, best first.
+	FuzzySearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]string, []FullTextResult, error)
 }
 
 type chunkRepository struct {
@@ -67,11 +88,20 @@ func (r *chunkRepository) ListByDocumentID(ctx context.Context, docID string) ([
 }
 
 func (r *chunkRepository) ListByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error) {
+	return r.listIn(ctx, ChunkSelectByIDs, ids)
+}
+
+func (r *chunkRepository) ListSearchableByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error) {
+	return r.listIn(ctx, ChunkSelectSearchableByIDs, ids)
+}
+
+// listIn runs a chunk query whose single "IN (?)" placeholder takes ids.
+func (r *chunkRepository) listIn(ctx context.Context, q string, ids []string) ([]*models.Chunk, error) {
 	if len(ids) == 0 {
 		return []*models.Chunk{}, nil
 	}
 
-	query, args, err := sqlx.In(ChunkSelectByIDs, ids)
+	query, args, err := sqlx.In(q, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -82,28 +112,168 @@ func (r *chunkRepository) ListByIDs(ctx context.Context, ids []string) ([]*model
 	return chunks, err
 }
 
+func (r *chunkRepository) ListUnembedded(ctx context.Context, docID string, limit int) ([]*models.Chunk, error) {
+	var chunks []*models.Chunk
+	err := r.db.SelectContext(ctx, &chunks, ChunkSelectUnembedded, docID, limit)
+	return chunks, err
+}
+
+func (r *chunkRepository) MarkEmbedded(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := r.db.ExecContext(ctx, ChunkMarkEmbedded, pq.Array(ids))
+	return err
+}
+
+func (r *chunkRepository) UpdateMetadata(ctx context.Context, chunks []*models.Chunk) error {
+	if len(chunks) == 0 {
+		return nil
+	}
+	ids := make([]string, len(chunks))
+	metas := make([]string, len(chunks))
+	for i, c := range chunks {
+		ids[i] = c.ID
+		metas[i] = c.Metadata
+		if metas[i] == "" {
+			metas[i] = "{}"
+		}
+	}
+	_, err := r.db.ExecContext(ctx, ChunkUpdateMetadata, pq.Array(ids), pq.Array(metas))
+	return err
+}
+
 func (r *chunkRepository) DeleteByDocumentID(ctx context.Context, docID string) error {
 	_, err := r.db.ExecContext(ctx, ChunkDeleteByDocID, docID)
 	return err
 }
 
-func (r *chunkRepository) GetNeighborsByDocAndIndex(ctx context.Context, docID string, chunkIndex int, radius int) ([]*models.Chunk, error) {
-	var chunks []*models.Chunk
-	low := chunkIndex - radius
-	if low < 0 {
-		low = 0
+func (r *chunkRepository) ListWindows(ctx context.Context, ids []string, radius int) ([]*models.Chunk, error) {
+	if len(ids) == 0 {
+		return []*models.Chunk{}, nil
 	}
-	high := chunkIndex + radius
-	err := r.db.SelectContext(ctx, &chunks, ChunkSelectNeighbors, docID, low, high)
+	if radius < 0 {
+		radius = 0
+	}
+	var chunks []*models.Chunk
+	err := r.db.SelectContext(ctx, &chunks, ChunkSelectWindows, pq.Array(ids), radius)
 	return chunks, err
 }
 
-func (r *chunkRepository) FullTextSearch(ctx context.Context, query string, kbIDs []string, topK int) ([]FullTextResult, error) {
+func (r *chunkRepository) FullTextSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]FullTextResult, error) {
 	if len(kbIDs) == 0 || query == "" {
 		return nil, nil
 	}
+	if docIDs == nil {
+		docIDs = []string{} // cardinality(NULL) is NULL, not 0
+	}
 
 	var results []FullTextResult
-	err := r.db.SelectContext(ctx, &results, ChunkFullTextSearch, query, pq.Array(kbIDs), topK)
+	err := r.db.SelectContext(ctx, &results, ChunkFullTextSearch, query, pq.Array(kbIDs), topK, pq.Array(docIDs), keywordCompounds(query))
 	return results, err
+}
+
+func (r *chunkRepository) FuzzySearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]string, []FullTextResult, error) {
+	terms := fuzzyTerms(query)
+	if len(terms) == 0 || len(kbIDs) == 0 {
+		return nil, nil, nil
+	}
+	var unknown []string
+	if err := r.db.SelectContext(ctx, &unknown, ChunkUnknownTerms, pq.Array(terms), pq.Array(kbIDs)); err != nil {
+		return nil, nil, err
+	}
+	if len(unknown) == 0 {
+		return nil, nil, nil
+	}
+	if docIDs == nil {
+		docIDs = []string{}
+	}
+	// One "content %> $n" per word, OR-ed: each is a scan of
+	// idx_chunks_content_trgm. Scoring every match is what costs (a word
+	// similar to one in most chunks matched 100k chunks in 7.8 s), so at most
+	// fuzzyCandidates matches are scored: 0.24 s in that worst case, ~10 ms
+	// for a word in a few chunks.
+	args := []any{pq.Array(kbIDs), pq.Array(docIDs), topK, fuzzyCandidates}
+	conds := make([]string, 0, len(unknown))
+	sims := make([]string, 0, len(unknown))
+	for _, t := range unknown {
+		args = append(args, t)
+		conds = append(conds, fmt.Sprintf("c.content %%> $%d", len(args)))
+		sims = append(sims, fmt.Sprintf("word_similarity($%d, c.content)", len(args)))
+	}
+	q := `SELECT ` + strings.ReplaceAll(chunkSelectColumnsC, "c.", "m.") + `, GREATEST(` + strings.ReplaceAll(strings.Join(sims, ", "), "c.content", "m.content") + `) AS rank
+		FROM (
+			SELECT c.* FROM chunks c` + searchableDocJoin + `
+			WHERE (` + strings.Join(conds, " OR ") + `)
+				AND c.knowledge_base_id = ANY($1)
+				AND (cardinality($2::text[]) = 0 OR c.document_id = ANY($2))
+			LIMIT $4
+		) m
+		ORDER BY rank DESC
+		LIMIT $3`
+	var results []FullTextResult
+	if err := r.db.SelectContext(ctx, &results, q, args...); err != nil {
+		return unknown, nil, err
+	}
+	return unknown, results, nil
+}
+
+// maxFuzzyTerms caps the words one query matches by similarity.
+const maxFuzzyTerms = 6
+
+// fuzzyCandidates caps the matching chunks scored per fuzzy search.
+const fuzzyCandidates = 300
+
+// fuzzyTerms returns the query's words worth matching by similarity: letters
+// and digits only, at least 4 characters (shorter words match too much), not
+// question words or fillers, each once.
+func fuzzyTerms(query string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, w := range strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		if len(w) < 4 || compoundSkip[w] || seen[w] {
+			continue
+		}
+		seen[w] = true
+		out = append(out, w)
+		if len(out) == maxFuzzyTerms {
+			break
+		}
+	}
+	return out
+}
+
+// compoundSkip are words never joined into a compound: question words and
+// fillers that only add terms no document contains.
+var compoundSkip = map[string]bool{
+	"a": true, "an": true, "the": true, "is": true, "are": true, "was": true, "were": true, "be": true,
+	"what": true, "which": true, "who": true, "how": true, "why": true, "when": true, "where": true,
+	"do": true, "does": true, "did": true, "can": true, "of": true, "for": true, "to": true, "in": true,
+	"on": true, "at": true, "by": true, "with": true, "and": true, "or": true, "it": true, "this": true,
+	"that": true, "me": true, "my": true, "i": true, "you": true, "about": true, "from": true,
+}
+
+// maxCompounds caps the compound terms added to one keyword query.
+const maxCompounds = 8
+
+// keywordCompounds returns adjacent query words joined ("big table" ->
+// "bigtable"), as a to_tsquery OR list, so a search for two words also finds
+// a document that writes them as one. Only letters and digits are kept, so
+// the result is always valid to_tsquery input; "" when there are none.
+func keywordCompounds(query string) string {
+	var words []string
+	for _, w := range strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		if !compoundSkip[w] {
+			words = append(words, w)
+		}
+	}
+	var out []string
+	for i := 0; i+1 < len(words) && len(out) < maxCompounds; i++ {
+		out = append(out, words[i]+words[i+1])
+	}
+	return strings.Join(out, " | ")
 }

@@ -19,8 +19,9 @@ Knowledge Base system, accurate to the current implementation.
 12. [Keys](#keys)
 13. [Model Settings](#model-settings)
 14. [Evaluation Harness](#evaluation-harness)
-15. [Configuration Reference](#configuration-reference)
-16. [Key Fixes & Upgrades](#key-fixes--upgrades)
+15. [Load Testing DocReader](#load-testing-docreader)
+16. [Configuration Reference](#configuration-reference)
+17. [Key Fixes & Upgrades](#key-fixes--upgrades)
 
 ---
 
@@ -72,85 +73,249 @@ DeepSeek, or Ollama.
 
 ## Document Ingestion Pipeline
 
-Upload is asynchronous — the HTTP handler returns immediately with a
-`pending` document, and a goroutine processes it in the background.
+Upload is asynchronous: the HTTP handler stores the file, inserts a `pending`
+document and returns. A pool of ingest workers (`internal/service/ingest.go`)
+processes queued documents in the background.
+
+### Upload checks (`DocumentService.Upload`)
+
+1. Owner, file type and size (`MAX_FILE_SIZE_MB`).
+2. Limits: at most `MAX_DOCS_PER_KB` documents in one knowledge base and
+   `MAX_STORAGE_MB_PER_USER` of files per user (0 turns a limit off).
+3. The file is hashed (SHA-256) while it is stored, so it is read only once.
+4. Duplicates: the same content in the same knowledge base is rejected with
+   `409 {"code":"duplicate_document","document":{...}}`. A unique index on
+   `(knowledge_base_id, content_hash)` makes this hold even for parallel
+   uploads, and a per-user advisory lock keeps the limit checks exact. A
+   failed earlier copy of the file is replaced instead of blocking the upload.
+
+The same file in *another* of the user's knowledge bases is allowed: its
+chunks and vectors are copied from the ready copy, with no parsing, LLM or
+embedding calls. The copy gets new chunk IDs and is independent: deleting
+either document leaves the other intact. Because it reuses the stored chunks,
+a copy keeps the chunking of the document it came from; after a splitter
+change, delete the old copies to get the new chunking.
+
+### The queue
+
+The `documents` table is the queue; there is no separate broker.
 
 ```
-┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐
-│  Upload  │──▶│   Save   │──▶│   Parse  │──▶│   Chunk  │──▶│  Embed   │
-│  (file)  │   │ (disk+DB)│   │ (DocReader)│  │ (split)  │   │ (vectors)│
-└──────────┘   └──────────┘   └──────────┘   └──────────┘   └──────────┘
-                                                                   │
-                                              ┌────────────────────┴─────────┐
-                                              ▼                              ▼
-                                     ┌────────────────┐             ┌────────────────┐
-                                     │    Qdrant      │             │   PostgreSQL   │
-                                     │  store vectors │             │  store chunks  │
-                                     └────────────────┘             └────────────────┘
+ Upload ──▶ documents (status=pending)
+                 │  ClaimNext: FOR UPDATE SKIP LOCKED, lease_token, locked_until
+                 ▼
+          ┌─────────────┐   lease renewed every lease/4 while working
+          │  worker 1…N │──────────────────────────────────────────────┐
+          └─────────────┘                                              │
+   stage ''  ──▶ parse (stream to DocReader, save chunks as they come) │
+   'parsed'  ──▶ enrich (LLM questions, saved per batch of 10)         │
+   'enriched'──▶ embed (200 chunks a page; chunks.embedded marks done) │
+   'embedded'──▶ summarize (section + document summaries; optional)     │
+   'summarized'─▶ finalize (graph entities, resume profile) ──▶ ready  │
 ```
 
-`internal/service/document.go` → `processDocument`:
+- **Leases.** A claim sets `locked_until` and a fresh `lease_token`. Every
+  write a worker makes checks the token, so a worker that lost the document
+  (deleted, restarted by the user, or taken over after its lease ran out)
+  cannot overwrite the newer state.
+- **Stages.** Each finished stage is saved in `documents.stage`; a retry
+  resumes after the last one. Within embedding, `chunks.embedded` marks each
+  page whose vectors are stored, so only missing vectors are computed again.
+- **Retries.** Transient errors (DocReader unavailable, provider 5xx, a
+  stream that ends early) are retried with backoff (30 s, 60 s) up to 3
+  attempts. Permanent ones fail at once: unsupported or empty file, rejected
+  embedding key, missing file.
+- **Shutdown and crashes.** On shutdown, workers hand their document back
+  (`pending`, attempt not counted). If the process dies, the lease expires and
+  another worker takes the document over; a document that keeps crashing
+  workers fails after 3 attempts.
+- **Fairness.** `INGEST_MAX_PER_USER` caps how many of one user's documents
+  are processed at once, so one large upload cannot hold every worker.
 
-```go
-// 1. read file
-// 2. parse via DocReader gRPC
-// 3. build chunk records
-// 4. link chunks (prev/next)
-// 5. generate questions per chunk (LLM)
-// 6. embed enriched text
-// 7. store chunks in Postgres
-// 8. upsert vectors in Qdrant
-// 9. optional Neo4j entities / resume profile
-// 10. mark document ready
-```
+Document status lifecycle: `pending → processing → ready | failed`, with
+`awaiting_key` for documents uploaded before an embedding key was saved. A
+pending document with an error message is waiting for a retry.
 
-Document status lifecycle: `pending → processing → ready | failed`.
+### Where a stopped document resumes
+
+Progress is saved per **stage**, and inside a stage per **batch of chunks**,
+never as a position in the file or a page number. The file in storage is
+never changed, so any stage can be redone from it.
+
+| Stopped during | Saved so far | Resumes with |
+|---|---|---|
+| parse | nothing usable: a parse is only complete once DocReader's `total_chunks` is confirmed | the whole parse again, from byte 0 of the stored file; the chunks of the broken attempt are deleted first |
+| enrich (questions) | questions of each finished batch of 10 chunks | the chunks that have no questions yet |
+| embed | `chunks.embedded = true` for each stored page of 200 | the chunks with `embedded = false` |
+| summarize | each finished section summary (`document_sections`) | the sections without a summary, then the document summary |
+| finalize | — | finalize again; graph entities and the resume profile are deleted first, so nothing is duplicated |
+
+A parse cannot resume mid-file, because DocReader extracts the whole text
+before splitting it: a chunk's boundaries (and its overlap with the next)
+depend on the text around it, and parsers such as MinerU and OCR read the
+whole PDF. Parsing is usually the shorter part of the work; the LLM and
+embedding calls that cost money and time come after it, and those resume
+where they stopped.
+
+Who restarts it: after a clean shutdown the document is already back in the
+queue (`ReleaseIngest`) and the next start picks it up at once. After a
+crash its lease (`locked_until`, 2 minutes) has to run out first. Either way
+`ClaimNext` reads `stage` and the pipeline skips the finished stages.
+
+### Document summaries (`summarize.go`)
+
+With `knowledge_base.summarize_documents: true` (and a model available), the
+stage after embedding writes a summary of each document, used by chat for
+summaries, comparisons and choosing documents:
+
+- **Short document** (≤ 16k chars of text): one call over the full text.
+- **Long document**: `planSections` splits its chunks into at most 24
+  sections of about 16k chars, starting a new one at a heading change once
+  the current one is half full (the target grows for huge documents, so the
+  cap holds). Each section is summarized as 3–6 bullets, 3 calls at a time,
+  and saved at once; a section over 16k is sent as outline plus excerpts.
+  The document summary (one sentence on what it is, then up to 8 bullets) is
+  written from the section summaries. Cost: at most 25 calls per document.
+- **Best effort.** A failed section is skipped and the document summary says
+  how many parts it covers; any other failure is logged and the document
+  still becomes ready (chat falls back to excerpts). Only a shutdown or a
+  lost lease stops the stage, and the retry writes only the missing sections.
+- A ready copy of the same file lends its summary and sections
+  (`SummaryRepository.CopyFrom`) instead of new model calls.
+- **Per-user switch.** Settings → Documents → "Summarize documents"
+  (`summarize_documents` in the user's settings; on unless turned off). Off,
+  the stage is skipped and summarize/compare questions use excerpts. The
+  server-wide `knowledge_base.summarize_documents: false` turns it off for
+  everyone.
+
+### Model calls per document
+
+Every model call made while a document is processed (generated questions,
+summary, resume profile, graph entities) is counted: `runClaimed` puts a
+counter on the context (`llm.WithCallCounter`), the traced client of
+`llm.ResolveContext` adds one per `Chat`/`ChatStream`, and the attempt's
+total is added to `documents.llm_calls` (migration 000012), failed attempts
+included. Processing a document again from the start resets the count. The
+document list shows it ("12 model calls"), and the log prints it per
+attempt.
+
+Stored in `documents.summary` and `document_sections` (migration 000011);
+deleted with the document's other derived data.
+
+### Deleting documents and knowledge bases
+
+`DocumentService.removeDocument` deletes one document:
+
+1. Marks the row deleted (`documents.deleted_at`). From then on the queue
+   skips it, a worker holding it loses its lease at its next write, and no
+   upload copies from it.
+2. Deletes its vectors (Qdrant, the current embedding collection), graph
+   entities (Neo4j, when enabled), resume profile, summary sections and
+   chunks (all hard deletes).
+3. Deletes the stored file (disk or MinIO).
+
+Running it again on a removed document is safe. Deleting a document
+(`DELETE /documents/:id`) also lowers the knowledge base's `doc_count` if
+the document was ready.
+
+Deleting a knowledge base (`DELETE /knowledge-bases/:id`,
+`DocumentService.DeleteKnowledgeBase`) hides the knowledge base first, so
+no upload, search or chat reaches it, then removes every document in it,
+in any status, the same way. It finishes even if the client disconnects.
+
+At startup, `PurgeDeletedKnowledgeBases` removes whatever deleted knowledge
+bases still hold: documents not yet removed (older deletes only hid the
+knowledge base) and deleted documents with chunks left behind (a delete that
+stopped halfway).
+
+What stays: the rows of deleted documents and knowledge bases (soft
+deletes), chat sessions and their messages, and vectors in other embedding
+collections if the embedding model was changed since the document was
+indexed.
+
+Evaluation runs can be deleted once they have finished
+(`DELETE /eval/jobs/:id`; 409 while queued or running).
 
 ---
 
 ## DocReader: Parsing & Chunking
 
-The Go API never parses files itself. It sends raw bytes to the Python
-**DocReader** over gRPC (`docreader/server.py`).
+The Go API never parses files itself. It streams the file to the Python
+**DocReader** over gRPC (`docreader/server.py`, `ParseDocumentStream`):
+
+```
+Go ── header {file name, type, size, chunk settings} ──▶ DocReader
+   ── data (1 MB pieces) … ─────────────────────────────▶
+   ◀── ChunkBatch {100 chunks, each with its seq} … ─────
+   ◀── ParseDone {total_chunks} ─────────────────────────
+```
+
+No message comes near gRPC's size limits, whatever the file size. Go checks
+that chunk `seq` numbers are continuous and that it received `total_chunks`
+chunks; otherwise the attempt fails and is retried, so a partial parse is
+never indexed. DocReader reports errors as gRPC codes: `INVALID_ARGUMENT`
+(unsupported type) and `FAILED_PRECONDITION` (no text) are permanent,
+`DATA_LOSS` (upload size mismatch) and the rest are retried.
 
 ### Parser chain by file type
 
 | Type | Primary parser | Fallback(s) |
 |---|---|---|
-| PDF | MinerU (GPU, optional) | `pymupdf4llm` → RapidOCR (scanned) → MarkItDown |
+| PDF | MinerU (GPU, optional) | `pymupdf4llm` → MarkItDown → RapidOCR (scanned) |
 | DOCX | MarkItDown | `python-docx` |
 | XLSX/CSV | MarkItDown | `openpyxl` / `csv` |
 | Image | RapidOCR | — |
 | TXT/Markdown | encoding-tolerant decode | — |
 
-PDF page markers: `pymupdf4llm` runs per page and the parser inserts
+PDF fallbacks (`docreader/parsers/pdf_parser.py`): each text-layer parser
+(`pymupdf4llm`, then MarkItDown) must return at least 100 characters to be
+used; less, or an error, moves on to the next. OCR comes last because it is
+the slowest: it renders every page as an image. If nothing reaches 100
+characters, the longest partial result is used, and an empty one fails the
+document as "no text".
+
+PDF page markers: `pymupdf4llm` and the OCR step work per page and insert
 `<!-- PAGE n -->` markers, which the server uses to derive page provenance.
+MarkItDown output has no markers, so its chunks carry no page number.
 
 ### Chunking (`docreader/splitter.py`)
 
 ```
 Original document
         │
+        ▼  blocks: paragraphs / list items (split at blank lines),
+        │          heading lines, page markers,
+        │          tables, code and math (never split, any size)
         ▼
 ┌─────────────────────────────────────────────┐
 │            TextSplitter                     │
-│  chunk_size   = 512 characters              │
+│  chunk_size    = 512 characters             │
 │  chunk_overlap = 50 characters              │
 │                                             │
-│  Protected units (never split mid-way):     │
-│   • Markdown tables                         │
-│   • Fenced code blocks                      │
-│   • Math blocks ($$...$$)                   │
-│   • Images / links                          │
-│   • Heading + the paragraph after it        │
+│  • a chunk = whole blocks, up to chunk_size │
+│  • every heading starts a new chunk         │
+│  • only a paragraph > chunk_size is cut:    │
+│    lines → sentences → clauses → words      │
+│  • overlap: whole trailing pieces ≤ 50      │
+│    chars, never across a heading            │
 └─────────────────────────────────────────────┘
-        │
-        ▼
-┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐
-│  Chunk 0 │ │  Chunk 1 │ │  Chunk 2 │ │  Chunk 3 │
-└──────────┘ └──────────┘ └──────────┘ └──────────┘
-        └────── 50-char overlap ──────┘
 ```
+
+Why: the earlier splitter cut between any two words once a chunk reached 512
+characters, so a list item ("Shift 1: 06:00 | to 14:00") or a rule could
+straddle two chunks, and a new section often began at the tail of the
+previous one. The chunk holding the answer then did not mention the topic,
+which hurt the reranker (it scores each chunk on its own) and the answer
+model. Now a chunk ends where a paragraph, list item or table ends;
+headings, and the page markers before them, lead the content that follows.
+Small sections give chunks under 512 characters; chat's merge & expand adds
+their neighbours at query time.
+
+PDF text is cleaned first (`parsers/pdf_cleanup.py`, using the page
+markers): lines repeated at the top or bottom of many pages (running headers
+such as "Acme | Manual | Rev 4") and page numbers there are removed, and a
+table that continues on the next page under the same header row is joined
+into one table. Reprocess documents to rechunk them.
 
 The splitter also normalizes lightly: it trims the text and collapses runs of
 3+ newlines to a single blank line. It intentionally does **not** lowercase or
@@ -173,6 +338,20 @@ the Go service adds LLM-generated questions.
 }
 ```
 
+How DocReader fills it (`server.py`, with `ProvenanceIndex` from `provenance.py`):
+
+- `start` / `end` come from the splitter itself (`split_with_offsets`): each
+  chunk is a run of consecutive units, so its start is its first unit's
+  offset. They point into the normalized text (see Chunking), and
+  `text[start:end]` is exactly the chunk, overlap included.
+- `page` / `section`: every `<!-- PAGE n -->` marker and `# heading` is found
+  **once** over the whole text; each chunk then takes, by binary search, the
+  last marker and heading that start at or before its `start`. A chunk that
+  begins with a heading gets that heading. Cost: O(text + chunks · log n), so
+  5 MB of text takes about 1.5 s. (Earlier the text before every chunk was
+  rescanned, which was quadratic: about 13 s for 1 MB, minutes for 5 MB; and
+  offsets drifted with overlap, so later chunks got wrong pages.)
+
 ### Index-time generated questions (HyDE)
 
 `document.go` → `enrichChunksWithQuestions` asks the LLM, in batches of 10
@@ -193,8 +372,12 @@ for i := range chunks {
 }
 ```
 
-This lets chat expand a short hit with true neighbors, even when chunks are
-non-contiguous (e.g. image captions interleaved with text).
+`chunk_index` is assigned in the same order (0, 1, 2, … as chunks arrive
+from DocReader), so a chunk's neighbours are also the rows with the same
+`document_id` and a nearby `chunk_index`. Chat uses that form, because it can
+load the neighbours of many hits in one query; following the links needs one
+lookup per step. Migration `000010` adds the `(document_id, chunk_index)`
+index for it.
 
 ---
 
@@ -243,8 +426,8 @@ Vectors are then upserted into Qdrant in groups of 40.
 |---|---|
 | `users` | accounts + bcrypt-hashed passwords |
 | `knowledge_bases` | name, description, `type` (`general`/`resume`), doc count |
-| `documents` | file metadata, status, error message, chunk count |
-| `chunks` | content, index, token count, metadata JSON, prev/next links |
+| `documents` | file metadata, content hash, status, error message, chunk count; ingest queue fields (stage, attempts, lease) |
+| `chunks` | content, index, token count, metadata JSON, prev/next links, embedded flag |
 | `sessions` / `messages` | chat history + references |
 | `resume_profiles` | structured resume fields (LLM-extracted) |
 | `user_settings` | per-user provider keys (AES-GCM) + defaults |
@@ -262,15 +445,20 @@ Point {
   id:      <chunk uuid>
   vector:  [0.023, -0.156, ...]
   payload: {
-    content:           "...",
     document_id:       "...",
     knowledge_base_id: "...",
     chunk_id:          "...",
-    chunk_index:       2,
-    metadata:          "{page, section, start, end, questions}"
+    chunk_index:       2
   }
 }
 ```
+
+The payload holds IDs and filter fields only. Chunk text and metadata live
+in Postgres alone: search asks Qdrant which chunks match, then loads the text
+of the fused top results with one `ListSearchableByIDs` query. That query
+also drops chunks whose document is deleted or not ready, so a stale vector
+never surfaces old text. (Points written before this change still carry a
+`content` key; it is ignored.)
 
 Collections are namespaced by dimension, so switching embedding providers
 creates a new collection rather than corrupting an existing one.
@@ -329,20 +517,50 @@ knowledge base (and document IDs when resume routing scopes the query).
 `internal/repository/queries.go`:
 
 ```sql
-SELECT ..., ts_rank(search_vector, websearch_to_tsquery('english', $1)) AS rank
-FROM chunks
-WHERE search_vector @@ websearch_to_tsquery('english', $1)
-  AND knowledge_base_id = ANY($2)
+WITH q AS (
+  SELECT CASE WHEN strpos(w::text, '!') > 0 THEN w            -- keep -exclude as typed
+              ELSE replace(w::text, ' & ', ' | ')::tsquery END  -- any word may match
+         || to_tsquery('english', $5) AS tsq                    -- plus joined pairs
+  FROM websearch_to_tsquery('english', $1) AS w
+)
+SELECT ..., ts_rank(c.search_vector, q.tsq) AS rank
+FROM q, chunks c JOIN documents d ON ...  -- ready, not deleted
+WHERE c.search_vector @@ q.tsq
+  AND c.knowledge_base_id = ANY($2)
+  AND (cardinality($4::text[]) = 0 OR c.document_id = ANY($4))  -- plan scope
 ORDER BY rank DESC
 LIMIT $3
 ```
 
 - `to_tsvector('english', content)` tokenizes, removes stopwords, and stems.
-- `websearch_to_tsquery` treats words as OR terms, honors quoted phrases, and
-  supports `-exclude`.
+- `websearch_to_tsquery` alone ANDs every word, so "what are big table used
+  for" only matched chunks containing *big*, *table* and *use*. The words are
+  now OR'd (quoted phrases stay phrases; a query with `-exclude` is kept as
+  typed), and `ts_rank` still ranks chunks with more of the words first.
+- `keywordCompounds` adds adjacent word pairs joined (`big table` →
+  `bigtable`, up to 8, skipping stopwords), so a question that splits a
+  compound name still finds it.
 - `ts_rank` scores matches (higher for more matched terms and close proximity).
 - `normalizeKeywordScores` maps ranks to 0..1 using 5th/95th percentile bounds
   so outlier scores don't squash the distribution.
+
+**Typos and partial words (`pg_trgm`, migration 000013).** Full-text search
+only matches whole (stemmed) words, so "bigtabel" or "kestr" find nothing.
+`FuzzySearch` runs next to it:
+
+1. `fuzzyTerms` takes the query's words of 4+ letters that aren't fillers
+   (at most 6), and `ChunkUnknownTerms` keeps those that no searchable chunk
+   of the knowledge bases contains. Usually there are none, and nothing more
+   runs.
+2. Each unknown word is matched by trigram word similarity
+   (`content %> word`, default threshold 0.6) on the GIN index
+   `idx_chunks_content_trgm`. At most 300 matches are scored
+   (`word_similarity`), and the best `topK` become their own list in the
+   fusion (`MatchType: "fuzzy"`), next to vector, keyword and graph.
+
+On 100k chunks: about 10 ms for a word in a few chunks; 0.24 s in the worst
+case, a word similar to one in nearly every chunk (7.8 s before the 300
+cap). On that test data the index was 20 MB next to a 172 MB table; varied real text gives a larger index.
 
 ### Graph search
 
@@ -400,7 +618,23 @@ high raw score.
 
 ## Re-ranking
 
-`internal/service/rerank.go` runs after retrieval:
+`internal/service/rerank.go` runs after retrieval when
+`retrieval.enable_rerank` is true. **It is off by default**: on the
+Kestrel/Orion golden set (107 questions, 29 of them vague) the cross-encoder
+changed the result for 21 questions, 10 for the better and 11 for the worse
+(MRR 0.845 → 0.840, Hit@5 98 → 98), at about 2 s per question on CPU. The
+remaining misses are vocabulary gaps that search never retrieves, which a
+reranker cannot fix. With it off, chat goes straight from search to merge &
+expand and the context budget.
+
+The dev stack doesn't start the service any more (`profiles: [reranker, full]`
+in `docker-compose.dev.yml`); `make dev-infra-reranker` starts it. The
+retrieval eval (`/eval`) still reports a "Reranked" column whenever the service
+answers on `RERANKER_URL`, so it can be re-measured on new data at no model
+cost. The eval reranks with the cross-encoder only: it checks `/health` first,
+and if the service is down it reports search metrics alone instead of falling
+back to the LLM reranker (one paid call per question).
+
 
 ```
 Hybrid results (up to 20)
@@ -458,19 +692,85 @@ similar), MMR picks A first, then C (diverse) before B.
 `internal/service/chat.go` → `StreamChat`:
 
 ```
-Load history → Rewrite query → HybridSearch → Add history refs
-     → Rerank → Merge/expand → Filter top-K → Format context
-     → Stream answer (SSE) → Save messages
+Load history → Plan ─┬─ lookup ──── HybridSearch (in scope) → Add history refs → Rerank
+                     │                → Merge/expand → Filter top-K → Small docs whole
+                     ├─ summarize ─┐
+                     ├─ compare ───┴─ Gather documents (equal share each)
+                     └─ clarify ──── Reply with a question (no retrieval, no model call)
+     → Format context (+ task note) → Stream answer (SSE) → Save messages
 ```
 
+### Planner
+
+Not every question is a search for passages. "Summarize the doc" needs whole
+documents (and, with several, which one?); "what do these 2 docs suggest?"
+needs each of two documents, not a global top 5 that may all come from one.
+Instead of a code path per wording, one model call (`planner.go`) decides
+*what* is asked, and a few fixed operations decide *how* to fetch it:
+
+| Operation | Context |
+|---|---|
+| `lookup` | Today's search, optionally limited to documents (`HybridSearchInDocs`: vector, keyword, graph and expansion all honour the scope) |
+| `summarize` | Each document whole if it fits its share of 24k chars; otherwise its stored summary and section summaries, or (without them) its outline plus excerpts spread across it |
+| `compare` | As `summarize`, with an equal share per document (up to 4), plus the passages of each that best match the question |
+| `clarify` | None. The reply asks which document is meant, names the likeliest, and offers them as follow-up buttons |
+
+The planner sees the question, the conversation, and a **catalog** of the
+KBs' ready documents with short ids and, when summarized, the first sentence
+of their summary (`D1: Kafka.pdf (selected) — Kafka operations handbook.`,
+`D2: Redis.md (cited)`), so "the doc about retention" resolves even when no
+title says so: *selected* are the `document_ids` the client sent
+with the question; *cited* are the documents of the previous answer's
+references, which is what "these" or "it" usually means. It replies with JSON:
+
+```json
+{"operation": "compare", "documents": ["D1", "D2"], "query": "What do Kafka.pdf and Redis.md suggest?", "clarify": "", "options": []}
+```
+
+`resolvePlan` then applies the rules, so a wrong reply cannot widen the scope:
+ids are matched to the catalog (unknown ones dropped); a selection is a hard
+limit; an operation without documents takes the implied ones (those the
+question names by title, the only document, the single cited one, the cited
+ones, or a small KB's documents) or becomes `clarify`; an unknown operation
+is `lookup`. A lookup without ids is limited to documents whose full title
+(with extension) is in the question; bare names like "notes" never narrow it.
+
+The chat UI selects whole knowledge bases, not documents, so a clarifying
+reply ends with a `:::followups` block, the same one the answer model writes,
+which the UI shows as buttons: "Summarize Kafka.pdf" for a summary,
+"Compare Kafka.pdf and Redis.md" (pairs of the three likeliest) for a
+comparison, or the planner's own `options` when it chose to clarify. Clicking
+one sends a question that names the document, and the title rule above makes
+it land even if the planner names no id.
+
+Cost: the planner replaces the rewrite call for follow-ups, so they make no
+extra call. A first question only calls it when its wording may need more
+than a lookup (`needsPlanning`: summary, overview, compare, "this document",
+"these", …); otherwise it is a lookup at once, as before. If the planner
+fails or replies with something unreadable, the question is a lookup (with
+the old rewrite). `conversation.enable_planner: false` turns it off.
+
+For a long document with a stored summary, the context is that summary, the
+passages that best match the question (for a comparison), then the section
+summaries in order, as many as fit its share. Without one, it is an outline
+plus excerpts; the task note tells the answer model which it was given, so it
+says when a summary is based on excerpts. Excerpts are picked with `spreadOrder` (0, n/2, n/4, 3n/4,
+…) after the section openings, so any budget covers the whole document rather
+than its first pages.
+
 ### Streamed events
+
+The request body is `{query, knowledge_base_ids, document_ids?, provider?, model?}`.
+`document_ids` (optional) limits the chat to those documents; each must belong
+to the user and to one of the given KBs (else 404), and with no KBs given the
+documents' own are used.
 
 `POST /api/v1/chat/:session_id` streams Server-Sent Events. Each event is
 `{"type": ..., "data": ...}`:
 
 | Type | Data | When |
 |---|---|---|
-| `thinking` | `{content}` — a stage label | "Understanding your question", "Searching your knowledge base", "Ranking N passages", "Writing the answer" |
+| `thinking` | `{content}` — a stage label | "Understanding your question", "Searching your knowledge base", "Reading Kafka.pdf", "Comparing A, B", "Ranking N passages", "Writing the answer" |
 | `references` | `{references: [...]}` — chunk text, `document_title`, `chunk_index`, `match_type`, `score` | Once, before the answer |
 | `stream` | `{content}` — answer tokens | Repeatedly |
 | `complete` / `error` | — / `{message}` | Once, at the end |
@@ -496,11 +796,34 @@ the research endpoint also serves signed-out users.
 
 `mergeAndExpandChunks`:
 
-1. If a hit is short (< 350 chars), walk `prev_chunk_id` / `next_chunk_id`
-   (radius 2 each side) and join with `concatNoOverlap` (removes overlapping
-   suffix/prefix), capped at 850 chars.
+1. If a hit is short (< 350 chars), add the chunks up to 2 positions before
+   and after it in its document and join them with `concatNoOverlap` (removes
+   overlapping suffix/prefix), capped at 850 chars. One query
+   (`ListWindows`) loads the windows of all short hits together:
+
+   ```sql
+   SELECT c.* FROM chunks c
+   WHERE c.id IN (
+     SELECT n.id FROM chunks h
+     JOIN chunks n ON n.document_id = h.document_id
+      AND n.chunk_index BETWEEN h.chunk_index - 2 AND h.chunk_index + 2
+     WHERE h.id = ANY($1))          -- the short hits
+   ORDER BY c.document_id, c.chunk_index;
+   ```
+
+   Each hit is one primary-key lookup plus one range scan on
+   `idx_chunks_doc_chunk_index`; 20 hits in a 200k-chunk table take about
+   2 ms. The previous version walked `prev_chunk_id`/`next_chunk_id` one
+   lookup at a time, up to 5 sequential queries per short hit.
 2. Merge adjacent chunks from the same document when their indexes are
    consecutive.
+
+After merging, `filterTopK` keeps the best `rerank_top_k` (16) results and
+then `withinBudget` drops the lowest-ranked ones past
+`context_budget_chars` (20,000 chars, about 5k tokens; the first result is
+always kept). With ~330-char chunks merged up to 850 chars, 16 passages
+reach the budget only when most are merged. Answers are generated at `answer_temperature` (0.2), so they
+stay close to the sources.
 
 ---
 
@@ -641,6 +964,36 @@ nDCG@K       = DCG / IDCG
 MAP          = mean average precision
 ```
 
+### Chat evals (`make chat-eval`)
+
+`cmd/chateval` scores the planner and the answers on fixed, made-up documents
+(`internal/evaldata/planner.json`, `answers.json`). It reads no stored data
+and calls only the model (`$OPENAI_API_KEY`, `-model`, default `CHAT_MODEL`),
+so runs are comparable.
+
+- **Planner** (30 questions, ~24 model calls; first questions without a
+  document-level cue are lookups with no call). Each case runs the real
+  `planQuestion` (gate, catalog with summary gists, model call,
+  `resolvePlan`) over a 6-document catalog, with optional history and
+  selection, and checks the operation and the exact documents. A clarifying
+  reply must offer follow-ups.
+- **Answers** (12 questions, 24 calls). Each case runs `formatContext` and
+  `streamGenerate` (configured prompts, task notes, temperature) over its
+  sources. Citations are checked in code: every `[n]` must be a real source,
+  required ones must be cited, an answerable case must cite something. A judge
+  model (`-judge-model`, default the same) grades which required facts are
+  stated, lists unsupported statements, and whether the answer says the
+  sources lack the answer (scored on unanswerable cases).
+
+```text
+planner:  operation right · documents right · both
+answers:  fact recall · all facts · faithful · citations right · declines right
+```
+
+The judge is a model grading a model: read its `unsupported` list before
+acting on a number. Statements that only say the sources lack something are
+never counted (small judges list them despite the prompt).
+
 ### Async jobs
 
 - `POST /api/v1/eval/jobs` — start a job (returns `pending` immediately).
@@ -653,6 +1006,43 @@ The CLI remains available via `go run ./cmd/eval`.
 
 ---
 
+## Load Testing DocReader
+
+`cmd/loadtest` streams files to DocReader with the client the server uses
+(`ParseStream`), at several concurrency levels, and reports throughput and
+latency per level:
+
+```bash
+make loadtest ARGS="-gen-mb 2 -c 1,2,4"            # generated 2 MB markdown
+make loadtest ARGS="-file samples/,big.pdf -n 20"  # your files, taken in turn
+```
+
+```
+ conc    ok   err  docs/min    MB/s      p50      p95      p99      max  chunks/doc
+    1     8     0     122.8    4.09    482ms    513ms    513ms    513ms        4317
+    2     8     0      83.5    2.78    1.38s    1.52s    1.52s    1.52s        4317
+    4    16     0      67.8    2.26    3.66s    3.98s     4.1s     4.1s        4317
+```
+
+Flags: `-addr` (default `$DOCREADER_ADDR`), `-c` levels, `-n` parses per
+level, `-timeout`, `-chunk-size`, `-overlap`, `-warmup` (one untimed parse
+first, so OCR model loading is not measured). Failures are counted by gRPC
+code under each row. Run `docker stats` alongside for CPU and memory.
+
+Reading the results (the run above is one local DocReader process):
+
+- **Throughput falls as concurrency rises.** Parsing is CPU-bound Python, so
+  the GIL lets one parse run at a time; more parallel parses only contend.
+  Scale by running more DocReader processes or containers, not more
+  requests per process, and keep `INGEST_WORKERS` near what one process
+  sustains times the number of processes.
+- **Memory grows with concurrency:** each parse holds its file, the text and
+  all chunks.
+- **A timed-out parse keeps running in DocReader**, slowing later requests;
+  restart DocReader between runs that hit timeouts.
+
+---
+
 ## Configuration Reference
 
 | Parameter | Description | Default |
@@ -660,16 +1050,25 @@ The CLI remains available via `go run ./cmd/eval`.
 | `chunk_size` | characters per chunk | 512 |
 | `chunk_overlap` | overlapping characters | 50 |
 | `embedding_top_k` | retrieval candidates fed to rerank | 20 |
-| `rerank_top_k` | chunks kept after rerank/MMR | 5 |
+| `rerank_top_k` | passages kept for the answer (after rerank/MMR when on) | 16 |
 | `vector_threshold` | minimum cosine similarity | 0.3 |
 | `rerank_threshold` | minimum composite score (LLM path) | 0.5 |
 | `max_rounds` | conversation history turns | 5 |
 | `enable_rewrite` | LLM query rewrite | true |
-| `enable_rerank` | reranking enabled | true |
+| `enable_rerank` | rerank chat results (cross-encoder, LLM fallback) | false |
 | `enable_query_expansion` | local query expansion | true |
+| `enable_planner` | plan each question: lookup, summarize, compare or clarify | true |
+| `answer_temperature` | sampling temperature of the answer | 0.2 |
+| `context_budget_chars` | max characters of lookup context (0 = no cap) | 20000 |
+| `summarize_documents` | write section and document summaries at ingest (≤ 25 model calls per document); users can also turn it off for themselves | true |
 | `BATCH_EMBED_SIZE` | embeddings per batch | 5 |
 | `CONCURRENCY_POOL_SIZE` | embedding goroutine pool | 5 |
 | `RERANKER_URL` | cross-encoder endpoint | empty = LLM fallback |
+| `MAX_DOCS_PER_KB` | documents per knowledge base (0 = no limit) | 100 |
+| `MAX_STORAGE_MB_PER_USER` | total file size per user (0 = no limit) | 2048 |
+| `INGEST_WORKERS` | documents processed at once | 2 |
+| `INGEST_MAX_PER_USER` | one user's documents processed at once (0 = no cap) | 1 |
+| `DOCREADER_TIMEOUT_MINUTES` | max time for parsing one document | 30 |
 
 ---
 

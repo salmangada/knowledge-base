@@ -88,6 +88,17 @@ func (r *fakeJobRepo) Update(context.Context, *models.EvalJob) error {
 	return nil
 }
 
+func (r *fakeJobRepo) Delete(_ context.Context, id, userID string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	j, ok := r.jobs[id]
+	if !ok || j.UserID != userID {
+		return false, nil
+	}
+	delete(r.jobs, id)
+	return true, nil
+}
+
 // evalRecorder captures every KB id an eval run could search.
 type evalRecorder struct {
 	mu  sync.Mutex
@@ -123,6 +134,7 @@ func newEvalRouter(kbs *ownKBRepo, jobs *fakeJobRepo, rec *evalRecorder, caller 
 	r.POST("/eval", h.Upload)
 	r.POST("/eval/jobs", h.CreateJob)
 	r.GET("/eval/jobs/:id", h.GetJob)
+	r.DELETE("/eval/jobs/:id", h.DeleteJob)
 	return r
 }
 

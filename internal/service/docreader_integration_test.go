@@ -1,0 +1,84 @@
+package service
+
+// Streams files to a real DocReader. Runs when TEST_DOCREADER_ADDR is set
+// (for example localhost:50051 after `make dev-infra`); skipped otherwise.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	pb "github.com/salman/knowledge-base/proto/docreader"
+	"google.golang.org/grpc/codes"
+)
+
+func realDocReader(t *testing.T) *DocReaderClient {
+	t.Helper()
+	addr := os.Getenv("TEST_DOCREADER_ADDR")
+	if addr == "" {
+		t.Skip("TEST_DOCREADER_ADDR not set")
+	}
+	c := NewDocReaderClient(addr, 2*time.Minute)
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func TestDocReaderIntegration_StreamsLargeTextFile(t *testing.T) {
+	c := realDocReader(t)
+	var b strings.Builder
+	for i := 0; b.Len() < 5<<20; i++ { // 5 MB: several upload pieces, many batches
+		fmt.Fprintf(&b, "Paragraph %d talks about topic %d in some detail.\n\n", i, i%97)
+	}
+	text := b.String()
+
+	var got []*pb.DocChunk
+	batches := 0
+	total, err := c.ParseStream(context.Background(), strings.NewReader(text), int64(len(text)),
+		"big.txt", "txt", 512, 50, func(batch []*pb.DocChunk) error {
+			batches++
+			got = append(got, batch...)
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if total != len(got) || total < 1000 {
+		t.Fatalf("DocReader reported %d chunks, received %d", total, len(got))
+	}
+	if batches < 2 {
+		t.Fatalf("chunks must arrive in batches, got %d", batches)
+	}
+	for i, ch := range got {
+		if int(ch.GetSeq()) != i {
+			t.Fatalf("chunk %d has seq %d", i, ch.GetSeq())
+		}
+	}
+	if !strings.Contains(got[0].GetContent(), "Paragraph 0") {
+		t.Fatalf("first chunk: %q", got[0].GetContent())
+	}
+}
+
+func TestDocReaderIntegration_ErrorCodes(t *testing.T) {
+	c := realDocReader(t)
+	cases := []struct {
+		name, fileType, body string
+		code                 codes.Code
+	}{
+		{"unsupported type", "exe", "MZ...", codes.InvalidArgument},
+		{"no text", "txt", "   \n\n  ", codes.FailedPrecondition},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := c.ParseStream(context.Background(), strings.NewReader(tc.body), int64(len(tc.body)),
+				"f."+tc.fileType, tc.fileType, 512, 50, func([]*pb.DocChunk) error { return nil })
+			var de *DocReaderError
+			if !errors.As(err, &de) || de.Code != tc.code || !de.Permanent() {
+				t.Fatalf("got %v, want permanent %s", err, tc.code)
+			}
+		})
+	}
+}

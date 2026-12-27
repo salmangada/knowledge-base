@@ -7,15 +7,19 @@ conversation:
   embedding_top_k: 20
   vector_threshold: 0.3
   rerank_threshold: 0.5
-  rerank_top_k: 5
+  rerank_top_k: 16
   enable_rewrite: true
-  enable_rerank: true
+  enable_rerank: false
   enable_query_expansion: true
+  enable_planner: true
+  answer_temperature: 0.2
+  context_budget_chars: 20000
   keyword_threshold: 0.1
 
 knowledge_base:
   chunk_size: 512
   chunk_overlap: 50
+  summarize_documents: true
 
 deep_research:
   presets:
@@ -60,11 +64,16 @@ prompts:
   system: |
     You are a professional AI knowledge assistant. Answer questions based on the provided context from the knowledge base.
     Rules:
-    - Only use information from the provided context to answer
-    - If the context doesn't contain relevant information, say so honestly
+    - Only use information from the provided context to answer. Do not add
+      background knowledge, advice, recommendations or verdicts (such as "more
+      robust" or "higher risk") that the context does not state
+    - If the context does not answer the question, or part of it, say plainly
+      which part, once; do not suggest other places to look
     - Cite sources inline with their number in square brackets, e.g. [1] or [2][3],
-      right after the statement they support
-    - Be concise and accurate
+      right after the statement they support. Every sentence, bullet or table row
+      with a fact from the context gets a citation
+    - Be concise and accurate; keep names, numbers, units and dates exactly as the
+      context gives them
 
     Formatting (the answer is rendered as rich markdown, so make it easy to scan):
     - Open with a one or two sentence direct answer, then expand

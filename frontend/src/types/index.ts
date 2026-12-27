@@ -39,8 +39,12 @@ export interface Document {
   file_type: string
   file_size: number
   status: 'awaiting_key' | 'pending' | 'processing' | 'ready' | 'failed'
+  // Last finished processing stage: '' (none yet), 'parsed', 'enriched', 'embedded', 'summarized'.
+  stage?: '' | 'parsed' | 'enriched' | 'embedded' | 'summarized'
   error_message?: string
   chunk_count: number
+  // Model calls of the latest processing (questions, summary, profile), retries included.
+  llm_calls?: number
   created_at: string
 }
 

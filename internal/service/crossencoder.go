@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -80,4 +81,25 @@ func (c *CrossEncoderClient) Rerank(ctx context.Context, query string, documents
 	}
 
 	return result.Scores, nil
+}
+
+// Healthy reports whether the service answers its /health endpoint (next to
+// /rerank) within 3 seconds.
+func (c *CrossEncoderClient) Healthy(ctx context.Context) bool {
+	if c == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	url := strings.TrimSuffix(strings.TrimSuffix(c.url, "/"), "/rerank") + "/health"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }

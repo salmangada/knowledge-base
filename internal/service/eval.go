@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"log"
 	"math"
 	"strings"
 	"sync"
@@ -114,6 +115,14 @@ func RunEval(
 		Results:      make([]EvalQueryResult, len(dataset.Queries)),
 	}
 
+	// The reranked stage measures the cross-encoder only. Without one that
+	// answers, the report has search metrics alone: falling back to the chat
+	// model would make one paid call per question.
+	if rerankSvc != nil && !rerankSvc.CrossEncoderAvailable(ctx) {
+		log.Printf("Eval: cross-encoder reranker unavailable; reporting search metrics only")
+		rerankSvc = nil
+	}
+
 	type outcome struct {
 		idx         int
 		result      EvalQueryResult
@@ -182,15 +191,16 @@ func RunEval(
 			o.result.Relevant = o.relFirst > 0
 
 			if rerankSvc != nil && len(results) > 0 {
-				reranked, rerankErr := rerankSvc.Rerank(ctx, q.Query, results)
-				if rerankErr == nil && len(reranked) > 0 {
-					rerankedSlice := reranked
-					if len(rerankedSlice) > topK {
-						rerankedSlice = rerankedSlice[:topK]
-					}
-					o.rerankFirst, o.rerankAt5, o.rerankNDCG, o.rerankAP = evaluateResults(rerankedSlice, q.Evidence)
-					o.result.RerankedFirstRelevantRank = o.rerankFirst
+				reranked, rerankErr := rerankSvc.RerankCrossEncoderOnly(ctx, q.Query, results)
+				if rerankErr != nil || len(reranked) == 0 {
+					// Scored as unchanged rather than as a miss.
+					reranked = results
 				}
+				if len(reranked) > topK {
+					reranked = reranked[:topK]
+				}
+				o.rerankFirst, o.rerankAt5, o.rerankNDCG, o.rerankAP = evaluateResults(reranked, q.Evidence)
+				o.result.RerankedFirstRelevantRank = o.rerankFirst
 			}
 
 			o.evaluated = true
