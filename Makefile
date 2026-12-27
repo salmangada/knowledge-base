@@ -37,8 +37,10 @@ chat-eval: ## Score the chat planner and answers on fixed made-up documents (cal
 loadtest:
 	go run ./cmd/loadtest $(ARGS)
 
-# Proto generation
+# Proto generation. The output folder holds only generated (gitignored)
+# files, so a fresh clone doesn't have it, and protoc won't create it.
 proto-gen:
+	mkdir -p proto/docreader
 	protoc --proto_path=proto \
 		--go_out=proto/docreader --go_opt=paths=source_relative \
 		--go-grpc_out=proto/docreader --go-grpc_opt=paths=source_relative \
