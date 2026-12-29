@@ -27,19 +27,22 @@ func NewEvalJobRepository(db *sqlx.DB) EvalJobRepository {
 	return &evalJobRepository{db: db}
 }
 
+const evalJobColumns = `id, user_id, kb_ids, dataset, status, COALESCE(report::text, '') AS report, error,
+	dataset_name, query_count, kb_names::text AS kb_names, created_at, updated_at`
+
 func (r *evalJobRepository) Create(ctx context.Context, job *models.EvalJob) error {
 	_, err := r.db.ExecContext(ctx, `
-		INSERT INTO eval_jobs (id, user_id, kb_ids, dataset, status, report, error, created_at, updated_at)
-		VALUES ($1, $2, $3, $4::jsonb, $5, NULL, '', NOW(), NOW())`,
-		job.ID, job.UserID, job.KBIDs, job.Dataset, job.Status)
+		INSERT INTO eval_jobs (id, user_id, kb_ids, dataset, status, report, error,
+		                       dataset_name, query_count, kb_names, created_at, updated_at)
+		VALUES ($1, $2, $3, $4::jsonb, $5, NULL, '', $6, $7, COALESCE(NULLIF($8, ''), '[]')::jsonb, NOW(), NOW())`,
+		job.ID, job.UserID, job.KBIDs, job.Dataset, job.Status, job.DatasetName, job.QueryCount, job.KBNames)
 	return err
 }
 
 func (r *evalJobRepository) GetByID(ctx context.Context, id string) (*models.EvalJob, error) {
 	var job models.EvalJob
 	err := r.db.GetContext(ctx, &job,
-		`SELECT id, user_id, kb_ids, dataset, status, COALESCE(report::text, '') AS report, error, created_at, updated_at
-		   FROM eval_jobs WHERE id = $1`, id)
+		`SELECT `+evalJobColumns+` FROM eval_jobs WHERE id = $1`, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -52,8 +55,7 @@ func (r *evalJobRepository) GetByID(ctx context.Context, id string) (*models.Eva
 func (r *evalJobRepository) ListByUserID(ctx context.Context, userID string) ([]*models.EvalJob, error) {
 	var jobs []*models.EvalJob
 	err := r.db.SelectContext(ctx, &jobs,
-		`SELECT id, user_id, kb_ids, dataset, status, COALESCE(report::text, '') AS report, error, created_at, updated_at
-		   FROM eval_jobs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, userID)
+		`SELECT `+evalJobColumns+` FROM eval_jobs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, userID)
 	return jobs, err
 }
 

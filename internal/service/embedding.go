@@ -146,9 +146,18 @@ func mapEmbeddingError(op string, err error) error {
 	return fmt.Errorf("%s failed", op)
 }
 
+// Embed embeds a search query. (Document text goes through BatchEmbed: some
+// providers embed the two differently.)
 func (e *EmbeddingService) Embed(ctx context.Context, text string) ([]float32, error) {
 	if e.provider == EmbeddingProviderOllama {
 		return e.embedOllama(ctx, text)
+	}
+	if e.provider == EmbeddingProviderGemini {
+		vecs, err := e.embedGemini(ctx, []string{text}, geminiTaskQuery)
+		if err != nil {
+			return nil, err
+		}
+		return vecs[0], nil
 	}
 	return e.embedOpenAI(ctx, text)
 }
@@ -263,9 +272,13 @@ func (e *EmbeddingService) embedOllama(ctx context.Context, text string) ([]floa
 	return result.Embedding, nil
 }
 
+// BatchEmbed embeds document text (chunks).
 func (e *EmbeddingService) BatchEmbed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
+	}
+	if e.provider == EmbeddingProviderGemini {
+		return e.embedGemini(ctx, texts, geminiTaskDocument)
 	}
 
 	if e.provider == EmbeddingProviderOllama {

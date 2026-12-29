@@ -18,6 +18,7 @@ const route = useRoute()
 const providers = [
   { key: 'openai', label: 'OpenAI', description: 'GPT chat models', needsKey: true, tile: 'bg-gray-900 text-white', baseHint: 'https://api.openai.com/v1', docs: 'platform.openai.com' },
   { key: 'claude', label: 'Anthropic Claude', description: 'Claude chat models', needsKey: true, tile: 'bg-orange-100 text-orange-700', baseHint: 'Default endpoint', docs: 'console.anthropic.com' },
+  { key: 'gemini', label: 'Google Gemini', description: 'Gemini chat models', needsKey: true, tile: 'bg-indigo-100 text-indigo-700', baseHint: 'https://generativelanguage.googleapis.com/v1beta', docs: 'aistudio.google.com/apikey' },
   { key: 'deepseek', label: 'DeepSeek', description: 'DeepSeek chat models', needsKey: true, tile: 'bg-blue-100 text-blue-700', baseHint: 'https://api.deepseek.com', docs: 'platform.deepseek.com' },
   { key: 'ollama', label: 'Ollama', description: 'Local models — no API key needed', needsKey: false, tile: 'bg-primary-100 text-primary-700', baseHint: 'http://localhost:11434', docs: 'ollama.com' },
 ]
@@ -37,7 +38,7 @@ const searchEngines: { key: 'tavily' | 'serpapi' | 'brave'; label: string; docs:
   { key: 'brave', label: 'Brave', docs: 'brave.com/search/api' },
 ]
 
-const providerLabels: Record<string, string> = { openai: 'OpenAI', deepseek: 'DeepSeek', claude: 'Claude', ollama: 'Ollama' }
+const providerLabels: Record<string, string> = { openai: 'OpenAI', deepseek: 'DeepSeek', claude: 'Claude', gemini: 'Gemini', ollama: 'Ollama' }
 
 // Each card saves on its own. A save sends only that card's fields.
 async function apply(update: SettingsUpdate) {
@@ -272,10 +273,15 @@ const memberSince = computed(() =>
               <span class="text-xs text-gray-400">(set by this server)</span>
             </p>
             <p v-if="!store.settings.embedding.needs_key" class="text-sm text-gray-500">Handled by this server</p>
+            <p v-else-if="store.settings.embedding.from_provider_key" class="mb-3 text-sm text-gray-500">
+              Using your {{ providerLabels[store.settings.embedding.provider] || store.settings.embedding.provider }} key from
+              <a href="#providers" class="text-primary-700 hover:underline">Model providers</a>
+              (<span class="font-mono text-[0.8rem]">{{ store.settings.embedding.key_hint }}</span>). Add a key below only to use a different one for embeddings.
+            </p>
             <KeyField
-              v-else
-              :saved="store.settings.embedding.has_key"
-              :key-hint="store.settings.embedding.key_hint"
+              v-if="store.settings.embedding.needs_key"
+              :saved="store.settings.embedding.has_key && !store.settings.embedding.from_provider_key"
+              :key-hint="store.settings.embedding.from_provider_key ? '' : store.settings.embedding.key_hint"
               :docs="providerLabels[store.settings.embedding.provider] ? `your ${providerLabels[store.settings.embedding.provider]} account` : 'your embedding provider'"
               remove-note="New uploads will wait and chat will stop until you add a key again."
               :save="saveKey('embedding')"

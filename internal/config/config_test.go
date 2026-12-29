@@ -133,6 +133,11 @@ func TestResolveEmbedding_Table(t *testing.T) {
 		{"deepseek", base("deepseek", false), ResolvedEmbedding{"deepseek", "m", "https://api.deepseek.com/v1", 1024, true}},
 		{"compatible keyed", base("openai-compatible", true), ResolvedEmbedding{"openai-compatible", "m", "http://emb", 1024, true}},
 		{"compatible keyless", base("openai-compatible", false), ResolvedEmbedding{"openai-compatible", "m", "http://emb", 1024, false}},
+		{"gemini", func() *Config {
+			c := base("gemini", false)
+			c.Gemini = GeminiConfig{BaseURL: "http://gem", EmbeddingModel: "gemini-embedding-2"}
+			return c
+		}(), ResolvedEmbedding{"gemini", "gemini-embedding-2", "http://gem", 1024, true}},
 	}
 	for _, c := range cases {
 		if got := c.cfg.ResolveEmbedding(); got != c.want {

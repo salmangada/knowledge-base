@@ -46,9 +46,18 @@ export const runUploadedEval = (dataset: EvalDataset, kbIds: string[] = []) =>
     timeout: 300000,
   })
 
+export interface EvalKB {
+  id: string
+  name: string
+}
+
 export interface EvalJob {
   id: string
   kb_ids: string
+  // Saved when the run was created; empty on runs from before that.
+  dataset_name?: string
+  query_count?: number
+  knowledge_bases?: EvalKB[]
   status: 'pending' | 'processing' | 'completed' | 'failed'
   report?: EvalReport
   error?: string
@@ -56,8 +65,8 @@ export interface EvalJob {
   updated_at: string
 }
 
-export const createEvalJob = (kbIds: string[] = [], dataset?: EvalDataset) =>
-  api.post<EvalJob>('/eval/jobs', { kb_ids: kbIds, dataset })
+export const createEvalJob = (kbIds: string[] = [], dataset?: EvalDataset, datasetName?: string) =>
+  api.post<EvalJob>('/eval/jobs', { kb_ids: kbIds, dataset, dataset_name: datasetName })
 
 export const listEvalJobs = () => api.get<{ jobs: EvalJob[] }>('/eval/jobs')
 

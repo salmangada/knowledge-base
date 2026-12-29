@@ -76,7 +76,7 @@ function askDelete(id: string) {
     confirmDeleteId.value = id
     setTimeout(() => {
       if (confirmDeleteId.value === id) confirmDeleteId.value = null
-    }, 3000)
+    }, 5000)
   }
 }
 </script>
@@ -134,19 +134,19 @@ function askDelete(id: string) {
         <div class="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
           {{ group.label }}
         </div>
-        <TransitionGroup name="list-stagger" tag="div">
+        <TransitionGroup name="list-stagger" tag="div" class="space-y-0.5">
           <div
             v-for="s in group.items"
             :key="s.id"
             @click="renamingId !== s.id && (emit('select', s.id), emit('close'))"
             :class="[
-              'group relative flex items-center rounded-lg px-2.5 py-2 text-sm cursor-pointer transition-colors',
+              'group relative flex items-center min-h-10 rounded-lg px-3 py-2.5 text-sm cursor-pointer transition-colors',
               currentId === s.id ? 'bg-primary-50 text-primary-800' : 'text-gray-700 hover:bg-surface-secondary',
             ]"
           >
             <span
               v-if="currentId === s.id"
-              class="absolute left-0 top-1/2 -translate-y-1/2 h-4 w-1 rounded-r-full bg-primary-600"
+              class="absolute left-0 top-1/2 -translate-y-1/2 h-5 w-1 rounded-r-full bg-primary-600"
             />
             <input
               v-if="renamingId === s.id"
@@ -155,13 +155,13 @@ function askDelete(id: string) {
               @keydown="onRenameKey"
               @blur="submitRename"
               @click.stop
-              class="w-full rounded-md border border-primary-300 bg-white px-2 py-0.5 text-sm outline-none focus:ring-2 focus:ring-primary-500/20"
+              class="w-full rounded-md border border-primary-300 bg-white px-2 py-1 text-sm outline-none focus:ring-2 focus:ring-primary-500/20"
             />
             <template v-else>
-              <span class="truncate flex-1 pr-1">{{ s.title || 'New chat' }}</span>
+              <span class="truncate flex-1 pr-2 leading-5">{{ s.title || 'New chat' }}</span>
               <span
                 :class="[
-                  'flex items-center gap-0.5 shrink-0',
+                  'flex items-center gap-1 shrink-0',
                   confirmDeleteId === s.id ? 'flex' : 'hidden group-hover:flex',
                 ]"
               >
@@ -169,10 +169,11 @@ function askDelete(id: string) {
                   v-if="confirmDeleteId !== s.id"
                   type="button"
                   @click.stop="startRename(s)"
-                  class="p-1 rounded text-gray-400 hover:text-gray-700 hover:bg-white"
+                  class="p-1.5 rounded-md text-gray-400 hover:text-gray-700 hover:bg-white"
                   title="Rename"
+                  aria-label="Rename chat"
                 >
-                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931z" />
                   </svg>
                 </button>
@@ -180,15 +181,16 @@ function askDelete(id: string) {
                   type="button"
                   @click.stop="askDelete(s.id)"
                   :class="[
-                    'rounded transition-colors',
+                    'rounded-md transition-colors',
                     confirmDeleteId === s.id
-                      ? 'px-1.5 py-0.5 text-[11px] font-medium bg-red-600 text-white'
-                      : 'p-1 text-gray-400 hover:text-red-600 hover:bg-white',
+                      ? 'px-2.5 py-1 text-xs font-medium bg-red-600 text-white hover:bg-red-700'
+                      : 'p-1.5 text-gray-400 hover:text-red-600 hover:bg-white',
                   ]"
                   :title="confirmDeleteId === s.id ? 'Click again to delete' : 'Delete'"
+                  :aria-label="confirmDeleteId === s.id ? 'Confirm delete chat' : 'Delete chat'"
                 >
                   <template v-if="confirmDeleteId === s.id">Delete?</template>
-                  <svg v-else class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <svg v-else class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                   </svg>
                 </button>

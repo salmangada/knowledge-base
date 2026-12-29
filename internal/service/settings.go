@@ -18,7 +18,7 @@ import (
 	"github.com/salman/knowledge-base/internal/service/websearch"
 )
 
-var knownProviders = []string{"openai", "claude", "deepseek", "ollama"}
+var knownProviders = []string{"openai", "claude", "gemini", "deepseek", "ollama"}
 
 type ProviderView struct {
 	Configured bool   `json:"configured"`
@@ -115,13 +115,14 @@ func (s *SettingsService) Get(ctx context.Context, userID string) (map[string]in
 
 	// has_key follows the readiness rule: a saved key counts only when it
 	// decrypts.
-	embKey := s.decryptedEmbeddingKey(settings)
+	embKey, fromProvider := s.embeddingKeyOf(settings)
 	embedding := map[string]interface{}{
-		"provider":  s.emb.Provider,
-		"model":     s.emb.Model,
-		"needs_key": s.emb.NeedsKey,
-		"has_key":   embKey != "",
-		"key_hint":  maskKey(embKey),
+		"provider":          s.emb.Provider,
+		"model":             s.emb.Model,
+		"needs_key":         s.emb.NeedsKey,
+		"has_key":           embKey != "",
+		"key_hint":          maskKey(embKey),
+		"from_provider_key": fromProvider,
 	}
 
 	keys := s.decryptedSearchKeys(settings)
@@ -245,11 +246,28 @@ func (s *SettingsService) encryptOrClear(plain string) (string, error) {
 	return s.encrypt(plain)
 }
 
+// decryptedEmbeddingKey is the key used for embeddings; see embeddingKeyOf.
 func (s *SettingsService) decryptedEmbeddingKey(settings *models.UserSettings) string {
-	if settings == nil || settings.Embedding.APIKey == "" {
-		return ""
+	key, _ := s.embeddingKeyOf(settings)
+	return key
+}
+
+// embeddingKeyOf returns the embedding key: the one saved for embeddings,
+// else, when the server embeds with a chat provider's API (gemini), the
+// user's key for that provider. fromProvider marks the second case.
+func (s *SettingsService) embeddingKeyOf(settings *models.UserSettings) (key string, fromProvider bool) {
+	if settings == nil {
+		return "", false
 	}
-	return s.readKey(settings.Embedding.APIKey)
+	if key := s.readKey(settings.Embedding.APIKey); key != "" {
+		return key, false
+	}
+	if s.emb.Provider == "gemini" {
+		if key := s.readKey(settings.Providers["gemini"].APIKey); key != "" {
+			return key, true
+		}
+	}
+	return "", false
 }
 
 // readKey decrypts a saved key. A key that cannot be read (for example after a
@@ -304,6 +322,18 @@ func (s *SettingsService) WithUserKeys(ctx context.Context, userID string) (cont
 		case "claude":
 			if key != "" {
 				overrides[llm.ProviderClaude] = llm.NewClaudeClient(key)
+			}
+		case "gemini":
+			if key != "" {
+				base := p.BaseURL
+				if base == "" {
+					base = s.cfg.Gemini.BaseURL
+				}
+				model := p.Model
+				if model == "" {
+					model = s.cfg.Gemini.ChatModel
+				}
+				overrides[llm.ProviderGemini] = llm.NewGeminiClient(key, base, model)
 			}
 		case "deepseek":
 			if key != "" {
@@ -404,6 +434,8 @@ func (s *SettingsService) defaultModel(name string) string {
 		return firstNonEmpty(s.cfg.LLM.ChatModel, "gpt-4o-mini")
 	case "claude":
 		return "claude-sonnet-4-20250514"
+	case "gemini":
+		return firstNonEmpty(s.cfg.Gemini.ChatModel, llm.DefaultGeminiChatModel)
 	case "deepseek":
 		return firstNonEmpty(s.cfg.DeepSeek.ChatModel, "deepseek-chat")
 	case "ollama":
@@ -417,6 +449,8 @@ func (s *SettingsService) defaultBaseURL(name string) string {
 	switch name {
 	case "openai":
 		return s.cfg.LLM.OpenAIBaseURL
+	case "gemini":
+		return firstNonEmpty(s.cfg.Gemini.BaseURL, llm.DefaultGeminiBaseURL)
 	case "deepseek":
 		return s.cfg.DeepSeek.BaseURL
 	case "ollama":

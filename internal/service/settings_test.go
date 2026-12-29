@@ -369,3 +369,54 @@ func TestSave_PartialUpdateKeepsOtherFields(t *testing.T) {
 		t.Fatalf("explicit blank default_model must clear it, got %q", repo.s.DefaultModel)
 	}
 }
+
+func TestGeminiKey_ChatAndEmbeddings(t *testing.T) {
+	gemini := EmbeddingInfo{Provider: "gemini", Model: "gemini-embedding-2", NeedsKey: true}
+	svc, repo := newReadinessSvc(t, &config.Config{}, gemini, func(s *SettingsService, us *models.UserSettings) {
+		us.Providers = map[string]models.ProviderSettings{"gemini": {APIKey: enc(t, s, "g-user-key")}}
+	})
+
+	ctx, err := svc.WithUserKeys(context.Background(), "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := llm.ClientsFromContext(ctx)[llm.ProviderGemini]; !ok || c.Provider() != llm.ProviderGemini {
+		t.Fatal("gemini chat client missing")
+	}
+	if embeddingKeyFrom(ctx) != "g-user-key" {
+		t.Fatal("embeddings should use the Gemini key when no embedding key is saved")
+	}
+	r, err := svc.Readiness(context.Background(), "u1")
+	if err != nil || !r.Embedding || !r.PersonalModel {
+		t.Fatalf("readiness %+v %v", r, err)
+	}
+	got, err := svc.Get(context.Background(), "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emb := got["embedding"].(map[string]interface{})
+	if emb["has_key"] != true || emb["from_provider_key"] != true {
+		t.Fatalf("embedding view %+v", emb)
+	}
+
+	// A saved embedding key wins over the provider key.
+	repo.s.Embedding.APIKey = enc(t, svc, "g-embed-key")
+	ctx, _ = svc.WithUserKeys(context.Background(), "u1")
+	if embeddingKeyFrom(ctx) != "g-embed-key" {
+		t.Fatal("saved embedding key should win")
+	}
+	got, _ = svc.Get(context.Background(), "u1")
+	if got["embedding"].(map[string]interface{})["from_provider_key"] != false {
+		t.Fatal("from_provider_key should be false with a saved embedding key")
+	}
+}
+
+func TestGeminiKey_NotReusedForOtherEmbeddingProviders(t *testing.T) {
+	svc, _ := newReadinessSvc(t, &config.Config{}, EmbeddingInfo{Provider: "openai", NeedsKey: true}, func(s *SettingsService, us *models.UserSettings) {
+		us.Providers = map[string]models.ProviderSettings{"gemini": {APIKey: enc(t, s, "g-user-key")}}
+	})
+	ctx, _ := svc.WithUserKeys(context.Background(), "u1")
+	if k := embeddingKeyFrom(ctx); k != "" {
+		t.Fatalf("a Gemini key must not be sent to OpenAI embeddings: %q", k)
+	}
+}

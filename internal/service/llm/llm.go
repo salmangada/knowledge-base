@@ -53,6 +53,7 @@ const (
 	ProviderClaude   Provider = "claude"
 	ProviderOllama   Provider = "ollama"
 	ProviderDeepSeek Provider = "deepseek"
+	ProviderGemini   Provider = "gemini"
 )
 
 // Message represents a single message in a conversation.
@@ -84,7 +85,7 @@ type Client interface {
 }
 
 // DefaultFallbackOrder is the order in which providers are tried when no specific provider is requested.
-var DefaultFallbackOrder = []Provider{ProviderOpenAI, ProviderClaude, ProviderDeepSeek, ProviderOllama}
+var DefaultFallbackOrder = []Provider{ProviderOpenAI, ProviderClaude, ProviderGemini, ProviderDeepSeek, ProviderOllama}
 
 // Resolve picks a client from the map. If provider is specified and found, it's returned.
 // Otherwise, falls back through DefaultFallbackOrder.
