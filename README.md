@@ -207,6 +207,12 @@ and read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and pull request s
 
 If Knowledge Base is useful to you, **give it a ⭐**. It helps other people find it.
 
+## Acknowledgements
+
+Several design ideas, such as generated questions per chunk, linked chunks and
+duplicate detection by content hash, were inspired by
+[WeKnora](https://github.com/Tencent/WeKnora) (MIT).
+
 ## License
 
 [MIT](LICENSE)
