@@ -67,7 +67,7 @@ Knowledge Base system, accurate to the current implementation.
 
 Notable: **Redis was removed** (it was unused). Neo4j and the MinerU GPU parser
 are optional profiles. Embeddings and LLMs come from OpenAI, Anthropic Claude,
-DeepSeek, or Ollama.
+Google Gemini, DeepSeek, or Ollama.
 
 ---
 
@@ -390,10 +390,21 @@ index for it.
 | OpenAI | `text-embedding-3-small` | 1536 |
 | Ollama | `nomic-embed-text` | 768 (auto-detected at startup) |
 | OpenAI-compatible | `EMBEDDING_MODEL` | `EMBEDDING_DIMENSIONS` |
+| Gemini | `GEMINI_EMBEDDING_MODEL` (`gemini-embedding-2`) | `EMBEDDING_DIMENSIONS`, 128–3072 |
 
 Provider selection: `EMBEDDING_PROVIDER` (`auto` or empty means OpenAI; set
 `ollama` explicitly for Ollama). The deployment fixes the model and dimension;
 the API key is the user's own (see [Keys](#keys)).
+
+**Gemini** (`embedding_gemini.go`) calls the native `batchEmbedContents`
+endpoint, at most 100 texts per call, with `EMBEDDING_DIMENSIONS` sent as
+`outputDimensionality`. Gemini embeds a question and a passage differently:
+`Embed` is only used for search queries and `BatchEmbed` only for chunks, so
+queries are sent as `task: search result | query: …` and chunks as
+`title: none | text: …` (`gemini-embedding-001` takes `taskType`
+`RETRIEVAL_QUERY` / `RETRIEVAL_DOCUMENT` instead). If the user saved no
+separate embedding key, their Gemini key from Model providers is used; the
+Settings embeddings card says so.
 
 ### Contextual enrichment
 
@@ -460,8 +471,11 @@ also drops chunks whose document is deleted or not ready, so a stale vector
 never surfaces old text. (Points written before this change still carry a
 `content` key; it is ignored.)
 
-Collections are namespaced by dimension, so switching embedding providers
-creates a new collection rather than corrupting an existing one.
+Collections are namespaced by dimension only. Switching to a provider or model
+with a *different* dimension creates a new collection; switching at the *same*
+dimension (e.g. OpenAI 1536 → Gemini 1536) writes into the same collection,
+where old and new vectors are not comparable. Either way, reprocess every
+document after changing `EMBEDDING_PROVIDER` or the embedding model.
 
 ### Neo4j (optional)
 
@@ -933,7 +947,19 @@ awaiting_key | failed ── Process ──▶ pending ─▶ …
 - Chat/research attach per-user clients via context (`SettingsService.WithUserKeys`
   → `llm.WithClients`). There is no fallback to server env keys.
 
-Providers: OpenAI, Anthropic Claude, DeepSeek, Ollama.
+Providers: OpenAI, Anthropic Claude, Google Gemini, DeepSeek, Ollama.
+
+**Gemini chat** (`internal/service/llm/gemini.go`) uses the native API
+(`models/{model}:generateContent`, streaming via
+`:streamGenerateContent?alt=sse`), with the key in the `x-goog-api-key`
+header, never the URL. System messages become `systemInstruction`, the
+assistant role becomes `model`, and consecutive same-role messages are joined.
+Thinking tokens count against `maxOutputTokens`, so the client never sends a
+budget below 2,048; thought parts are dropped from the answer. A blocked
+prompt or an empty answer is an error, not a blank reply. Google answers an
+invalid key with 400 `API_KEY_INVALID`; that and 401/403 count as a rejected
+key. Default model: `GEMINI_CHAT_MODEL` (`gemini-3.5-flash-lite`). In the
+fallback order Gemini comes after Claude.
 
 ---
 
@@ -1003,6 +1029,16 @@ never counted (small judges list them despite the prompt).
 Jobs run in a goroutine and transition `pending → processing → completed |
 failed`, persisting the report in `eval_jobs`. The UI polls every 6 seconds.
 The CLI remains available via `go run ./cmd/eval`.
+
+Each job also saves what it ran on, at creation (migration 000014):
+`dataset_name` (the uploaded file's name, sent as `dataset_name` in the create
+request, or "Built-in golden set"), `query_count`, and `kb_names`, the
+`{id, name}` of every knowledge base the run searches (each question's own
+ids, else the dataset default, else the selected or all of the user's
+knowledge bases). The names are a snapshot, so a run still says what it
+searched after a knowledge base is renamed or deleted; the Evaluations page
+shows the file and the knowledge bases in the run list and the run header, and
+strikes through deleted ones. Runs created before this show no file name.
 
 ---
 

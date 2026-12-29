@@ -47,11 +47,37 @@ const report = computed(() => (selectedJob.value?.status === 'completed' ? selec
 const showForm = computed(() => composing.value || (loaded.value && jobs.value.length === 0))
 
 const kbNames = computed(() => new Map(docStore.knowledgeBases.map((kb) => [kb.id, kb.name])))
-function jobKBLabel(job: EvalJob): string {
+// The knowledge bases a run searched. Runs save their names when created;
+// older runs fall back to the ids and today's names.
+function jobKBs(job: EvalJob): { id: string; name: string; gone: boolean }[] {
+  // Until the knowledge bases load, nothing counts as deleted.
+  const known = docStore.knowledgeBases.length > 0
+  const saved = job.knowledge_bases || []
+  if (saved.length > 0) {
+    return saved.map((kb) => {
+      const now = kbNames.value.get(kb.id)
+      return { id: kb.id, name: now || kb.name || 'Unnamed knowledge base', gone: known && !now }
+    })
+  }
   const ids = job.kb_ids ? job.kb_ids.split(',').filter(Boolean) : []
-  if (ids.length === 0) return 'All your knowledge bases'
-  const names = ids.map((id) => kbNames.value.get(id) || 'Deleted knowledge base')
+  return ids.map((id) => {
+    const now = kbNames.value.get(id)
+    return { id, name: now || (known ? 'Deleted knowledge base' : '…'), gone: known && !now }
+  })
+}
+
+function jobKBLabel(job: EvalJob): string {
+  const names = jobKBs(job).map((kb) => kb.name)
+  if (names.length === 0) return 'All your knowledge bases'
   return names.length <= 2 ? names.join(', ') : `${names[0]} + ${names.length - 1} more`
+}
+
+function jobDatasetLabel(job: EvalJob): string {
+  return job.dataset_name || 'Golden set not recorded'
+}
+
+function jobQuestionCount(job: EvalJob): number | null {
+  return job.query_count || job.report?.total_queries || null
 }
 
 function headline(job: EvalJob): string {
@@ -191,7 +217,7 @@ async function submit() {
   submitting.value = true
   formError.value = ''
   try {
-    const { data } = await createEvalJob(selectedKBs.value, dataset.value ?? undefined)
+    const { data } = await createEvalJob(selectedKBs.value, dataset.value ?? undefined, dataset.value ? datasetName.value : undefined)
     jobs.value = [data, ...jobs.value.filter((j) => j.id !== data.id)]
     selectedJobId.value = data.id
     composing.value = false
@@ -335,6 +361,9 @@ function elapsed(job: EvalJob) {
               <span class="flex items-center justify-between gap-2">
                 <span class="truncate text-sm font-medium text-gray-800">{{ jobKBLabel(job) }}</span>
                 <span class="shrink-0 text-[11px] text-gray-400">{{ relativeTime(job.created_at) }}</span>
+              </span>
+              <span class="block truncate text-[11px] text-gray-500" :title="jobDatasetLabel(job)">
+                {{ jobDatasetLabel(job) }}<template v-if="jobQuestionCount(job)"> · {{ jobQuestionCount(job) }} q</template>
               </span>
               <span class="block truncate text-[11px] text-gray-400">
                 <template v-if="job.status === 'completed'">{{ headline(job) }}</template>
@@ -490,8 +519,34 @@ function elapsed(job: EvalJob) {
             </div>
             <p class="mt-1 text-sm text-gray-500">
               {{ new Date(selectedJob.created_at).toLocaleString() }}
-              <template v-if="report"> · {{ report.total_queries }} questions</template>
+              <template v-if="jobQuestionCount(selectedJob)"> · {{ jobQuestionCount(selectedJob) }} questions</template>
             </p>
+            <dl class="mt-3 grid gap-2 text-sm sm:grid-cols-[8rem_1fr]">
+              <dt class="text-gray-500">Golden set</dt>
+              <dd class="min-w-0">
+                <span
+                  :class="['inline-flex max-w-full items-center gap-1.5 rounded-lg px-2 py-0.5 font-mono text-[0.8rem]',
+                    selectedJob.dataset_name ? 'bg-surface-secondary text-gray-800' : 'text-gray-400']"
+                  :title="jobDatasetLabel(selectedJob)"
+                >
+                  <svg class="w-3.5 h-3.5 shrink-0 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                  </svg>
+                  <span class="truncate">{{ jobDatasetLabel(selectedJob) }}</span>
+                </span>
+              </dd>
+              <dt class="text-gray-500">Knowledge bases</dt>
+              <dd class="flex flex-wrap gap-1.5">
+                <span v-if="jobKBs(selectedJob).length === 0" class="text-gray-400">All your knowledge bases</span>
+                <span
+                  v-for="kb in jobKBs(selectedJob)"
+                  :key="kb.id"
+                  :class="['inline-flex items-center rounded-lg px-2 py-0.5 text-[0.8rem]',
+                    kb.gone ? 'bg-gray-100 text-gray-400 line-through' : 'bg-primary-50 text-primary-800']"
+                  :title="kb.gone ? 'This knowledge base was deleted' : kb.id"
+                >{{ kb.name }}</span>
+              </dd>
+            </dl>
           </div>
           <div class="flex shrink-0 items-center gap-2">
             <BaseButton v-if="report" variant="secondary" @click="downloadReport(selectedJob)">

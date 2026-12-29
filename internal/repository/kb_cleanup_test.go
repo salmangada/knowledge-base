@@ -108,3 +108,35 @@ func ids(docs []*models.Document) []string {
 	}
 	return out
 }
+
+func TestEvalJob_SavesRunDetails(t *testing.T) {
+	db := newMigratedTestDB(t)
+	repo := NewEvalJobRepository(db)
+	ctx := context.Background()
+
+	withDetails := &models.EvalJob{ID: "11111111-1111-1111-1111-111111111111", UserID: "u1", Dataset: "{}", Status: "pending",
+		DatasetName: "golden_kestrel_orion.json", QueryCount: 107, KBNames: `[{"id":"kb1","name":"Kestrel"}]`}
+	bare := &models.EvalJob{ID: "22222222-2222-2222-2222-222222222222", UserID: "u1", Dataset: "{}", Status: "pending"}
+	for _, j := range []*models.EvalJob{withDetails, bare} {
+		if err := repo.Create(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := repo.GetByID(ctx, withDetails.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatasetName != "golden_kestrel_orion.json" || got.QueryCount != 107 || got.KBNames != `[{"id": "kb1", "name": "Kestrel"}]` {
+		t.Fatalf("details %+v", got)
+	}
+	list, err := repo.ListByUserID(ctx, "u1")
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list %d %v", len(list), err)
+	}
+	for _, j := range list {
+		if j.ID == bare.ID && (j.KBNames != "[]" || j.DatasetName != "" || j.QueryCount != 0) {
+			t.Fatalf("defaults %+v", j)
+		}
+	}
+}

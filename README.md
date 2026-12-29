@@ -12,7 +12,7 @@ A RAG (Retrieval-Augmented Generation) system built with Go and Vue. Upload docu
 | Vector store | Qdrant |
 | Graph (optional) | Neo4j |
 | Document parsing | Python DocReader (gRPC): pymupdf4llm, RapidOCR, MarkItDown |
-| AI providers | OpenAI, Anthropic Claude, DeepSeek, Ollama (local) |
+| AI providers | OpenAI, Anthropic Claude, Google Gemini, DeepSeek, Ollama (local) |
 | Embeddings | OpenAI `text-embedding-3-small`, Ollama `nomic-embed-text`, OpenAI-compatible endpoints |
 
 ## Features
@@ -93,8 +93,9 @@ curl http://localhost:11434/api/tags                       # Ollama models
 ```
 
 Embedding providers use different dimensions, so collections are namespaced
-(e.g. `kb_embeddings_768` vs `kb_embeddings_1536`). Switching providers requires
-re-uploading documents.
+(e.g. `kb_embeddings_768` vs `kb_embeddings_1536`). Switching the embedding
+provider or model (for example to `EMBEDDING_PROVIDER=gemini`) requires
+reprocessing every document, even when the dimension stays the same.
 
 ## Contributing
 

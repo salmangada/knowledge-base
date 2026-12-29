@@ -120,6 +120,59 @@ func (h *EvalHandler) kbIDsFromRequest(c *gin.Context) []string {
 type createEvalJobRequest struct {
 	KBIDs   []string          `json:"kb_ids"`
 	Dataset *evaldata.Dataset `json:"dataset"`
+	// DatasetName is the uploaded golden file's name, shown with the run.
+	DatasetName string `json:"dataset_name"`
+}
+
+// BuiltInDatasetName labels runs that used the server's embedded dataset.
+const BuiltInDatasetName = "Built-in golden set"
+
+// evalKB is a knowledge base as named when an evaluation was created.
+type evalKB struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// datasetLabel cleans an uploaded file name for display: no path, no control
+// characters, at most 200 characters.
+func datasetLabel(name string, uploaded bool) string {
+	if !uploaded {
+		return BuiltInDatasetName
+	}
+	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
+		name = name[i+1:]
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(name))
+	if r := []rune(name); len(r) > 200 {
+		name = string(r[:200])
+	}
+	if name == "" {
+		return "Uploaded dataset"
+	}
+	return name
+}
+
+// kbNamesJSON snapshots the names of the knowledge bases a run searches.
+func (h *EvalHandler) kbNamesJSON(ctx context.Context, userID string, ids []string) string {
+	names := map[string]string{}
+	if list, err := h.kbRepo.ListByUserID(ctx, userID); err == nil {
+		for _, kb := range list {
+			names[kb.ID] = kb.Name
+		}
+	} else {
+		log.Printf("eval: list knowledge bases for names: %v", err)
+	}
+	out := make([]evalKB, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, evalKB{ID: id, Name: names[id]})
+	}
+	data, _ := json.Marshal(out)
+	return string(data)
 }
 
 // CreateJob starts an asynchronous evaluation and returns the pending job.
@@ -166,11 +219,14 @@ func (h *EvalHandler) CreateJob(c *gin.Context) {
 		jobKBIDs = strings.Join(fallbackKBIDs, ",")
 	}
 	job := &models.EvalJob{
-		ID:      uuid.New().String(),
-		UserID:  userID,
-		KBIDs:   jobKBIDs,
-		Dataset: string(datasetJSON),
-		Status:  "pending",
+		ID:          uuid.New().String(),
+		UserID:      userID,
+		KBIDs:       jobKBIDs,
+		Dataset:     string(datasetJSON),
+		Status:      "pending",
+		DatasetName: datasetLabel(req.DatasetName, req.Dataset != nil),
+		QueryCount:  len(dataset.Queries),
+		KBNames:     h.kbNamesJSON(c.Request.Context(), userID, service.EvalSearchedKBIDs(dataset, fallbackKBIDs)),
 	}
 	if err := h.jobRepo.Create(c.Request.Context(), job); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -264,23 +320,32 @@ func (h *EvalHandler) updateJob(ctx context.Context, jobID, status, report, errM
 }
 
 type evalJobResponse struct {
-	ID        string          `json:"id"`
-	KBIDs     string          `json:"kb_ids"`
-	Status    string          `json:"status"`
-	Report    json.RawMessage `json:"report,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	CreatedAt time.Time       `json:"created_at"`
-	UpdatedAt time.Time       `json:"updated_at"`
+	ID          string          `json:"id"`
+	KBIDs       string          `json:"kb_ids"`
+	DatasetName string          `json:"dataset_name"`
+	QueryCount  int             `json:"query_count"`
+	KBs         []evalKB        `json:"knowledge_bases"`
+	Status      string          `json:"status"`
+	Report      json.RawMessage `json:"report,omitempty"`
+	Error       string          `json:"error,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
 func evalJobResponseFromModel(job *models.EvalJob) evalJobResponse {
 	resp := evalJobResponse{
-		ID:        job.ID,
-		KBIDs:     job.KBIDs,
-		Status:    job.Status,
-		Error:     job.Error,
-		CreatedAt: job.CreatedAt,
-		UpdatedAt: job.UpdatedAt,
+		ID:          job.ID,
+		KBIDs:       job.KBIDs,
+		DatasetName: job.DatasetName,
+		QueryCount:  job.QueryCount,
+		KBs:         []evalKB{},
+		Status:      job.Status,
+		Error:       job.Error,
+		CreatedAt:   job.CreatedAt,
+		UpdatedAt:   job.UpdatedAt,
+	}
+	if job.KBNames != "" {
+		_ = json.Unmarshal([]byte(job.KBNames), &resp.KBs)
 	}
 	if job.Report != "" && job.Report != "null" {
 		resp.Report = json.RawMessage(job.Report)

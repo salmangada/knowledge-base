@@ -78,6 +78,8 @@ func main() {
 		cancel()
 	case "deepseek", "openai-compatible":
 		embeddingCfg.Provider = service.EmbeddingProviderOpenAICompatible
+	case "gemini":
+		embeddingCfg.Provider = service.EmbeddingProviderGemini
 	default:
 		embeddingCfg.Provider = service.EmbeddingProviderOpenAI
 	}

@@ -19,6 +19,7 @@ const emit = defineEmits<{
 const PROVIDERS = [
   { value: 'openai', label: 'OpenAI' },
   { value: 'claude', label: 'Claude' },
+  { value: 'gemini', label: 'Gemini' },
   { value: 'deepseek', label: 'DeepSeek' },
   { value: 'ollama', label: 'Ollama' },
 ]

@@ -96,6 +96,24 @@ func ScopeEval(ctx context.Context, kbs repository.KnowledgeBaseRepository, user
 	return scoped, fallback, nil
 }
 
+// EvalSearchedKBIDs lists, in first-use order, the knowledge bases a run
+// searches: each query's own ids, else the dataset default, else fallback
+// (the same choice RunEval makes per query).
+func EvalSearchedKBIDs(dataset evaldata.Dataset, fallbackKBIDs []string) []string {
+	var all []string
+	for _, q := range dataset.Queries {
+		ids := q.KnowledgeBaseIDs
+		if len(ids) == 0 {
+			ids = dataset.DefaultKBIDs
+		}
+		if len(ids) == 0 {
+			ids = fallbackKBIDs
+		}
+		all = append(all, ids...)
+	}
+	return uniqueIDs(all)
+}
+
 // RunEval runs the golden dataset through retrieval and, optionally, reranking.
 // Passing a nil reranker reports retrieval-only metrics.
 func RunEval(

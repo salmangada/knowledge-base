@@ -268,6 +268,8 @@ func buildEmbeddingConfig(cfg *config.Config, pool *ants.Pool) service.Embedding
 		}
 	case "deepseek", "openai-compatible":
 		embeddingCfg.Provider = service.EmbeddingProviderOpenAICompatible
+	case "gemini":
+		embeddingCfg.Provider = service.EmbeddingProviderGemini
 	default:
 		embeddingCfg.Provider = service.EmbeddingProviderOpenAI
 	}

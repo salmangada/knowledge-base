@@ -15,6 +15,8 @@ export interface EmbeddingView {
   needs_key: boolean
   has_key: boolean
   key_hint: string
+  // The key is the user's chat-provider key (e.g. Gemini), not a separate one.
+  from_provider_key?: boolean
 }
 
 export interface SearchKeyView {

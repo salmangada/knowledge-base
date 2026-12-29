@@ -24,6 +24,7 @@ type Config struct {
 	LLM           LLMConfig
 	Ollama        OllamaConfig
 	DeepSeek      DeepSeekConfig
+	Gemini        GeminiConfig
 	JWT           JWTConfig
 	Storage       StorageConfig
 	Embedding     EmbeddingConfig
@@ -228,6 +229,13 @@ type DeepSeekConfig struct {
 	ChatModel string
 }
 
+// GeminiConfig points at the Gemini Developer API (keys are per user).
+type GeminiConfig struct {
+	BaseURL        string
+	ChatModel      string
+	EmbeddingModel string // used when EMBEDDING_PROVIDER=gemini
+}
+
 type JWTConfig struct {
 	Secret string
 	Expiry time.Duration
@@ -369,6 +377,12 @@ func Load() (*Config, error) {
 		ChatModel: getEnv("DEEPSEEK_CHAT_MODEL", "deepseek-chat"),
 	}
 
+	cfg.Gemini = GeminiConfig{
+		BaseURL:        getEnv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"),
+		ChatModel:      getEnv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite"),
+		EmbeddingModel: getEnv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-2"),
+	}
+
 	cfg.Research = ResearchConfig{
 		SearXNGURL: getEnv("SEARXNG_URL", ""),
 		MaxResults: getEnvInt("RESEARCH_MAX_RESULTS", 5),
@@ -470,6 +484,11 @@ func (c *Config) ResolveEmbedding() ResolvedEmbedding {
 	case "deepseek":
 		r.Provider = "deepseek"
 		r.BaseURL = "https://api.deepseek.com/v1"
+	case "gemini":
+		// EMBEDDING_DIMENSIONS is sent as outputDimensionality (128-3072).
+		r.Provider = "gemini"
+		r.Model = c.Gemini.EmbeddingModel
+		r.BaseURL = c.Gemini.BaseURL
 	case "openai-compatible":
 		r.Provider = "openai-compatible"
 		r.BaseURL = c.Embedding.BaseURL
