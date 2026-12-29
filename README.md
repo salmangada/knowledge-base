@@ -1,184 +1,212 @@
-# AI Knowledge Base
+<div align="center">
 
-A RAG (Retrieval-Augmented Generation) system built with Go and Vue. Upload documents (PDF, DOCX, XLSX, images, and more), and the app extracts, chunks, embeds, and lets you chat or search over them. This is a learning project.
+<img src=".github/assets/banner.svg" alt="Knowledge Base: chat with your documents, every answer cited" width="100%">
 
-## Tech Stack
+<p>
+  <a href="#how-it-works"><img src="https://img.shields.io/badge/RAG-22c55e?style=for-the-badge" alt="RAG"></a>
+  <a href="#deep-research"><img src="https://img.shields.io/badge/Deep_Research-a855f7?style=for-the-badge" alt="Deep Research"></a>
+  <a href="#how-it-works"><img src="https://img.shields.io/badge/Hybrid_Search-3b82f6?style=for-the-badge" alt="Hybrid Search"></a>
+  <a href="#features"><img src="https://img.shields.io/badge/Citations-f59e0b?style=for-the-badge" alt="Citations"></a>
+  <a href="#evaluation"><img src="https://img.shields.io/badge/Evals-ec4899?style=for-the-badge" alt="Evals"></a>
+  <a href="#providers"><img src="https://img.shields.io/badge/Multi--LLM-06b6d4?style=for-the-badge" alt="Multi-LLM"></a>
+  <a href="#run-fully-local"><img src="https://img.shields.io/badge/Runs_Local-64748b?style=for-the-badge&logo=ollama&logoColor=white" alt="Runs local with Ollama"></a>
+</p>
 
-| Layer | Technology |
-|---|---|
-| Backend | Go 1.24, Gin, sqlx |
-| Frontend | Vue 3, TypeScript, Tailwind CSS v4, Pinia |
-| Metadata store | PostgreSQL 16 |
-| Vector store | Qdrant |
-| Graph (optional) | Neo4j |
-| Document parsing | Python DocReader (gRPC): pymupdf4llm, RapidOCR, MarkItDown |
-| AI providers | OpenAI, Anthropic Claude, Google Gemini, DeepSeek, Ollama (local) |
-| Embeddings | OpenAI `text-embedding-3-small`, Ollama `nomic-embed-text`, OpenAI-compatible endpoints |
+### Upload your documents. Ask in plain language. Get answers that cite the exact passage.
+
+A self-hosted RAG app built with Go and Vue. Bring your own model, or run everything locally with Ollama.
+
+<p>
+  <a href="https://github.com/salmangada/knowledge-base/actions/workflows/ci.yml"><img src="https://github.com/salmangada/knowledge-base/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white" alt="Go 1.26">
+  <img src="https://img.shields.io/badge/Vue-3-42b883?logo=vuedotjs&logoColor=white" alt="Vue 3">
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
+  <a href="https://github.com/salmangada/knowledge-base/stargazers"><img src="https://img.shields.io/github/stars/salmangada/knowledge-base?style=social" alt="GitHub stars"></a>
+</p>
+
+[**Quick start**](#quick-start) · [**Features**](#features) · [**How it works**](#how-it-works) · [**Architecture**](ARCHITECTURE.md) · [**Contributing**](CONTRIBUTING.md)
+
+<br>
+
+<img src=".github/assets/screenshots/chat.png" alt="A chat answer with numbered citations, a table and suggested follow-up questions" width="100%">
+
+</div>
+
+## Why Knowledge Base
+
+- **Answers you can check.** Every claim links to the passage it came from.
+- **Finds what one search method misses.** Vector, keyword and typo-tolerant search run together and are merged into one ranking.
+- **Understands the question first.** A planner decides whether to look something up, summarize a document, compare documents, or ask which one you mean.
+- **Handles big, messy files.** Scanned pages are OCR'd, chunks follow headings and tables, and processing picks up where it stopped after a crash.
+- **Your models, your keys.** OpenAI, Claude, Gemini, DeepSeek or local Ollama. Keys are stored encrypted, per user.
+- **Measured, not guessed.** Built-in retrieval and answer evals show whether a change helped.
 
 ## Features
 
-- Multi-format ingestion with OCR fallback for scanned files
-- Hybrid retrieval: vector + keyword + graph, fused with Reciprocal Rank Fusion
-- LLM reranking with MMR for diversity
-- Provider-agnostic embeddings with auto-detected dimensions and contextual chunk enrichment
-- Evaluation harness (hit@k, MRR, precision@k)
-- Streaming chat and web research with citations
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Cited chat</b><br>
+      Answers stream in with numbered sources, tables and one-click follow-ups.
+      <br><br>
+      <img src=".github/assets/screenshots/chat.png" alt="Cited chat">
+    </td>
+    <td width="50%" valign="top">
+      <b>Document library</b><br>
+      Drop in PDFs, Word, Excel, CSV, Markdown or images and watch each one move through parsing, embedding and summarizing.
+      <br><br>
+      <img src=".github/assets/screenshots/documents.png" alt="Document library with processing status">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a id="deep-research"></a><b>Deep research</b><br>
+      Turns one question into a long, cited report from the web, your documents, or both. Download it as Markdown.
+      <br><br>
+      <img src=".github/assets/screenshots/research.png" alt="Deep research report with sources">
+    </td>
+    <td width="50%" valign="top">
+      <a id="evaluation"></a><b>Evaluation</b><br>
+      Upload a golden set and track Hit@k, MRR, nDCG and MAP for every run, question by question.
+      <br><br>
+      <img src=".github/assets/screenshots/eval.png" alt="Retrieval evaluation metrics">
+    </td>
+  </tr>
+</table>
 
-## Quick Start
+**Also included:** duplicate detection and instant copies across knowledge bases, a summary for every document, per-user upload limits, an optional Neo4j knowledge graph, an optional cross-encoder reranker, and a DocReader load-test tool.
 
-Prerequisites: Go 1.24+, Node.js 20+, Docker & Docker Compose.
+## How it works
 
-```bash
-# 1. Configure environment
-cp .env.example .env
-# edit .env as needed (API keys are added per user in Settings, not here)
+```mermaid
+flowchart LR
+    U[Upload<br/>PDF · Word · Excel · CSV · MD · images] --> P[DocReader<br/>parse + OCR]
+    P --> C[Chunk by<br/>headings and tables]
+    C --> E[Embed +<br/>summarize]
+    E --> Q[(Qdrant<br/>vectors)]
+    E --> G[(Postgres<br/>text + keywords)]
 
-# 2. Start infrastructure (Postgres, Qdrant, DocReader)
-make dev-infra
+    A[Your question] --> PL{Planner}
+    PL -->|lookup| S[Hybrid search<br/>vector + keyword + typo]
+    PL -->|summarize / compare| SU[Document<br/>summaries]
+    PL -->|unclear| CL[Which document?]
+    Q --> S
+    G --> S
+    S --> R[Rank fusion]
+    R --> L[LLM answer<br/>with citations]
+    SU --> L
 
-# 3. Run the backend (http://localhost:8080)
-make run
-
-# 4. Run the frontend (http://localhost:5173)
-cd frontend && npm install && npm run dev
+    classDef store fill:#0c2f3d,stroke:#06b6d4,color:#e0f2fe
+    classDef step fill:#10392d,stroke:#22c55e,color:#ecfdf5
+    classDef ask fill:#3b1d5c,stroke:#a855f7,color:#f3e8ff
+    class Q,G store
+    class U,P,C,E,S,R,SU,CL step
+    class A,PL,L ask
 ```
 
-The database auto-migrates on backend startup.
+Documents are processed in the background by a durable queue, so large files survive restarts. [ARCHITECTURE.md](ARCHITECTURE.md) explains every step.
 
-## Local-only with Ollama
+## Quick start
 
-No API keys required (embeddings run on Ollama when `EMBEDDING_PROVIDER=ollama`):
+You need Docker. For local development you also need Go 1.26+ and Node.js 20+.
+
+```bash
+git clone https://github.com/salmangada/knowledge-base.git
+cd knowledge-base
+cp .env.example .env     # change JWT_SECRET and the MinIO passwords
+make docker-up           # builds and starts everything
+```
+
+Open **http://localhost**, create an account, and add a model key under **Settings → Model providers**. Then create a knowledge base, upload a file and start chatting.
+
+<details>
+<summary><b>Develop locally (hot reload)</b></summary>
+
+```bash
+make setup          # .env, Go modules, frontend packages
+make proto-gen      # generate the gRPC code
+make dev-infra      # Postgres, Qdrant, MinIO, DocReader in Docker
+make run            # backend on http://localhost:8080
+make frontend-dev   # frontend on http://localhost:5173
+```
+
+The database migrates itself when the backend starts.
+
+</details>
+
+### Run fully local
+
+No API keys, and no data leaves your machine:
 
 ```bash
 ollama pull nomic-embed-text
 ollama pull llama3.2
 ```
 
-In `.env`:
+Then set `OLLAMA_ENABLE=true` and `EMBEDDING_PROVIDER=ollama` in `.env`. The embedding size is detected at startup.
+
+## Providers
+
+| | Supported |
+|---|---|
+| **Chat models** | OpenAI, Anthropic Claude, Google Gemini, DeepSeek, Ollama |
+| **Embeddings** | OpenAI, Google Gemini, Ollama, any OpenAI-compatible endpoint |
+| **Web search** (deep research) | Tavily, SerpAPI, Brave, SearXNG |
+
+Switching the embedding provider or model means reprocessing your documents, even if the vector size stays the same.
+
+## Tech stack
+
+**Backend:** Go, Gin, PostgreSQL 16 (full-text + `pg_trgm`), Qdrant, MinIO, optional Neo4j<br>
+**Parsing:** Python DocReader over gRPC with pymupdf4llm, MarkItDown, RapidOCR and optional MinerU<br>
+**Frontend:** Vue 3, TypeScript, Tailwind CSS v4, Pinia
+
+<details>
+<summary><b>All make commands</b></summary>
 
 ```bash
-OLLAMA_ENABLE=true
-EMBEDDING_PROVIDER=ollama
+make docker-up           # start the full stack
+make docker-down         # stop it
+make dev-infra           # dev infrastructure (rebuilds DocReader)
+make dev-infra-down      # stop dev infrastructure
+make dev-infra-gpu       # dev infrastructure + MinerU on GPU
+make dev-infra-reranker  # add the optional cross-encoder reranker
+make run                 # run the Go server
+make build               # build the binary
+make frontend-dev        # Vite dev server
+make frontend-build      # type-check and build the frontend
+make check               # everything CI runs
+make test                # Go tests
+make lint                # golangci-lint
+make chat-eval           # score the planner and answers (calls your model)
+make loadtest            # load-test DocReader
+make proto-gen           # regenerate gRPC code
+make setup               # first-time setup
 ```
 
-The embedding dimension is auto-detected at startup.
+</details>
 
-## Makefile Commands
+<details>
+<summary><b>Troubleshooting</b></summary>
 
 ```bash
-make run              # run the Go server
-make build            # build the binary
-make dev-infra        # start dev infra (rebuilds DocReader)
-make dev-infra-down   # stop dev infra
-make dev-infra-gpu    # dev infra + MinerU GPU profile
-make dev-infra-reranker  # optional cross-encoder reranker (off by default; the eval uses it when it runs)
-make docker-up        # start the full production stack
-make docker-down      # stop the full stack
-make frontend-dev     # start the Vite dev server
-make frontend-build   # type-check and build the frontend
-make check            # run what CI runs: Go, DocReader and frontend checks
-make test             # run Go tests
-make lint             # run golangci-lint
-make proto-gen        # regenerate protobuf stubs
-make setup            # first-time setup
+docker compose logs app          # backend errors
+docker compose logs docreader    # parsing problems
+docker compose logs qdrant       # vector store problems
+curl http://localhost:11434/api/tags   # which Ollama models are installed
 ```
 
-## Troubleshooting
-
-```bash
-docker compose -f docker-compose.dev.yml logs docreader   # parsing issues
-docker compose -f docker-compose.dev.yml logs qdrant      # vector issues
-docker compose -f docker-compose.dev.yml logs reranker    # only with make dev-infra-reranker; first start downloads the model
-curl http://localhost:11434/api/tags                       # Ollama models
-```
-
-Embedding providers use different dimensions, so collections are namespaced
-(e.g. `kb_embeddings_768` vs `kb_embeddings_1536`). Switching the embedding
-provider or model (for example to `EMBEDDING_PROVIDER=gemini`) requires
-reprocessing every document, even when the dimension stays the same.
+</details>
 
 ## Contributing
 
-Contributions are welcome. If you're new here, start with an issue labelled
-[`good first issue`](https://github.com/salmangada/knowledge-base/labels/good%20first%20issue).
+Contributions are welcome, from typo fixes to new connectors. Start with a
+[`good first issue`](https://github.com/salmangada/knowledge-base/labels/good%20first%20issue)
+and read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and pull request steps.
 
-### Before you start
-
-- Read [ARCHITECTURE.md](ARCHITECTURE.md) to see how ingestion, retrieval and
-  chat fit together.
-- For bigger changes (new features, schema changes, new services), open an
-  issue first to agree on the approach before writing code.
-
-### Steps
-
-1. **Fork and clone** the repository:
-   ```bash
-   git clone git@github.com:<your-username>/knowledge-base.git
-   cd knowledge-base
-   ```
-
-2. **Set up and run locally** (see [Quick Start](#quick-start)):
-   ```bash
-   make setup        # .env, Go modules, frontend packages
-   make dev-infra    # Postgres, Qdrant, DocReader
-   make run          # backend on :8080
-   ```
-
-3. **Create a branch** from `main`:
-   ```bash
-   git checkout -b fix/docreader-provenance
-   ```
-
-4. **Make your change.** Keep it focused on one issue, and add or update tests
-   along with the code.
-
-5. **Check your change** before pushing:
-   ```bash
-   make check                             # what CI runs: gofmt, build, vet, Go tests,
-                                          # DocReader tests, frontend type check and tests
-   ```
-   `make check` needs the generated proto code (`make proto-gen`), Python with
-   `docreader/requirements-dev.txt` (or `make check PYTHON=path/to/python`) and
-   `npm install` in `frontend/`. The Postgres, Qdrant and MinIO tests skip
-   unless `TEST_DATABASE_URL`, `TEST_QDRANT_ADDR` and `TEST_MINIO_*` are set.
-   CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same
-   checks on every pull request and must pass before merging: Go build, vet,
-   gofmt and tests (with Postgres, Qdrant and MinIO, so the integration
-   tests run too), the DocReader tests, and the frontend type check and tests.
-
-   The generated Go code in `proto/docreader/` is not committed. Run
-   `make proto-gen` after cloning and whenever the `.proto` changes; it needs
-   `protoc` 3.21.12 with `protoc-gen-go` v1.36.4 and `protoc-gen-go-grpc`
-   v1.5.1, the versions CI uses.
-
-   If you change `proto/docreader.proto`:
-   - copy it to `docreader/proto/docreader.proto`; the two files must stay
-     identical (CI checks this);
-   - run `make proto-gen`;
-   - rebuild DocReader with `make dev-infra`.
-
-6. **Commit** using [Conventional Commits](https://www.conventionalcommits.org/):
-   ```
-   fix(docreader): compute chunk provenance in one pass
-   feat(vectorstore): add Qdrant payload indexes
-   docs: explain incremental indexing
-   ```
-
-7. **Push and open a pull request** against `main`. In the description, include:
-   - the issue it closes (`Closes #12`);
-   - what changed and why;
-   - how you tested it, with before/after numbers for performance work.
-
-### Guidelines
-
-- **Never commit secrets.** API keys belong in Settings (stored per user), not
-  in `.env` or code.
-- **Database changes go in new migrations.** Add `migrations/00000N_*.up.sql`
-  and a matching `.down.sql`, and never edit an existing migration.
-- **Measure retrieval changes.** Run the evaluation harness
-  (`go run ./cmd/eval`) before and after any change to chunking, embedding,
-  search or reranking, and put the results in the PR.
+If Knowledge Base is useful to you, **give it a ⭐**. It helps other people find it.
 
 ## License
 
-MIT
+[MIT](LICENSE)
