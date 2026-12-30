@@ -137,6 +137,10 @@ type KnowledgeBaseConfig struct {
 	// sections, at ingest: at most 25 model calls per document. Chat uses
 	// them for summaries, comparisons and choosing documents.
 	SummarizeDocuments bool `mapstructure:"summarize_documents"`
+	// QuestionConcurrency is how many question calls run at once per document (default 8).
+	QuestionConcurrency int `mapstructure:"question_concurrency"`
+	// QuestionConfirmChunks pauses a document before questions when more chunks need them (0 = off).
+	QuestionConfirmChunks int `mapstructure:"question_confirm_chunks"`
 }
 
 type PromptsConfig struct {
@@ -318,7 +322,7 @@ func Load() (*Config, error) {
 		Addr:                getEnv("DOCREADER_ADDR", "localhost:50051"),
 		ParseTimeoutMinutes: getEnvInt("DOCREADER_TIMEOUT_MINUTES", 30),
 		IngestWorkers:       getEnvInt("INGEST_WORKERS", 2),
-		IngestMaxPerUser:    getEnvInt("INGEST_MAX_PER_USER", 1),
+		IngestMaxPerUser:    getEnvInt("INGEST_MAX_PER_USER", 2),
 	}
 
 	cfg.Reranker = RerankerConfig{
@@ -359,7 +363,7 @@ func Load() (*Config, error) {
 		Model:           getEnv("EMBEDDING_MODEL", "text-embedding-3-small"),
 		Provider:        getEnv("EMBEDDING_PROVIDER", ""),
 		Dimensions:      getEnvInt("EMBEDDING_DIMENSIONS", 1536),
-		BatchSize:       getEnvInt("BATCH_EMBED_SIZE", 5),
+		BatchSize:       getEnvInt("BATCH_EMBED_SIZE", 100),
 		ConcurrencyPool: getEnvInt("CONCURRENCY_POOL_SIZE", 5),
 		BaseURL:         getEnv("EMBEDDING_BASE_URL", ""),
 		RequiresKey:     envBool("EMBEDDING_REQUIRES_KEY", true),

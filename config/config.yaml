@@ -20,6 +20,13 @@ knowledge_base:
   chunk_size: 512
   chunk_overlap: 50
   summarize_documents: true
+  # Question-generation calls run at once per document (10 chunks per call).
+  # Lower it if your model provider answers "too many requests".
+  question_concurrency: 8
+  # Cost guard: a document needing questions for more chunks than this pauses
+  # before the first question call and shows an estimate (10 chunks per call);
+  # Resume to go ahead. 2000 chunks is about 200 calls. 0 turns it off.
+  question_confirm_chunks: 2000
 
 deep_research:
   presets:

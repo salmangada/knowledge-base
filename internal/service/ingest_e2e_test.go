@@ -175,11 +175,21 @@ func testQdrant(t *testing.T) *vectorstore.QdrantStore {
 // A document interrupted during embedding resumes on retry: it is not
 // parsed again, and only the chunks without vectors are embedded.
 func TestIngestE2E_ResumesInterruptedEmbedding(t *testing.T) {
+	t.Run("queue retry", func(t *testing.T) { testResumesInterruptedEmbedding(t, false) })
+	// Out of attempts, then retried by the user: it must continue too, never
+	// parse or generate questions again.
+	t.Run("user retry after failure", func(t *testing.T) { testResumesInterruptedEmbedding(t, true) })
+}
+
+func testResumesInterruptedEmbedding(t *testing.T, userRetry bool) {
+	// One quick in-call retry: the fake keeps failing, so the attempt fails.
+	defer func(w []time.Duration) { embedRetryWaits = w }(embedRetryWaits)
+	embedRetryWaits = []time.Duration{time.Millisecond}
 	db := migratedDB(t)
 	q := testQdrant(t)
 	ctx := context.Background()
 
-	const nChunks = 450 // three embed pages: 200 + 200 + 50
+	const nChunks = 2*embedPageSize + embedPageSize/4 // three embed pages, the last a quarter full
 	var batches [][]string
 	for i := 0; i < nChunks; i += 100 {
 		var b []string
@@ -191,8 +201,8 @@ func TestIngestE2E_ResumesInterruptedEmbedding(t *testing.T) {
 	parser := &fakeParser{batches: batches, total: nChunks}
 	reader := startFakeParser(t, parser)
 
-	// Batches of 50 make four requests per 200-chunk page. Fail from the
-	// fifth: the first page is stored, the second is not.
+	// Batches of 50: a page takes embedPageSize/50 requests. Fail after
+	// that many: the first page is stored, the second is not.
 	emb := &fakeEmbeddings{allow: embedPageSize / 50}
 	emb.reset(true)
 	srv := httptest.NewServer(emb)
@@ -232,7 +242,7 @@ func TestIngestE2E_ResumesInterruptedEmbedding(t *testing.T) {
 	cfg.Storage.UploadDir = dir
 	cfg.KnowledgeBase.ChunkSize = 500
 	svc := NewDocumentService(docRepo, chunkRepo, kbRepo, nil, reader, embedding, q, nil,
-		map[llm.Provider]llm.Client{}, fakeUserKeys{}, cfg)
+		map[llm.Provider]llm.Client{}, fakeUserKeys{ready: Readiness{Embedding: true}}, cfg)
 	opts := IngestOptions{Workers: 1, Lease: time.Minute}
 
 	// Attempt 1: parsed, then embedding fails on the second page.
@@ -264,9 +274,21 @@ func TestIngestE2E_ResumesInterruptedEmbedding(t *testing.T) {
 		t.Fatalf("a document waiting for its retry must not be claimed: %v", err)
 	}
 
-	// Attempt 2, once the retry is due.
+	// Attempt 2, once the retry is due; or, after the document ran out of
+	// attempts, when the user retries it.
 	emb.reset(false)
-	if _, err := db.Exec(`UPDATE documents SET next_attempt_at = now() WHERE id = $1`, doc.ID); err != nil {
+	if userRetry {
+		if _, err := db.Exec(`UPDATE documents SET status = 'failed', error_message = 'Gave up after 3 attempts' WHERE id = $1`, doc.ID); err != nil {
+			t.Fatal(err)
+		}
+		retried, err := svc.Process(ctx, "A", doc.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retried.Stage != models.StageEnriched {
+			t.Fatalf("a retried document must keep its stage, got %q", retried.Stage)
+		}
+	} else if _, err := db.Exec(`UPDATE documents SET next_attempt_at = now() WHERE id = $1`, doc.ID); err != nil {
 		t.Fatal(err)
 	}
 	claimed, err = docRepo.ClaimNext(ctx, opts.Lease, 0)
@@ -313,6 +335,50 @@ func TestIngestE2E_ResumesInterruptedEmbedding(t *testing.T) {
 	}
 	if len(vectors) != nChunks {
 		t.Fatalf("%d vectors in Qdrant, want %d", len(vectors), nChunks)
+	}
+
+	// The trace records both attempts, in order: the failed embed of the
+	// first, then the second resuming at embed. No model is set, so
+	// questions are skipped; summaries are off.
+	ov, err := svc.Overview(ctx, "A", doc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, st := range ov.Trace {
+		got = append(got, fmt.Sprintf("%s:%s:%d", st.Stage, st.Status, st.Attempt))
+	}
+	want := []string{"parse:ok:1", "questions:skipped:1", "embed:failed:1", "embed:ok:2", "finalize:ok:2"}
+	if userRetry { // the user's retry gives it a fresh set of attempts
+		want = []string{"parse:ok:1", "questions:skipped:1", "embed:failed:1", "embed:ok:1", "finalize:ok:1"}
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("trace %v, want %v", got, want)
+	}
+	if ov.Trace[0].Detail["chunks"] != float64(nChunks) || ov.Trace[2].Error == "" {
+		t.Fatalf("parse detail %v, failed embed error %q", ov.Trace[0].Detail, ov.Trace[2].Error)
+	}
+	if d := ov.Trace[3].Detail; d["chunks"] != float64(nChunks-embedPageSize) || d["calls"] != float64((nChunks-embedPageSize+49)/50) {
+		t.Fatalf("resumed embed detail %v: want %d chunks in %d calls", d, nChunks-embedPageSize, (nChunks-embedPageSize+49)/50)
+	}
+	if d := ov.Trace[3].Detail; d["total"] != float64(nChunks) || d["already_embedded"] != float64(embedPageSize) {
+		t.Fatalf("resumed embed detail %v: want the document's %d chunks, %d of them embedded before", d, nChunks, embedPageSize)
+	}
+	if ov.Progress.Total != nChunks || ov.Progress.Embedded != nChunks {
+		t.Fatalf("progress %+v, want %d of %d embedded", ov.Progress, nChunks, nChunks)
+	}
+
+	// The viewer pages through the chunks and can filter them.
+	page, total, err := svc.ChunkPage(ctx, "A", doc.ID, "", 50, 20)
+	if err != nil || total != nChunks || len(page) != 20 || page[0].ChunkIndex != 50 {
+		t.Fatalf("page: %v, total %d, %d chunks", err, total, len(page))
+	}
+	page, total, err = svc.ChunkPage(ctx, "A", doc.ID, "NUMBER 7", 0, 200)
+	if err != nil || total == 0 || !strings.Contains(page[0].Content, "number 7") {
+		t.Fatalf("filtered page: %v, total %d", err, total)
+	}
+	if _, total, _ = svc.ChunkPage(ctx, "A", doc.ID, "100%_", 0, 10); total != 0 {
+		t.Fatalf("%% and _ must match literally, got %d chunks", total)
 	}
 
 	// Search hydrates the text from Postgres.

@@ -18,11 +18,13 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/salman/knowledge-base/internal/service/llm"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,7 +44,7 @@ const (
 	// ingestRetryBase is the wait before the second attempt; it doubles after.
 	ingestRetryBase = 30 * time.Second
 	// embedPageSize is how many chunks are embedded and checkpointed at once.
-	embedPageSize = 200
+	embedPageSize = 1000
 	// upsertBatchSize is how many points go to Qdrant in one request.
 	upsertBatchSize = 40
 )
@@ -170,6 +172,12 @@ func (s *DocumentService) runClaimed(shutdown context.Context, doc *models.Docum
 	defer stopOnShutdown()
 
 	var lost atomic.Bool
+	stopWork := &workerStop{stop: func() {
+		lost.Store(true)
+		cancel()
+	}}
+	s.running.Store(doc.ID, stopWork)
+	defer s.running.CompareAndDelete(doc.ID, stopWork)
 	renewed := make(chan struct{})
 	go func() {
 		defer close(renewed)
@@ -188,12 +196,16 @@ func (s *DocumentService) runClaimed(shutdown context.Context, doc *models.Docum
 		}
 	}
 
+	var pause *pauseError
 	switch {
 	case err == nil:
 		// The finalize stage recorded the document as ready.
 	case lost.Load() || errors.Is(err, repository.ErrLeaseLost):
-		trace.Logf(ctx, "Stopped processing %s: it was deleted, restarted or taken over", doc.ID)
+		trace.Logf(ctx, "Stopped processing %s: it was deleted, paused, restarted or taken over", doc.ID)
 		s.cleanupIfDeleted(outcome, doc)
+	case errors.As(err, &pause):
+		trace.Logf(ctx, "Paused %s: %s", doc.ID, pause.reason)
+		s.recordOutcome(outcome, doc, s.docRepo.PauseIngest(outcome, doc.ID, doc.LeaseToken, pause.reason))
 	case shutdown.Err() != nil:
 		trace.Logf(ctx, "Handing %s back for the next start (stage %q)", doc.ID, doc.Stage)
 		s.recordOutcome(outcome, doc, s.docRepo.ReleaseIngest(outcome, doc.ID, doc.LeaseToken))
@@ -206,6 +218,16 @@ func (s *DocumentService) runClaimed(shutdown context.Context, doc *models.Docum
 		s.recordOutcome(outcome, doc, s.docRepo.RetryIngest(outcome, doc.ID, doc.LeaseToken, wait, retryPrefix+err.Error()))
 	}
 }
+
+// stopWorker stops this process's worker on a document, if any.
+func (s *DocumentService) stopWorker(docID string) {
+	if w, ok := s.running.Load(docID); ok {
+		w.(*workerStop).stop()
+	}
+}
+
+// workerStop stops one worker.
+type workerStop struct{ stop func() }
 
 // retryPrefix marks the error message of a document waiting to be retried.
 const retryPrefix = "Retrying: "
@@ -221,24 +243,34 @@ func (s *DocumentService) recordOutcome(ctx context.Context, doc *models.Documen
 	}
 }
 
-// keepLease renews the lease until ctx ends. When the lease is lost it sets
-// lost and cancels the work.
+// keepLease renews the lease until ctx ends. It sets lost and cancels the work when the
+// lease is lost or no renewal succeeds for ¾ of the lease.
 func (s *DocumentService) keepLease(ctx context.Context, doc *models.Document, lease time.Duration, lost *atomic.Bool, cancel func()) {
 	ticker := time.NewTicker(lease / 4)
 	defer ticker.Stop()
+	held := time.Now() // the claim; a little after the database set it
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+		renewing := time.Now()
 		ok, err := s.docRepo.RenewLease(ctx, doc.ID, doc.LeaseToken, lease)
 		if err != nil {
-			if ctx.Err() == nil {
-				trace.Logf(ctx, "Renewing the lease on %s failed: %v", doc.ID, err)
+			if ctx.Err() != nil {
+				return
+			}
+			trace.Logf(ctx, "Renewing the lease on %s failed: %v", doc.ID, err)
+			if time.Since(held) >= lease*3/4 {
+				trace.Logf(ctx, "Stopping work on %s: the lease could not be renewed for %s", doc.ID, time.Since(held).Round(time.Second))
+				lost.Store(true)
+				cancel()
+				return
 			}
 			continue
 		}
+		held = renewing
 		if !ok {
 			lost.Store(true)
 			cancel()
@@ -273,7 +305,7 @@ func isPermanent(err error) bool {
 	if errors.As(err, &d) {
 		return d.Permanent()
 	}
-	return errors.Is(err, ErrEmbeddingKeyRejected) || errors.Is(err, ErrNoEmbeddingKey)
+	return errors.Is(err, ErrEmbeddingKeyRejected) || errors.Is(err, ErrNoEmbeddingKey) || errors.Is(err, ErrEmbeddingQuota)
 }
 
 // runStages runs the pipeline from the stage after doc.Stage. It is the
@@ -287,12 +319,20 @@ func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) e
 		}
 		// The same file may already be ready in another of the user's
 		// knowledge bases: copy its chunks and vectors instead.
-		if _, ok := s.copyFromReadyCopy(ctx, doc); ok {
+		started := time.Now()
+		if copied, ok := s.copyFromReadyCopy(ctx, doc); ok {
+			s.saveStep(ctx, doc, models.IngestStep{
+				Stage: models.StepCopy, Attempt: doc.Attempts, StartedAt: started.UTC(),
+				DurationMS: time.Since(started).Milliseconds(), Status: models.StepOK,
+				Detail: map[string]any{"chunks": len(copied), "reason": "same file is ready in another knowledge base"},
+			})
 			if err := s.advance(ctx, doc, models.StageEmbedded); err != nil {
 				return err
 			}
 		} else {
-			if err := s.parseStage(ctx, doc); err != nil {
+			if err := s.step(ctx, doc, models.StepParse, func(ctx context.Context) error {
+				return s.parseStage(ctx, doc)
+			}); err != nil {
 				return err
 			}
 			if err := s.advance(ctx, doc, models.StageParsed); err != nil {
@@ -301,7 +341,9 @@ func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) e
 		}
 	}
 	if doc.Stage == models.StageParsed {
-		if err := s.enrichStage(ctx, doc); err != nil {
+		if err := s.step(ctx, doc, models.StepQuestions, func(ctx context.Context) error {
+			return s.enrichStage(ctx, doc)
+		}); err != nil {
 			return err
 		}
 		if err := s.advance(ctx, doc, models.StageEnriched); err != nil {
@@ -309,7 +351,9 @@ func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) e
 		}
 	}
 	if doc.Stage == models.StageEnriched {
-		if err := s.embedStage(ctx, doc); err != nil {
+		if err := s.step(ctx, doc, models.StepEmbed, func(ctx context.Context) error {
+			return s.embedStage(ctx, doc)
+		}); err != nil {
 			return err
 		}
 		if err := s.advance(ctx, doc, models.StageEmbedded); err != nil {
@@ -320,7 +364,9 @@ func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) e
 		// Best effort: a document without a summary is still usable (chat
 		// falls back to excerpts), so only a shutdown or a lost lease stops
 		// here; other failures are logged and the document goes on.
-		if err := s.summarizeStage(ctx, doc); err != nil {
+		if err := s.step(ctx, doc, models.StepSummarize, func(ctx context.Context) error {
+			return s.summarizeStage(ctx, doc)
+		}); err != nil {
 			if ctx.Err() != nil || errors.Is(err, repository.ErrLeaseLost) {
 				return err
 			}
@@ -331,9 +377,105 @@ func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) e
 		}
 	}
 	if doc.Stage == models.StageEmbedded || doc.Stage == models.StageSummarized {
-		return s.finalizeStage(ctx, doc)
+		var chunkCount int
+		if err := s.step(ctx, doc, models.StepFinalize, func(ctx context.Context) error {
+			n, err := s.finalizeStage(ctx, doc)
+			chunkCount = n
+			return err
+		}); err != nil {
+			return err
+		}
+		// Mark ready last (it clears the lease); a failed summary leaves a notice.
+		notice := ""
+		if saved, err := s.docRepo.GetByID(ctx, doc.ID); err == nil {
+			notice = readyNotice(saved.IngestTrace)
+		}
+		if err := s.docRepo.CompleteIngest(ctx, doc.ID, doc.LeaseToken, chunkCount, notice); err != nil {
+			return err
+		}
+		trace.Logf(ctx, "Document processed successfully: %s (%d chunks)", doc.FileName, chunkCount)
+		return nil
 	}
 	return permanent(fmt.Errorf("unknown processing stage %q", doc.Stage))
+}
+
+// stepNotesKey carries the notes of the step being recorded.
+type stepNotesKey struct{}
+
+// stepNotes collects the details a stage reports about its run. Stages may
+// note from several goroutines (parallel question batches).
+type stepNotes struct {
+	mu sync.Mutex
+	m  map[string]any
+}
+
+// noteStep records a detail of the current stage run for the document's
+// trace (see step); without a step being recorded it does nothing.
+func noteStep(ctx context.Context, key string, value any) {
+	if n, ok := ctx.Value(stepNotesKey{}).(*stepNotes); ok {
+		n.mu.Lock()
+		n.m[key] = value
+		n.mu.Unlock()
+	}
+}
+
+// addStepCount adds delta to a numeric detail of the current stage run.
+func addStepCount(ctx context.Context, key string, delta int) {
+	if n, ok := ctx.Value(stepNotesKey{}).(*stepNotes); ok {
+		n.mu.Lock()
+		v, _ := n.m[key].(int)
+		n.m[key] = v + delta
+		n.mu.Unlock()
+	}
+}
+
+// step runs one stage and appends the run (time, outcome, model calls, notes) to the trace.
+func (s *DocumentService) step(ctx context.Context, doc *models.Document, stage string, run func(context.Context) error) error {
+	started := time.Now()
+	calls := llm.CallCount(ctx)
+	notes := &stepNotes{m: map[string]any{}}
+	err := run(context.WithValue(ctx, stepNotesKey{}, notes))
+
+	st := models.IngestStep{
+		Stage:      stage,
+		Attempt:    doc.Attempts,
+		StartedAt:  started.UTC(),
+		DurationMS: time.Since(started).Milliseconds(),
+		Status:     models.StepOK,
+		ModelCalls: llm.CallCount(ctx) - calls,
+	}
+	notes.mu.Lock()
+	if len(notes.m) > 0 {
+		st.Detail = notes.m
+	}
+	_, skipped := notes.m["skipped"]
+	notes.mu.Unlock()
+	var pause *pauseError
+	switch {
+	case errors.As(err, &pause):
+		st.Status = models.StepPaused
+		st.Error = pause.reason
+	case err == nil && skipped:
+		st.Status = models.StepSkipped
+	case err != nil && (ctx.Err() != nil || errors.Is(err, repository.ErrLeaseLost)):
+		st.Status = models.StepStopped
+		st.Error = truncate(err.Error(), 300)
+	case err != nil:
+		st.Status = models.StepFailed
+		st.Error = truncate(err.Error(), 300)
+	}
+	s.saveStep(ctx, doc, st)
+	return err
+}
+
+// saveStep appends st to a leased document's trace, with its own short deadline.
+func (s *DocumentService) saveStep(ctx context.Context, doc *models.Document, st models.IngestStep) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := s.docRepo.AppendIngestStep(wctx, doc.ID, doc.LeaseToken, st)
+	if err != nil && !errors.Is(err, repository.ErrLeaseLost) {
+		log.Printf("Document ingest: could not record the %s step of %s: %v", st.Stage, doc.ID, err)
+	}
 }
 
 // advance records that doc finished stage.
@@ -363,11 +505,14 @@ func (s *DocumentService) parseStage(ctx context.Context, doc *models.Document) 
 	defer file.Close()
 
 	w := &chunkWriter{ctx: ctx, repo: s.chunkRepo, doc: doc}
-	total, err := s.docReader.ParseStream(ctx, file, doc.FileSize, doc.FileName, doc.FileType,
+	started := time.Now()
+	done, err := s.docReader.ParseStream(ctx, file, doc.FileSize, doc.FileName, doc.FileType,
 		s.config.KnowledgeBase.ChunkSize, s.config.KnowledgeBase.ChunkOverlap, w.add)
 	if err != nil {
 		return fmt.Errorf("document parsing failed: %w", err)
 	}
+	total := int(done.GetTotalChunks())
+	noteParse(ctx, done, w.count, time.Since(started))
 	if err := w.flush(); err != nil {
 		return err
 	}
@@ -379,6 +524,24 @@ func (s *DocumentService) parseStage(ctx context.Context, doc *models.Document) 
 	}
 	trace.Logf(ctx, "Parsed %s into %d chunks", doc.FileName, w.count)
 	return nil
+}
+
+// noteParse records DocReader's parse stats in the parse step.
+func noteParse(ctx context.Context, done *pb.ParseDone, chunks int, took time.Duration) {
+	noteStep(ctx, "chunks", chunks)
+	noteStep(ctx, "docreader_ms", took.Milliseconds())
+	if p := done.GetParser(); p != "" {
+		noteStep(ctx, "parser", p)
+	}
+	for key, v := range map[string]int64{
+		"pages": int64(done.GetPages()), "ocr_pages": int64(done.GetOcrPages()),
+		"processes": int64(done.GetProcesses()), "chars": done.GetChars(),
+		"receive_ms": done.GetReceiveMs(), "extract_ms": done.GetExtractMs(), "split_ms": done.GetSplitMs(),
+	} {
+		if v > 0 {
+			noteStep(ctx, key, v)
+		}
+	}
 }
 
 // chunkWriter stores streamed chunks as they arrive, linked in order. Each
@@ -445,11 +608,21 @@ func (w *chunkWriter) write(chunks []*models.Chunk) error {
 func (s *DocumentService) enrichStage(ctx context.Context, doc *models.Document) error {
 	if s.modelFor(ctx) == nil {
 		trace.Logf(ctx, "No model available for %s: skipping question generation", doc.FileName)
+		noteStep(ctx, "skipped", "no model key")
 		return nil
 	}
 	chunks, err := s.chunkRepo.ListByDocumentID(ctx, doc.ID)
 	if err != nil {
 		return fmt.Errorf("failed to load chunks: %w", err)
+	}
+	if limit := s.config.KnowledgeBase.QuestionConfirmChunks; limit > 0 && !doc.CostApproved {
+		if todo := len(chunksWithoutQuestions(chunks)); todo > limit {
+			calls := (todo + questionBatchSize - 1) / questionBatchSize
+			noteStep(ctx, "chunks", todo)
+			noteStep(ctx, "estimated_calls", calls)
+			return &pauseError{reason: fmt.Sprintf(
+				"Paused before generating questions: %d chunks need about %d model calls. Resume to go ahead.", todo, calls)}
+		}
 	}
 	return s.enrichChunksWithQuestions(ctx, doc, chunks, func(batch []*models.Chunk) error {
 		return s.chunkRepo.UpdateMetadata(ctx, batch)
@@ -468,6 +641,17 @@ func (s *DocumentService) embedStage(ctx context.Context, doc *models.Document) 
 		return fmt.Errorf("qdrant collection setup failed: %w", err)
 	}
 
+	noteStep(ctx, "provider", s.embedding.Label())
+	noteStep(ctx, "batch_size", s.embedding.BatchSize())
+	noteStep(ctx, "dimension", dimension)
+	if err := s.useCurrentEmbeddingModel(ctx, doc); err != nil {
+		return err
+	}
+	// Record the document's totals; "chunks" counts this attempt.
+	if p, err := s.chunkRepo.CountProgress(ctx, doc.ID); err == nil {
+		noteStep(ctx, "total", p.Total)
+		noteStep(ctx, "already_embedded", p.Embedded)
+	}
 	embedded := 0
 	for {
 		chunks, err := s.chunkRepo.ListUnembedded(ctx, doc.ID, embedPageSize)
@@ -483,7 +667,7 @@ func (s *DocumentService) embedStage(ctx context.Context, doc *models.Document) 
 		}
 		vectors, err := s.embedding.BatchEmbedWithPool(ctx, texts)
 		if err != nil {
-			if errors.Is(err, ErrEmbeddingKeyRejected) || errors.Is(err, ErrNoEmbeddingKey) {
+			if errors.Is(err, ErrEmbeddingKeyRejected) || errors.Is(err, ErrNoEmbeddingKey) || errors.Is(err, ErrEmbeddingQuota) {
 				return err
 			}
 			return fmt.Errorf("embedding generation failed: %w", err)
@@ -515,18 +699,62 @@ func (s *DocumentService) embedStage(ctx context.Context, doc *models.Document) 
 			return fmt.Errorf("failed to record embedding progress: %w", err)
 		}
 		embedded += len(chunks)
+		noteStep(ctx, "chunks", embedded)
+		addStepCount(ctx, "calls", s.embedding.callsFor(len(chunks)))
 		trace.Logf(ctx, "Embedded %d chunks of %s so far", embedded, doc.FileName)
 	}
 	return nil
 }
 
-// finalizeStage builds the graph entities and type-specific data, then marks
-// the document ready. Graph and resume data are cleared first, so a retried
-// finalize does not duplicate them.
-func (s *DocumentService) finalizeStage(ctx context.Context, doc *models.Document) error {
+// useCurrentEmbeddingModel re-embeds the document if its vectors came from another model.
+func (s *DocumentService) useCurrentEmbeddingModel(ctx context.Context, doc *models.Document) error {
+	current := s.embeddingModelLabel()
+	if doc.EmbeddingModel == current {
+		return nil
+	}
+	if old := doc.EmbeddingModel; old != "" {
+		trace.Logf(ctx, "Embedding model of %s changed from %s to %s: embedding it again", doc.ID, old, current)
+		noteStep(ctx, "embedded_again", "embedding model changed from "+old)
+		if dim := labelDimension(old); dim > 0 {
+			if err := s.qdrant.DeleteByDocumentID(ctx, dim, doc.ID); err != nil {
+				return fmt.Errorf("failed to remove vectors of the earlier model: %w", err)
+			}
+		}
+		if err := s.chunkRepo.ResetEmbedded(ctx, doc.ID); err != nil {
+			return fmt.Errorf("failed to reset embedding progress: %w", err)
+		}
+	}
+	if err := s.docRepo.SetEmbeddingModel(ctx, doc.ID, doc.LeaseToken, current); err != nil {
+		return err
+	}
+	doc.EmbeddingModel = current
+	return nil
+}
+
+// labelDimension reads the vector size from an embedding model label
+// ("provider/model@1536"); 0 if it has none.
+func labelDimension(label string) int {
+	i := strings.LastIndex(label, "@")
+	if i < 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(label[i+1:])
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// pauseError pauses the document with reason, keeping its progress.
+type pauseError struct{ reason string }
+
+func (e *pauseError) Error() string { return e.reason }
+
+// finalizeStage rebuilds graph and resume data and returns the chunk count.
+func (s *DocumentService) finalizeStage(ctx context.Context, doc *models.Document) (int, error) {
 	chunks, err := s.chunkRepo.ListByDocumentID(ctx, doc.ID)
 	if err != nil {
-		return fmt.Errorf("failed to load chunks: %w", err)
+		return 0, fmt.Errorf("failed to load chunks: %w", err)
 	}
 
 	hasModel := s.modelFor(ctx) != nil
@@ -549,9 +777,30 @@ func (s *DocumentService) finalizeStage(ctx context.Context, doc *models.Documen
 		s.processResumeDocument(ctx, doc, chunks)
 	}
 
-	if err := s.docRepo.CompleteIngest(ctx, doc.ID, doc.LeaseToken, len(chunks)); err != nil {
-		return err
+	return len(chunks), nil
+}
+
+// readyNotice returns the notice for a ready document whose latest summary failed ("" if none).
+func readyNotice(rawTrace []byte) string {
+	var steps []models.IngestStep
+	if len(rawTrace) == 0 || json.Unmarshal(rawTrace, &steps) != nil {
+		return ""
 	}
-	trace.Logf(ctx, "Document processed successfully: %s (%d chunks)", doc.FileName, len(chunks))
-	return nil
+	for i := len(steps) - 1; i >= 0; i-- {
+		if steps[i].Stage != models.StepSummarize {
+			continue
+		}
+		if steps[i].Status != models.StepFailed {
+			return ""
+		}
+		reason := strings.TrimSpace(steps[i].Error)
+		if r := []rune(reason); len(r) > 200 {
+			reason = string(r[:200]) + "…"
+		}
+		if reason == "" {
+			reason = "unknown error"
+		}
+		return "Summary failed: " + reason + " Search and chat work without it; use Summarize again to retry."
+	}
+	return ""
 }

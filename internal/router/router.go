@@ -57,10 +57,14 @@ func NewRouter(
 		// Documents
 		api.GET("/documents/:id", docHandler.Get)
 		api.GET("/documents/:id/chunks", docHandler.GetChunks)
+		api.GET("/documents/:id/overview", docHandler.Overview)
 		api.GET("/documents/:id/profile", kbHandler.GetDocumentProfile)
 		api.DELETE("/documents/:id", docHandler.Delete)
 		api.POST("/documents/process-pending", docHandler.ProcessPending)
 		api.POST("/documents/:id/process", docHandler.Process)
+		api.POST("/documents/:id/pause", docHandler.Pause)
+		api.POST("/documents/:id/start-over", docHandler.StartOver)
+		api.POST("/documents/:id/resummarize", docHandler.Resummarize)
 
 		// Sessions
 		api.POST("/sessions", chatHandler.CreateSession)

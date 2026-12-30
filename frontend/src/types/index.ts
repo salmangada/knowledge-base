@@ -38,7 +38,8 @@ export interface Document {
   file_name: string
   file_type: string
   file_size: number
-  status: 'awaiting_key' | 'pending' | 'processing' | 'ready' | 'failed'
+  // paused: waits until resumed; error_message gives the reason.
+  status: 'awaiting_key' | 'pending' | 'processing' | 'ready' | 'failed' | 'paused'
   // Last finished processing stage: '' (none yet), 'parsed', 'enriched', 'embedded', 'summarized'.
   stage?: '' | 'parsed' | 'enriched' | 'embedded' | 'summarized'
   error_message?: string
@@ -46,6 +47,49 @@ export interface Document {
   // Model calls of the latest processing (questions, summary, profile), retries included.
   llm_calls?: number
   created_at: string
+}
+
+// One run of one processing stage, as recorded in the document's trace.
+export interface IngestStep {
+  stage: 'parse' | 'copy' | 'questions' | 'embed' | 'summarize' | 'finalize' | string
+  attempt: number
+  started_at: string
+  duration_ms: number
+  status: 'ok' | 'failed' | 'stopped' | 'skipped' | 'paused'
+  error?: string
+  model_calls?: number
+  // Stage-specific facts: parser, pages, chunks, calls, why it was skipped.
+  detail?: Record<string, string | number>
+}
+
+export interface DocumentSection {
+  seq: number
+  title: string
+  first_chunk: number
+  last_chunk: number
+  summary: string
+}
+
+// How far a document's chunks have been processed.
+export interface ChunkProgress {
+  chunks: number
+  embedded: number
+  with_questions: number
+}
+
+export interface DocumentOverview {
+  document: Document
+  summary: string
+  sections: DocumentSection[]
+  trace: IngestStep[]
+  progress: ChunkProgress
+}
+
+export interface ChunkPage {
+  chunks: Chunk[]
+  total: number
+  offset: number
+  limit: number
 }
 
 export interface Session {

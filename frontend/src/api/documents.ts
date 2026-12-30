@@ -1,5 +1,5 @@
 import api from './client'
-import type { Document, KnowledgeBase, Chunk, ResumeProfile } from '../types'
+import type { Document, KnowledgeBase, ChunkPage, DocumentOverview, ResumeProfile } from '../types'
 
 // Knowledge Bases
 export const createKnowledgeBase = (name: string, description: string, type: string = 'general') =>
@@ -38,11 +38,27 @@ export const listDocuments = (kbId: string, page = 1, pageSize = 20) =>
 export const getDocument = (id: string) =>
   api.get<Document>(`/documents/${id}`)
 
-export const getDocumentChunks = (id: string) =>
-  api.get<{ chunks: Chunk[] }>(`/documents/${id}/chunks`)
+// One page of a document's chunks in order; q keeps only chunks containing it.
+export const getDocumentChunks = (id: string, params: { offset?: number; limit?: number; q?: string } = {}) =>
+  api.get<ChunkPage>(`/documents/${id}/chunks`, { params })
+
+// Summary, section summaries, processing trace and live chunk progress.
+export const getDocumentOverview = (id: string) =>
+  api.get<DocumentOverview>(`/documents/${id}/overview`)
 
 export const processDocument = (id: string) =>
   api.post<Document>(`/documents/${id}/process`)
+
+// Stops a queued or processing document; processDocument resumes it.
+export const pauseDocument = (id: string) =>
+  api.post<Document>(`/documents/${id}/pause`)
+
+// Processes a document again from scratch, discarding its chunks and vectors.
+export const startOverDocument = (id: string) =>
+  api.post<Document>(`/documents/${id}/start-over`)
+
+export const resummarizeDocument = (id: string) =>
+  api.post<Document>(`/documents/${id}/resummarize`)
 
 export const processPending = (kbId?: string) =>
   api.post<{ started: number }>('/documents/process-pending', kbId ? { knowledge_base_id: kbId } : {})

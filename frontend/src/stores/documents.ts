@@ -171,7 +171,12 @@ export const useDocumentStore = defineStore('documents', () => {
         const { data } = await docsApi.uploadDocument(kbId, file, (p) => (item.progress = p))
         item.progress = 1
         item.status = 'done'
-        if (selectedKB.value?.id === kbId) documents.value.unshift(data)
+        if (selectedKB.value?.id === kbId) {
+          // Uploading a failed or paused file again resumes that document.
+          const idx = documents.value.findIndex((d) => d.id === data.id)
+          if (idx !== -1) documents.value[idx] = data
+          else documents.value.unshift(data)
+        }
         setTimeout(() => removeUpload(item.id), 1800)
       } catch (err: any) {
         item.status = 'error'
@@ -198,26 +203,37 @@ export const useDocumentStore = defineStore('documents', () => {
     if (selectedKB.value?.type === 'resume') fetchProfiles(selectedKB.value.id)
   }
 
-  /** Starts processing one document (awaiting_key or failed). Errors become toasts. */
-  async function process(id: string): Promise<void> {
-    if (processingIds.value.includes(id)) return
+  /** Runs a document action and puts the returned document in the list. Errors become toasts. */
+  async function documentAction(id: string, call: (id: string) => Promise<{ data: Document }>, failTitle: string): Promise<Document | null> {
+    if (processingIds.value.includes(id)) return null
     processingIds.value.push(id)
     const toast = useToastStore()
     try {
-      const { data } = await docsApi.processDocument(id)
+      const { data } = await call(id)
       const idx = documents.value.findIndex((d) => d.id === id)
       if (idx !== -1) documents.value[idx] = data
       startPolling()
+      return data
     } catch (err: any) {
       if (err?.response?.status === 404) {
         await refreshDocuments().catch(() => {})
       } else {
-        toast.error('Could not start processing', errorMessage(err))
+        toast.error(failTitle, errorMessage(err))
       }
+      return null
     } finally {
       processingIds.value = processingIds.value.filter((x) => x !== id)
     }
   }
+
+  /** Starts, retries or resumes a document; it continues where it stopped. */
+  const process = (id: string) => documentAction(id, docsApi.processDocument, 'Could not start processing')
+  /** Pauses a queued or processing document, keeping what it finished. */
+  const pause = (id: string) => documentAction(id, docsApi.pauseDocument, 'Could not pause')
+  /** Processes a document again from scratch. */
+  const startOver = (id: string) => documentAction(id, docsApi.startOverDocument, 'Could not start over')
+  // Writes the summary again; chunks, questions and vectors are kept.
+  const resummarize = (id: string) => documentAction(id, docsApi.resummarizeDocument, 'Could not summarize again')
 
   /** Starts every waiting document of a KB. Resolves the started count (0 on error). */
   async function processPending(kbId: string): Promise<number> {
@@ -275,6 +291,9 @@ export const useDocumentStore = defineStore('documents', () => {
     startPolling,
     stopPolling,
     process,
+    pause,
+    startOver,
+    resummarize,
     processPending,
     reset,
   }

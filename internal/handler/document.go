@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/service"
 )
 
@@ -44,9 +45,11 @@ func writeDocError(c *gin.Context, err error) {
 			"code":     "duplicate_document",
 			"document": dup.Existing,
 		})
-	case errors.Is(err, service.ErrDocNotProcessable):
+	case errors.Is(err, service.ErrDocNotProcessable), errors.Is(err, service.ErrDocNotPausable),
+		errors.Is(err, service.ErrDocNotReady), errors.Is(err, service.ErrSummariesOff):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-	case errors.Is(err, service.ErrInvalidUpload), errors.Is(err, service.ErrNeedEmbeddingKey):
+	case errors.Is(err, service.ErrInvalidUpload), errors.Is(err, service.ErrNeedEmbeddingKey),
+		errors.Is(err, service.ErrNeedModelKey):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	default:
 		log.Printf("document request failed: path=%s: %v", c.FullPath(), err)
@@ -102,13 +105,37 @@ func (h *DocumentHandler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, doc)
 }
 
+// defaultChunkPage is the page size of GetChunks when none is asked for.
+const defaultChunkPage = 50
+
+// GetChunks returns one page of a document's chunks (?offset, ?limit, ?q) and the total.
 func (h *DocumentHandler) GetChunks(c *gin.Context) {
-	chunks, err := h.docSvc.GetChunks(c.Request.Context(), c.GetString("userID"), c.Param("id"))
+	offset, _ := strconv.Atoi(c.Query("offset"))
+	limit, err := strconv.Atoi(c.DefaultQuery("limit", strconv.Itoa(defaultChunkPage)))
+	if err != nil || limit <= 0 {
+		limit = defaultChunkPage
+	}
+	limit = min(limit, service.MaxChunkPage)
+	offset = max(offset, 0)
+	chunks, total, err := h.docSvc.ChunkPage(c.Request.Context(), c.GetString("userID"), c.Param("id"), c.Query("q"), offset, limit)
 	if err != nil {
 		writeDocError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"chunks": chunks})
+	if chunks == nil {
+		chunks = []*models.Chunk{}
+	}
+	c.JSON(http.StatusOK, gin.H{"chunks": chunks, "total": total, "offset": offset, "limit": limit})
+}
+
+// Overview returns a document's summary, processing trace and chunk progress.
+func (h *DocumentHandler) Overview(c *gin.Context) {
+	out, err := h.docSvc.Overview(c.Request.Context(), c.GetString("userID"), c.Param("id"))
+	if err != nil {
+		writeDocError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 func (h *DocumentHandler) Delete(c *gin.Context) {
@@ -119,9 +146,39 @@ func (h *DocumentHandler) Delete(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "deleted"})
 }
 
-// Process starts or retries a document that is waiting for a key or failed.
+// Process starts, retries or resumes a document from its last finished stage.
 func (h *DocumentHandler) Process(c *gin.Context) {
 	doc, err := h.docSvc.Process(c.Request.Context(), c.GetString("userID"), c.Param("id"))
+	if err != nil {
+		writeDocError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, doc)
+}
+
+// Pause stops a queued or processing document until it is resumed (Process).
+func (h *DocumentHandler) Pause(c *gin.Context) {
+	doc, err := h.docSvc.Pause(c.Request.Context(), c.GetString("userID"), c.Param("id"))
+	if err != nil {
+		writeDocError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, doc)
+}
+
+// StartOver processes a document again from scratch.
+func (h *DocumentHandler) StartOver(c *gin.Context) {
+	doc, err := h.docSvc.StartOver(c.Request.Context(), c.GetString("userID"), c.Param("id"))
+	if err != nil {
+		writeDocError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, doc)
+}
+
+// Resummarize writes the summary of a ready document again.
+func (h *DocumentHandler) Resummarize(c *gin.Context) {
+	doc, err := h.docSvc.Resummarize(c.Request.Context(), c.GetString("userID"), c.Param("id"))
 	if err != nil {
 		writeDocError(c, err)
 		return

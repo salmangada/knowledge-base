@@ -14,6 +14,8 @@ const (
 	DocStatusFailed     DocumentStatus = "failed"
 	// DocStatusAwaitingKey marks an upload that is waiting for the owner to add an embedding key.
 	DocStatusAwaitingKey DocumentStatus = "awaiting_key"
+	// DocStatusPaused: not processed until resumed; error_message gives the reason.
+	DocStatusPaused DocumentStatus = "paused"
 )
 
 type Document struct {
@@ -35,10 +37,16 @@ type Document struct {
 	// (questions, summary, resume profile, graph entities), retries included.
 	LLMCalls int `db:"llm_calls" json:"llm_calls"`
 	// Summary is written at ingest (migration 000011); "" until then.
-	Summary   string       `db:"summary" json:"summary,omitempty"`
-	CreatedAt time.Time    `db:"created_at" json:"created_at"`
-	UpdatedAt time.Time    `db:"updated_at" json:"updated_at"`
-	DeletedAt sql.NullTime `db:"deleted_at" json:"-"`
+	Summary string `db:"summary" json:"summary,omitempty"`
+	// IngestTrace is the JSON list of IngestStep, served by the overview.
+	IngestTrace []byte `db:"ingest_trace" json:"-"`
+	// EmbeddingModel is the "provider/model@dimension" of the document's vectors.
+	EmbeddingModel string `db:"embedding_model" json:"-"`
+	// CostApproved: the owner resumed it past the cost guard.
+	CostApproved bool         `db:"cost_approved" json:"-"`
+	CreatedAt    time.Time    `db:"created_at" json:"created_at"`
+	UpdatedAt    time.Time    `db:"updated_at" json:"updated_at"`
+	DeletedAt    sql.NullTime `db:"deleted_at" json:"-"`
 
 	// Ingest queue state (see migration 000009).
 	Stage         IngestStage  `db:"stage" json:"stage"`

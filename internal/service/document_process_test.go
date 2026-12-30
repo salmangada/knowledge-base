@@ -34,31 +34,25 @@ func (r *fakeDocRepo) CheckUploadLimits(context.Context, string, string, int64, 
 	return r.limitErr
 }
 
-// CreateChecked follows the SQL version: a same-hash document in the KB is a
-// duplicate, unless it failed, in which case it is replaced.
-func (r *fakeDocRepo) CreateChecked(_ context.Context, d *models.Document, _ repository.UploadLimits) (*models.Document, error) {
+// CreateChecked follows the SQL version: a same-hash document in the KB, in
+// any status, is a duplicate.
+func (r *fakeDocRepo) CreateChecked(_ context.Context, d *models.Document, _ repository.UploadLimits) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var replaced *models.Document
 	if d.ContentHash != "" {
-		for id, e := range r.docs {
-			if e.KnowledgeBaseID != d.KnowledgeBaseID || e.ContentHash != d.ContentHash {
-				continue
+		for _, e := range r.docs {
+			if e.KnowledgeBaseID == d.KnowledgeBaseID && e.ContentHash == d.ContentHash {
+				c := *e
+				return &repository.DuplicateError{Existing: &c}
 			}
-			c := *e
-			if e.Status != models.DocStatusFailed {
-				return nil, &repository.DuplicateError{Existing: &c}
-			}
-			delete(r.docs, id)
-			replaced = &c
 		}
 	}
 	if r.limitErr != nil {
-		return nil, r.limitErr
+		return r.limitErr
 	}
 	c := *d
 	r.docs[d.ID] = &c
-	return replaced, nil
+	return nil
 }
 
 func newFakeDocRepo(docs ...*models.Document) *fakeDocRepo {
@@ -113,6 +107,12 @@ func (r *fakeDocRepo) ListByUserAndStatus(_ context.Context, userID, kbID string
 		}
 	}
 	return out, nil
+}
+
+// ResumeIf differs from SetStatusIf only in what the SQL keeps (stage,
+// chunks, trace), which this fake does not reset either.
+func (r *fakeDocRepo) ResumeIf(ctx context.Context, id string, from []models.DocumentStatus, to models.DocumentStatus) (bool, error) {
+	return r.SetStatusIf(ctx, id, from, to)
 }
 
 func (r *fakeDocRepo) SetStatusIf(_ context.Context, id string, from []models.DocumentStatus, to models.DocumentStatus) (bool, error) {
@@ -436,8 +436,11 @@ func TestOwnership_OtherUser404(t *testing.T) {
 	if _, err := f.svc.Get(ctx, "B", "d1"); !errors.Is(err, ErrDocNotFound) {
 		t.Fatalf("get: %v", err)
 	}
-	if _, err := f.svc.GetChunks(ctx, "B", "d1"); !errors.Is(err, ErrDocNotFound) {
+	if _, _, err := f.svc.ChunkPage(ctx, "B", "d1", "", 0, 50); !errors.Is(err, ErrDocNotFound) {
 		t.Fatalf("chunks: %v", err)
+	}
+	if _, err := f.svc.Overview(ctx, "B", "d1"); !errors.Is(err, ErrDocNotFound) {
+		t.Fatalf("overview: %v", err)
 	}
 	if err := f.svc.Delete(ctx, "B", "d1"); !errors.Is(err, ErrDocNotFound) {
 		t.Fatalf("delete: %v", err)

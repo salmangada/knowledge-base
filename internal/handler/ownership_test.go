@@ -39,6 +39,13 @@ func (r *ownDocRepo) ListByKnowledgeBase(context.Context, string, int, int) ([]*
 	return nil, 0, nil
 }
 func (r *ownDocRepo) Delete(context.Context, string) error { r.deleted++; return nil }
+
+// ResumeIf differs from SetStatusIf only in what the SQL keeps (stage,
+// chunks, trace), which this fake does not reset either.
+func (r *ownDocRepo) ResumeIf(ctx context.Context, id string, from []models.DocumentStatus, to models.DocumentStatus) (bool, error) {
+	return r.SetStatusIf(ctx, id, from, to)
+}
+
 func (r *ownDocRepo) SetStatusIf(_ context.Context, id string, from []models.DocumentStatus, to models.DocumentStatus) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -139,6 +146,10 @@ func TestOwnership_OtherUser404(t *testing.T) {
 	r.GET("/documents/:id/profile", kh.GetDocumentProfile)
 	r.DELETE("/documents/:id", dh.Delete)
 	r.POST("/documents/:id/process", dh.Process)
+	r.POST("/documents/:id/pause", dh.Pause)
+	r.POST("/documents/:id/start-over", dh.StartOver)
+	r.POST("/documents/:id/resummarize", dh.Resummarize)
+	r.GET("/documents/:id/overview", dh.Overview)
 
 	var mp bytes.Buffer
 	mw := multipart.NewWriter(&mp)
@@ -158,6 +169,10 @@ func TestOwnership_OtherUser404(t *testing.T) {
 		{"doc profile", "GET", "/documents/dA/profile", nil, ""},
 		{"delete doc", "DELETE", "/documents/dA", nil, ""},
 		{"process", "POST", "/documents/dA/process", nil, ""},
+		{"pause", "POST", "/documents/dA/pause", nil, ""},
+		{"start over", "POST", "/documents/dA/start-over", nil, ""},
+		{"resummarize", "POST", "/documents/dA/resummarize", nil, ""},
+		{"overview", "GET", "/documents/dA/overview", nil, ""},
 		{"get kb", "GET", "/knowledge-bases/kbA", nil, ""},
 		{"update kb", "PUT", "/knowledge-bases/kbA", []byte(`{"name":"x"}`), "application/json"},
 		{"delete kb", "DELETE", "/knowledge-bases/kbA", nil, ""},

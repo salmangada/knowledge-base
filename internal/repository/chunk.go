@@ -30,7 +30,14 @@ type ChunkRepository interface {
 	// ListUnembedded returns up to limit chunks of a document whose vectors
 	// are not stored yet, in document order.
 	ListUnembedded(ctx context.Context, docID string, limit int) ([]*models.Chunk, error)
+	// CountProgress counts a document's chunks, those embedded and those
+	// with generated questions.
+	CountProgress(ctx context.Context, docID string) (ChunkProgress, error)
+	// ListPage returns a page of a document's chunks and the total; contains filters by text.
+	ListPage(ctx context.Context, docID, contains string, offset, limit int) ([]*models.Chunk, int, error)
 	MarkEmbedded(ctx context.Context, ids []string) error
+	// ResetEmbedded marks every chunk of the document as needing a vector.
+	ResetEmbedded(ctx context.Context, documentID string) error
 	// UpdateMetadata stores the Metadata of each given chunk.
 	UpdateMetadata(ctx context.Context, chunks []*models.Chunk) error
 	// ListWindows returns each given chunk together with the chunks up to
@@ -116,6 +123,42 @@ func (r *chunkRepository) ListUnembedded(ctx context.Context, docID string, limi
 	var chunks []*models.Chunk
 	err := r.db.SelectContext(ctx, &chunks, ChunkSelectUnembedded, docID, limit)
 	return chunks, err
+}
+
+// ChunkProgress is how far a document's chunks have been processed.
+type ChunkProgress struct {
+	Total         int `db:"total" json:"chunks"`
+	Embedded      int `db:"embedded" json:"embedded"`
+	WithQuestions int `db:"with_questions" json:"with_questions"`
+}
+
+func (r *chunkRepository) CountProgress(ctx context.Context, docID string) (ChunkProgress, error) {
+	var p ChunkProgress
+	err := r.db.GetContext(ctx, &p, ChunkCountProgress, docID)
+	return p, err
+}
+
+// likeEscaper escapes the ILIKE wildcards of a search string.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func (r *chunkRepository) ListPage(ctx context.Context, docID, contains string, offset, limit int) ([]*models.Chunk, int, error) {
+	pattern := likeEscaper.Replace(contains)
+	var total int
+	if err := r.db.GetContext(ctx, &total, ChunkCountPage, docID, pattern); err != nil {
+		return nil, 0, err
+	}
+	var chunks []*models.Chunk
+	if total > offset {
+		if err := r.db.SelectContext(ctx, &chunks, ChunkSelectPage, docID, pattern, limit, offset); err != nil {
+			return nil, 0, err
+		}
+	}
+	return chunks, total, nil
+}
+
+func (r *chunkRepository) ResetEmbedded(ctx context.Context, documentID string) error {
+	_, err := r.db.ExecContext(ctx, ChunkResetEmbedded, documentID)
+	return err
 }
 
 func (r *chunkRepository) MarkEmbedded(ctx context.Context, ids []string) error {

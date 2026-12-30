@@ -69,6 +69,15 @@ func WithCallCounter(ctx context.Context) (context.Context, *atomic.Int64) {
 	return context.WithValue(ctx, callCounterKey{}, n), n
 }
 
+// CallCount returns how many model calls the counter of WithCallCounter on
+// ctx has seen so far; 0 without one.
+func CallCount(ctx context.Context) int64 {
+	if n, ok := ctx.Value(callCounterKey{}).(*atomic.Int64); ok {
+		return n.Load()
+	}
+	return 0
+}
+
 func countCall(ctx context.Context) {
 	if n, ok := ctx.Value(callCounterKey{}).(*atomic.Int64); ok {
 		n.Add(1)

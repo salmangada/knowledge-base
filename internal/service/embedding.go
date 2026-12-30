@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/panjf2000/ants/v2"
 	openai "github.com/sashabaranov/go-openai"
@@ -33,6 +34,9 @@ var ErrNoEmbeddingKey = errors.New("Add your embedding key in Settings")
 
 // ErrEmbeddingKeyRejected means the provider answered 401/403 for the key.
 var ErrEmbeddingKeyRejected = errors.New("Embedding key was rejected")
+
+// ErrEmbeddingQuota means the provider's quota or credit is used up; it is not retried.
+var ErrEmbeddingQuota = errors.New("Your embedding provider says the quota or credit is used up")
 
 // WithEmbeddingKey returns a context carrying the caller's embedding key.
 func WithEmbeddingKey(ctx context.Context, key string) context.Context {
@@ -88,6 +92,37 @@ func (e *EmbeddingService) Dimension() int {
 	return e.dimension
 }
 
+// Label names the embedding provider and model, as in "openai/text-embedding-3-small".
+func (e *EmbeddingService) Label() string {
+	info := e.Info()
+	return info.Provider + "/" + info.Model
+}
+
+// BatchSize is how many texts one BatchEmbedWithPool task embeds.
+func (e *EmbeddingService) BatchSize() int {
+	if e.batchSize <= 0 {
+		return 5
+	}
+	return e.batchSize
+}
+
+// callsFor is how many provider requests BatchEmbedWithPool makes for n texts.
+func (e *EmbeddingService) callsFor(n int) int {
+	if e.provider == EmbeddingProviderOllama {
+		return n
+	}
+	size, calls := e.BatchSize(), 0
+	for start := 0; start < n; start += size {
+		batch := min(size, n-start)
+		if e.provider == EmbeddingProviderGemini {
+			calls += (batch + geminiEmbedBatch - 1) / geminiEmbedBatch
+		} else {
+			calls++
+		}
+	}
+	return calls
+}
+
 // Info describes the deployment's embedding setup.
 func (e *EmbeddingService) Info() EmbeddingInfo {
 	return EmbeddingInfo{
@@ -122,6 +157,14 @@ func (e *EmbeddingStatusError) Error() string {
 	return fmt.Sprintf("%s failed: provider returned status %d", e.Op, e.Status)
 }
 
+// statusError turns a non-2xx status into an error; 402 means the quota is used up.
+func statusError(op string, status int) error {
+	if status == http.StatusPaymentRequired {
+		return ErrEmbeddingQuota
+	}
+	return &EmbeddingStatusError{Op: op, Status: status}
+}
+
 // mapEmbeddingError converts a provider error into one that never carries the
 // provider body or the key.
 func mapEmbeddingError(op string, err error) error {
@@ -137,8 +180,11 @@ func mapEmbeddingError(op string, err error) error {
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return ErrEmbeddingKeyRejected
 	}
+	if apiErr != nil && (apiErr.Type == "insufficient_quota" || fmt.Sprint(apiErr.Code) == "insufficient_quota") {
+		return ErrEmbeddingQuota
+	}
 	if status != 0 {
-		return &EmbeddingStatusError{Op: op, Status: status}
+		return statusError(op, status)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
@@ -273,7 +319,32 @@ func (e *EmbeddingService) embedOllama(ctx context.Context, text string) ([]floa
 }
 
 // BatchEmbed embeds document text (chunks).
+// embedRetryWaits are the pauses between retries of a 429 or 5xx (a variable for tests).
+var embedRetryWaits = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second}
+
+// retryableEmbedError reports whether a request may succeed if sent again.
+func retryableEmbedError(err error) bool {
+	var se *EmbeddingStatusError
+	return errors.As(err, &se) && (se.Status == http.StatusTooManyRequests || se.Status >= 500)
+}
+
+// BatchEmbed embeds document texts, retrying 429 and 5xx after embedRetryWaits.
 func (e *EmbeddingService) BatchEmbed(ctx context.Context, texts []string) ([][]float32, error) {
+	for attempt := 0; ; attempt++ {
+		vecs, err := e.batchEmbedOnce(ctx, texts)
+		if err == nil || attempt >= len(embedRetryWaits) || !retryableEmbedError(err) {
+			return vecs, err
+		}
+		addStepCount(ctx, "retries", 1)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(embedRetryWaits[attempt]):
+		}
+	}
+}
+
+func (e *EmbeddingService) batchEmbedOnce(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
 	}

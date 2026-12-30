@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -155,21 +156,25 @@ func spanTitle(chunks []*models.Chunk) string {
 func (s *DocumentService) summarizeStage(ctx context.Context, doc *models.Document) error {
 	if !s.userWantsSummaries(ctx, doc.UserID) {
 		trace.Logf(ctx, "Summaries are off for this user: skipping the summary of %s", doc.FileName)
+		noteStep(ctx, "skipped", "summaries are turned off in Settings")
 		return nil
 	}
 	model := s.modelFor(ctx)
 	if model == nil {
 		trace.Logf(ctx, "No model available for %s: skipping the summary", doc.FileName)
+		noteStep(ctx, "skipped", "no model key")
 		return nil
 	}
-	if doc.ContentHash != "" {
-		if src, err := s.docRepo.FindReadyCopy(ctx, doc.UserID, doc.ContentHash, doc.ID); err == nil && src.Summary != "" {
+	// A ready copy's summary is copied only for a first summary.
+	if doc.ContentHash != "" && !summarizedBefore(doc) {
+		if src, err := s.docRepo.FindReadyCopy(ctx, doc.UserID, doc.ContentHash, doc.ID, s.embeddingModelLabel()); err == nil && src.Summary != "" {
 			copied, err := s.summaries.CopyFrom(ctx, src.ID, doc.ID, doc.LeaseToken)
 			if err != nil {
 				return err
 			}
 			if copied {
 				trace.Logf(ctx, "Copied the summary of %s from ready copy %s", doc.ID, src.ID)
+				noteStep(ctx, "copied_from", src.FileName)
 				return nil
 			}
 		}
@@ -185,6 +190,7 @@ func (s *DocumentService) summarizeStage(ctx context.Context, doc *models.Docume
 	title := firstNonEmpty(doc.Title, doc.FileName)
 
 	if whole := joinChunks(chunks); len(whole) <= summaryWholeChars {
+		noteStep(ctx, "sections", 0)
 		summary, err := s.callSummary(ctx, model, documentSummaryPrompt, map[string]string{
 			"What": "the full text", "Title": title, "Text": whole,
 		}, 700)
@@ -195,6 +201,7 @@ func (s *DocumentService) summarizeStage(ctx context.Context, doc *models.Docume
 	}
 
 	spans := planSections(chunks, summarySectionChars, summaryMaxSections)
+	noteStep(ctx, "sections", len(spans))
 	if err := s.summarizeSections(ctx, model, doc, title, chunks, spans); err != nil {
 		return err
 	}
@@ -214,6 +221,7 @@ func (s *DocumentService) summarizeStage(ctx context.Context, doc *models.Docume
 		b.WriteString("\n" + sec.Summary + "\n\n")
 	}
 	what := "a summary of each part, in order,"
+	noteStep(ctx, "sections_summarized", len(sections))
 	if len(sections) < len(spans) {
 		what = fmt.Sprintf("a summary of %d of its %d parts (the others could not be read), in order,", len(sections), len(spans))
 	}
@@ -340,4 +348,18 @@ func summaryGist(summary string, max int) string {
 		s = strings.TrimSpace(s[:cut]) + "…"
 	}
 	return s
+}
+
+// summarizedBefore reports whether doc's trace has a finished summary step.
+func summarizedBefore(doc *models.Document) bool {
+	var steps []models.IngestStep
+	if len(doc.IngestTrace) == 0 || json.Unmarshal(doc.IngestTrace, &steps) != nil {
+		return false
+	}
+	for _, st := range steps {
+		if st.Stage == models.StepSummarize && st.Status == models.StepOK {
+			return true
+		}
+	}
+	return false
 }

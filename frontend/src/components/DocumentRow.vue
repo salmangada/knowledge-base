@@ -5,7 +5,7 @@ import { relativeTime } from './relativeTime'
 
 const props = defineProps<{ document: Document; embeddingReady?: boolean; busy?: boolean }>()
 
-const emit = defineEmits<{ open: []; delete: []; process: [] }>()
+const emit = defineEmits<{ open: []; delete: []; process: []; pause: [] }>()
 
 const FILE_STYLES: Record<string, { label: string; cls: string }> = {
   pdf: { label: 'PDF', cls: 'bg-red-50 text-red-600 ring-red-100' },
@@ -21,6 +21,7 @@ const active = computed(() => props.document.status === 'pending' || props.docum
 const ready = computed(() => props.document.status === 'ready')
 
 const waiting = computed(() => props.document.status === 'awaiting_key')
+const paused = computed(() => props.document.status === 'paused')
 // A queued document whose last attempt failed and will be tried again.
 const retrying = computed(() => props.document.status === 'pending' && !!props.document.error_message)
 
@@ -43,6 +44,8 @@ const statusLabel = computed(() => {
       return STAGE_STEP[props.document.stage ?? ''] ?? 'Indexing'
     case 'ready':
       return 'Ready'
+    case 'paused':
+      return 'Paused'
     case 'failed':
       return 'Failed'
     default:
@@ -61,12 +64,12 @@ function formatSize(bytes: number): string {
   <div
     :class="[
       'group relative flex items-center gap-3 rounded-xl border bg-white px-4 py-3 transition-all',
-      ready ? 'cursor-pointer hover:border-primary-200 hover:shadow-card-hover' : '',
+      'cursor-pointer hover:border-primary-200 hover:shadow-card-hover',
       document.status === 'failed' ? 'border-red-200' : 'border-border',
     ]"
-    :tabindex="ready ? 0 : -1"
-    @click="ready && emit('open')"
-    @keydown.enter="ready && emit('open')"
+    tabindex="0"
+    @click="emit('open')"
+    @keydown.enter="emit('open')"
   >
     <span :class="['shrink-0 w-10 h-10 rounded-xl ring-1 ring-inset flex items-center justify-center text-[10px] font-bold tracking-wide', file.cls]">
       {{ file.label }}
@@ -96,7 +99,7 @@ function formatSize(bytes: number): string {
       </div>
       <p
         v-if="document.error_message"
-        :class="['mt-1 text-xs line-clamp-2', retrying ? 'text-amber-700' : 'text-red-600']"
+        :class="['mt-1 text-xs line-clamp-2', retrying || paused || document.status === 'ready' ? 'text-amber-700' : 'text-red-600']"
       >{{ document.error_message }}</p>
       <!-- Indeterminate bar while indexing -->
       <div v-if="active" class="mt-2 h-1 w-full max-w-xs overflow-hidden rounded-full bg-amber-100">
@@ -117,30 +120,39 @@ function formatSize(bytes: number): string {
       <span
         :class="[
           'w-1.5 h-1.5 rounded-full',
-          ready ? 'bg-primary-500' : document.status === 'failed' ? 'bg-red-500' : waiting ? 'bg-amber-500' : 'bg-amber-500 animate-pulse',
+          ready ? 'bg-primary-500' : document.status === 'failed' ? 'bg-red-500' : waiting || paused ? 'bg-amber-500' : 'bg-amber-500 animate-pulse',
         ]"
       />
       {{ statusLabel }}
     </span>
 
     <button
-      v-if="waiting || document.status === 'failed'"
+      v-if="waiting || paused || document.status === 'failed'"
       type="button"
       :disabled="busy || (waiting && !embeddingReady)"
-      :title="waiting && !embeddingReady ? 'Add your embedding key in Settings' : undefined"
+      :title="waiting && !embeddingReady ? 'Add your embedding key in Settings' : 'Continues where it stopped; finished work is kept'"
       @click.stop="emit('process')"
       class="shrink-0 rounded-lg border border-border bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-surface-secondary disabled:cursor-not-allowed disabled:opacity-50"
     >
-      {{ waiting ? 'Process' : 'Retry' }}
+      {{ waiting ? 'Process' : paused ? 'Resume' : 'Retry' }}
+    </button>
+    <button
+      v-else-if="active"
+      type="button"
+      :disabled="busy"
+      title="Stop until you resume it; finished work is kept"
+      @click.stop="emit('pause')"
+      class="shrink-0 rounded-lg border border-border bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-surface-secondary disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      Pause
     </button>
 
     <div class="shrink-0 flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity">
       <button
-        v-if="ready"
         type="button"
         @click.stop="emit('open')"
         class="p-1.5 rounded-lg text-gray-400 hover:text-primary-700 hover:bg-primary-50"
-        title="View content"
+        :title="ready ? 'View content' : 'View progress'"
       >
         <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.036 12.322a1.012 1.012 0 010-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178z" />

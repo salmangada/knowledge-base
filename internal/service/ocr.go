@@ -101,55 +101,54 @@ func (e *DocReaderError) Permanent() bool {
 
 // ParseStream sends the file read from r (size bytes) to DocReader in pieces
 // and hands each batch of chunks to onBatch, in document order, as it
-// arrives. It returns the total DocReader reported in its final message; the
-// caller must compare it with the chunks it received. A stream that ends
-// without that final message is an error, never a short result.
+// arrives. It returns DocReader's final message (total chunk count, parse stats);
+// a stream that ends without it is an error.
 //
 // Failures from DocReader are *DocReaderError. The call is not retried here:
 // the file reader cannot be rewound, and the ingest queue retries the stage.
 func (c *DocReaderClient) ParseStream(ctx context.Context, r io.Reader, size int64, fileName, fileType string,
-	chunkSize, chunkOverlap int, onBatch func([]*pb.DocChunk) error) (int, error) {
+	chunkSize, chunkOverlap int, onBatch func([]*pb.DocChunk) error) (*pb.ParseDone, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.parseTimeout)
 	defer cancel()
 
 	client, err := c.ensureClient(ctx)
 	if err != nil {
-		return 0, &DocReaderError{Code: codes.Unavailable, Msg: err.Error()}
+		return nil, &DocReaderError{Code: codes.Unavailable, Msg: err.Error()}
 	}
 	stream, err := client.ParseDocumentStream(ctx)
 	if err != nil {
-		return 0, c.rpcError(err)
+		return nil, c.rpcError(err)
 	}
 
 	if err := c.upload(stream, r, size, fileName, fileType, chunkSize, chunkOverlap); err != nil {
-		return 0, err
+		return nil, err
 	}
 
-	total := -1
+	var done *pb.ParseDone
 	for {
 		resp, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return 0, c.rpcError(err)
+			return nil, c.rpcError(err)
 		}
 		switch p := resp.Payload.(type) {
 		case *pb.ParseStreamResponse_Batch:
-			if total >= 0 {
-				return 0, &DocReaderError{Code: codes.Internal, Msg: "chunks sent after the final message"}
+			if done != nil {
+				return nil, &DocReaderError{Code: codes.Internal, Msg: "chunks sent after the final message"}
 			}
 			if err := onBatch(p.Batch.GetChunks()); err != nil {
-				return 0, err
+				return nil, err
 			}
 		case *pb.ParseStreamResponse_Done:
-			total = int(p.Done.GetTotalChunks())
+			done = p.Done
 		}
 	}
-	if total < 0 {
-		return 0, &DocReaderError{Code: codes.DataLoss, Msg: "stream ended before parsing finished"}
+	if done == nil {
+		return nil, &DocReaderError{Code: codes.DataLoss, Msg: "stream ended before parsing finished"}
 	}
-	return total, nil
+	return done, nil
 }
 
 // upload sends the header and the file, then closes the sending side. When

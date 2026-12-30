@@ -59,7 +59,7 @@ const (
 	DocSelectReadyCopy = `
 		SELECT * FROM documents
 		WHERE user_id = $1 AND content_hash = $2 AND content_hash <> '' AND id <> $3
-			AND status = 'ready' AND deleted_at IS NULL
+			AND status = 'ready' AND deleted_at IS NULL AND embedding_model = $4
 		ORDER BY updated_at DESC
 		LIMIT 1`
 
@@ -85,8 +85,69 @@ const (
 	// resets the ingest state, so the document is processed from the start.
 	DocSetStatusIf = `
 		UPDATE documents SET status = $1, error_message = '', stage = '', attempts = 0,
-			next_attempt_at = NULL, locked_until = NULL, lease_token = '', llm_calls = 0, updated_at = $2
+			next_attempt_at = NULL, locked_until = NULL, lease_token = '', llm_calls = 0,
+			ingest_trace = '[]'::jsonb, updated_at = $2
 		WHERE id = $3 AND status = ANY($4) AND deleted_at IS NULL`
+
+	// DocResumeIf queues a document again ($1 = status) if its status is in $4, keeping
+	// its progress; resuming from paused approves the cost guard.
+	DocResumeIf = `
+		UPDATE documents SET status = $1, error_message = '', attempts = 0,
+			next_attempt_at = NULL, locked_until = NULL, lease_token = '', updated_at = $2,
+			cost_approved = cost_approved OR status = 'paused'
+		WHERE id = $3 AND status = ANY($4) AND deleted_at IS NULL`
+
+	// DocStartOver resets a document ($1) for processing from scratch if its status is in $3.
+	DocStartOver = `
+		WITH old AS (
+			SELECT id, status, knowledge_base_id FROM documents
+			WHERE id = $1 AND status = ANY($3) AND deleted_at IS NULL
+			FOR UPDATE
+		), upd AS (
+			UPDATE documents d SET status = 'pending', error_message = '', stage = '', attempts = 0,
+				next_attempt_at = NULL, locked_until = NULL, lease_token = '', llm_calls = 0,
+				ingest_trace = '[]'::jsonb, cost_approved = FALSE, chunk_count = 0, updated_at = $2
+			FROM old WHERE d.id = old.id
+			RETURNING old.status AS was, old.knowledge_base_id
+		), uncount AS (
+			UPDATE knowledge_bases k SET doc_count = GREATEST(k.doc_count - 1, 0), updated_at = $2
+			FROM upd WHERE k.id = upd.knowledge_base_id AND upd.was = 'ready'
+		)
+		SELECT COUNT(*) FROM upd`
+
+	// DocRedoSummary queues a ready document ($1) to be summarized again, removing its summaries.
+	DocRedoSummary = `
+		WITH old AS (
+			SELECT id, knowledge_base_id FROM documents
+			WHERE id = $1 AND status = 'ready' AND deleted_at IS NULL
+			FOR UPDATE
+		), upd AS (
+			UPDATE documents d SET status = 'pending', stage = 'embedded', summary = '', error_message = '',
+				attempts = 0, next_attempt_at = NULL, locked_until = NULL, lease_token = '', updated_at = $2
+			FROM old WHERE d.id = old.id
+			RETURNING old.knowledge_base_id
+		), uncount AS (
+			UPDATE knowledge_bases k SET doc_count = GREATEST(k.doc_count - 1, 0), updated_at = $2
+			FROM upd WHERE k.id = upd.knowledge_base_id
+		), sections AS (
+			DELETE FROM document_sections WHERE document_id = $1 AND EXISTS (SELECT 1 FROM upd)
+		)
+		SELECT COUNT(*) FROM upd`
+
+	// DocPause pauses a queued or running document ($1) with a reason ($2).
+	DocPause = `
+		UPDATE documents SET status = 'paused', error_message = $2, next_attempt_at = NULL,
+			locked_until = NULL, lease_token = '', updated_at = now()
+		WHERE id = $1 AND status IN ('pending', 'processing') AND deleted_at IS NULL`
+
+	// DocPauseIngest is the worker pausing the document it holds ($3 = reason).
+	DocPauseIngest = `
+		UPDATE documents SET status = 'paused', error_message = $3, next_attempt_at = NULL,
+			locked_until = NULL, lease_token = '', updated_at = now()
+		WHERE ` + leaseHeld
+
+	DocSetEmbeddingModel = `
+		UPDATE documents SET embedding_model = $3 WHERE ` + leaseHeld
 
 	// DocClaimNext takes the oldest document that is pending and due, or
 	// processing with an expired lease (its worker died), and leases it to
@@ -127,7 +188,7 @@ const (
 	// knowledge base in one statement, so the count cannot drift.
 	DocCompleteIngest = `
 		WITH done AS (
-			UPDATE documents SET status = 'ready', error_message = '', chunk_count = $3,
+			UPDATE documents SET status = 'ready', error_message = $4, chunk_count = $3,
 				locked_until = NULL, lease_token = '', next_attempt_at = NULL, updated_at = now()
 			WHERE ` + leaseHeld + `
 			RETURNING knowledge_base_id
@@ -159,6 +220,13 @@ const (
 	DocCountQueued = `
 		SELECT COUNT(*) FROM documents WHERE deleted_at IS NULL AND status IN ('pending', 'processing')`
 
+	// DocAppendIngestStep appends a step ($3) to a leased document's trace, keeping the last $4.
+	DocAppendIngestStep = `
+		UPDATE documents SET ingest_trace =
+			(CASE WHEN jsonb_array_length(ingest_trace) >= $4 THEN ingest_trace - 0 ELSE ingest_trace END)
+			|| jsonb_build_array($3::jsonb)
+		WHERE ` + leaseHeld
+
 	// DocAddLLMCalls adds model calls to a document's count.
 	DocAddLLMCalls = `
 		UPDATE documents SET llm_calls = llm_calls + $2 WHERE id = $1`
@@ -183,6 +251,26 @@ const (
 )
 
 // Chunk queries
+// ChunkCountProgress counts a document's chunks, embedded chunks and chunks with questions.
+const ChunkCountProgress = `
+	SELECT COUNT(*) AS total,
+		COUNT(*) FILTER (WHERE embedded) AS embedded,
+		COUNT(*) FILTER (WHERE metadata ? 'questions') AS with_questions
+	FROM chunks WHERE document_id = $1`
+
+// chunkPageFilter matches a document's chunks ($1) whose text contains $2
+// (an escaped ILIKE pattern body); an empty $2 matches all.
+const chunkPageFilter = `document_id = $1 AND ($2 = '' OR content ILIKE '%' || $2 || '%' ESCAPE '\')`
+
+// ChunkSelectPage is one page of a document's chunks in order: $3 is the
+// limit, $4 the offset.
+const ChunkSelectPage = `
+	SELECT ` + chunkSelectColumns + ` FROM chunks WHERE ` + chunkPageFilter + `
+	ORDER BY chunk_index LIMIT $3 OFFSET $4`
+
+// ChunkCountPage counts the chunks ChunkSelectPage pages through.
+const ChunkCountPage = `SELECT COUNT(*) FROM chunks WHERE ` + chunkPageFilter
+
 const chunkSelectColumns = "id, document_id, knowledge_base_id, content, chunk_index, token_count, metadata, prev_chunk_id, next_chunk_id, embedded, created_at"
 
 // chunkSelectColumnsC is chunkSelectColumns qualified with the alias "c", for
@@ -220,6 +308,10 @@ const (
 
 	ChunkMarkEmbedded = `
 		UPDATE chunks SET embedded = true WHERE id = ANY($1)`
+
+	// ChunkResetEmbedded marks all of a document's chunks as not embedded.
+	ChunkResetEmbedded = `
+		UPDATE chunks SET embedded = false WHERE document_id = $1 AND embedded`
 
 	// ChunkUpdateMetadata sets each chunk's metadata from two parallel arrays.
 	ChunkUpdateMetadata = `

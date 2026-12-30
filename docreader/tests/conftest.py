@@ -11,6 +11,9 @@ import types
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# Import top-level DocReader modules the way the server does.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 class FakeParser:
