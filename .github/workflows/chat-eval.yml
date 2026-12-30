@@ -1,0 +1,67 @@
+name: Chat eval
+
+# Scores the planner and answer quality with a real model, graded by a model.
+# Report only: it never blocks a pull request, because model answers vary a
+# little between runs and every run costs money (about 120 model calls).
+on:
+  schedule:
+    - cron: "30 2 * * *" # daily, 02:30 UTC
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Chat model to evaluate (default gpt-4o-mini)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  chat-eval:
+    name: Chat eval (report only)
+    # Forks inherit the schedule but not the secret: only run upstream.
+    if: github.repository == 'salmangada/knowledge-base'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      CHAT_MODEL: ${{ inputs.model }}
+    steps:
+      - name: Check for the API key
+        id: key
+        run: |
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "::warning::Add an OPENAI_API_KEY repository secret to run the chat eval."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.skip != 'true'
+
+      - uses: actions/setup-go@v5
+        if: steps.key.outputs.skip != 'true'
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install protoc and generate proto code
+        if: steps.key.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.4
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          make proto-gen
+
+      - name: Run the chat eval
+        if: steps.key.outputs.skip != 'true'
+        run: |
+          set -o pipefail
+          go run ./cmd/chateval | tee "$RUNNER_TEMP/chateval.txt"
+          {
+            echo "### Chat eval (${CHAT_MODEL:-gpt-4o-mini})"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/chateval.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

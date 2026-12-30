@@ -1,4 +1,4 @@
-.PHONY: check chat-eval run build dev-infra dev-infra-down dev-infra-reranker dev-infra-gpu proto-gen test lint loadtest frontend-dev frontend-build docker-up docker-down
+.PHONY: check chat-eval eval-gate eval-baseline run build dev-infra dev-infra-down dev-infra-reranker dev-infra-gpu proto-gen test lint loadtest frontend-dev frontend-build docker-up docker-down
 
 # Go backend
 run:
@@ -36,6 +36,23 @@ chat-eval: ## Score the chat planner and answers on fixed made-up documents (cal
 
 loadtest:
 	go run ./cmd/loadtest $(ARGS)
+
+# Retrieval quality gate, the same check CI runs (.github/workflows/eval-gate.yml).
+# Needs make dev-infra and a local Ollama (0.15.5, like CI). It uses its own
+# eval user and Qdrant collection and deletes its knowledge base afterwards.
+EVAL_GATE_ENV = EMBEDDING_PROVIDER=ollama OLLAMA_EMBEDDING_MODEL=nomic-embed-text:v1.5 \
+	OLLAMA_ENABLE=false QDRANT_COLLECTION=kb_evalgate
+eval-gate:
+	@set -a; [ -f .env ] && . ./.env; set +a; \
+		ollama pull nomic-embed-text:v1.5 >/dev/null && \
+		$(EVAL_GATE_ENV) go run ./cmd/evalgate $(ARGS)
+
+# Record new baseline scores after an intended change; commit
+# internal/evaldata/gate/baseline.json and explain the change in the PR.
+eval-baseline:
+	@set -a; [ -f .env ] && . ./.env; set +a; \
+		ollama pull nomic-embed-text:v1.5 >/dev/null && \
+		$(EVAL_GATE_ENV) go run ./cmd/evalgate -update-baseline $(ARGS)
 
 # Proto generation. The output folder holds only generated (gitignored)
 # files, so a fresh clone doesn't have it, and protoc won't create it.
