@@ -1,0 +1,1115 @@
+{
+  "default_kb_ids": [],
+  "queries": [
+    {
+      "id": "q001",
+      "query": "Which team owns the Rate Engine and what language is it written in?",
+      "evidence": [
+        "Team Osprey",
+        "Kotlin"
+      ],
+      "expected_answer": "Team Osprey owns the Rate Engine; it is written in Kotlin.",
+      "question_type": "table_lookup",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q002",
+      "query": "What was the name of the legacy system Kestrel TMS replaced, and when was it decommissioned?",
+      "evidence": [
+        "Atlas",
+        "March 2025"
+      ],
+      "expected_answer": "Atlas, fully decommissioned in March 2025.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q003",
+      "query": "How does the Booking Service make sure a booking is never saved without its event?",
+      "evidence": [
+        "transactional outbox pattern",
+        "outbox"
+      ],
+      "expected_answer": "It uses the transactional outbox pattern: the event is written to an outbox table in the same transaction and a relay publishes it to Kafka.",
+      "question_type": "conceptual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q004",
+      "query": "How many partitions does the shipment.events.v2 topic have?",
+      "evidence": [
+        "shipment.events.v2",
+        "48"
+      ],
+      "expected_answer": "48 partitions (increased from 24 in version 3.2).",
+      "question_type": "version_conflict",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q005",
+      "query": "What is the message key on shipment.events.v2 and why?",
+      "evidence": [
+        "keyed by `shipment_id`",
+        "processed in order"
+      ],
+      "expected_answer": "Messages are keyed by shipment_id so all events for one shipment go to the same partition and are processed in order.",
+      "question_type": "conceptual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q006",
+      "query": "Why must Kestrel consumers be idempotent?",
+      "evidence": [
+        "at-least-once delivery",
+        "consumer rebalance"
+      ],
+      "expected_answer": "Kafka gives at-least-once delivery, so duplicates are expected after a consumer rebalance.",
+      "question_type": "conceptual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q007",
+      "query": "What is the Redis cache TTL for rate quotes?",
+      "evidence": [
+        "TTL of 300 seconds"
+      ],
+      "expected_answer": "300 seconds (reduced from 600 seconds in version 3.1).",
+      "question_type": "version_conflict",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q008",
+      "query": "How long is tracking data kept in ClickHouse?",
+      "evidence": [
+        "400 days"
+      ],
+      "expected_answer": "400 days, then dropped by a partition TTL.",
+      "question_type": "numeric",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q009",
+      "query": "What is the P99 latency objective for the Booking Service?",
+      "evidence": [
+        "P99 below 450 ms"
+      ],
+      "expected_answer": "P99 below 450 ms (tightened from 600 ms in version 3.2).",
+      "question_type": "version_conflict",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q010",
+      "query": "What is the Tracking Ingestor's consumer lag objective?",
+      "evidence": [
+        "Consumer lag below 90 seconds"
+      ],
+      "expected_answer": "Consumer lag below 90 seconds.",
+      "question_type": "table_lookup",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q011",
+      "query": "What happens when a team has used most of its error budget?",
+      "evidence": [
+        "more than 75% of its monthly error budget",
+        "pause feature releases"
+      ],
+      "expected_answer": "If more than 75% of the monthly error budget is used, the team pauses feature releases and works only on reliability.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q012",
+      "query": "How long are draft bookings kept before being deleted?",
+      "evidence": [
+        "older than 14 days"
+      ],
+      "expected_answer": "Drafts older than 14 days are deleted automatically.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q013",
+      "query": "Can a booking be amended once it is in transit?",
+      "evidence": [
+        "`IN_TRANSIT`",
+        "exception request"
+      ],
+      "expected_answer": "No. Once IN_TRANSIT, changes must be raised as an exception request through the operations desk.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q014",
+      "query": "What is the fee for cancelling a booking 10 hours before pickup?",
+      "evidence": [
+        "15% of the quoted freight amount",
+        "minimum of 40 USD"
+      ],
+      "expected_answer": "15% of the quoted freight amount, minimum 40 USD, because it is inside the 24-hour window.",
+      "question_type": "reasoning",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q015",
+      "query": "How long are idempotency keys stored by the Booking Service?",
+      "evidence": [
+        "48 hours"
+      ],
+      "expected_answer": "48 hours.",
+      "question_type": "numeric",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q016",
+      "query": "How is the fuel surcharge calculated?",
+      "evidence": [
+        "base_rate × fuel_index / 100"
+      ],
+      "expected_answer": "fuel_surcharge = base_rate × fuel_index / 100.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q017",
+      "query": "which rounding method does the rate engine use for currency?",
+      "evidence": [
+        "banker's rounding",
+        "round half to even"
+      ],
+      "expected_answer": "Banker's rounding (round half to even), to 2 decimal places.",
+      "question_type": "paraphrase_typo",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q018",
+      "query": "How long is a freight quote valid?",
+      "evidence": [
+        "valid for 30 minutes"
+      ],
+      "expected_answer": "30 minutes after it is issued.",
+      "question_type": "numeric",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q019",
+      "query": "Can explosives be booked online?",
+      "evidence": [
+        "Class 1 (explosives)",
+        "specialist cargo desk"
+      ],
+      "expected_answer": "No. Class 1 and class 7 goods must be booked through the specialist cargo desk.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q020",
+      "query": "What is the handling surcharge for hazardous goods?",
+      "evidence": [
+        "85 USD per shipment"
+      ],
+      "expected_answer": "A fixed 85 USD per shipment.",
+      "question_type": "numeric",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q021",
+      "query": "What does the milestone code OFD mean?",
+      "evidence": [
+        "`OFD`",
+        "Out for delivery"
+      ],
+      "expected_answer": "Out for delivery.",
+      "question_type": "table_lookup",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q022",
+      "query": "How does the Tracking Ingestor detect duplicate carrier events?",
+      "evidence": [
+        "deduplication window of 15 minutes",
+        "`location_code`"
+      ],
+      "expected_answer": "A 15-minute deduplication window keyed on shipment_id, milestone_code and location_code.",
+      "question_type": "version_conflict",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q023",
+      "query": "What happens to a tracking event that arrives 4 days late?",
+      "evidence": [
+        "more than 72 hours",
+        "`tracking.late.v1`"
+      ],
+      "expected_answer": "It is late (more than 72 hours old), so it is not applied and is published to tracking.late.v1 for the data quality team.",
+      "question_type": "reasoning",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q024",
+      "query": "If an ARR event arrives after a POD event, does the shipment status change?",
+      "evidence": [
+        "can never move backwards"
+      ],
+      "expected_answer": "No. It is stored in history but the status stays DELIVERED, because status can never move backwards.",
+      "question_type": "reasoning",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q025",
+      "query": "What must a new carrier integration pass before going live?",
+      "evidence": [
+        "at least 500 test events",
+        "below 0.5%"
+      ],
+      "expected_answer": "A certification run of at least 500 test events with an error rate below 0.5%.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q026",
+      "query": "How many times are failed webhooks retried?",
+      "evidence": [
+        "maximum of 8 attempts",
+        "30 seconds"
+      ],
+      "expected_answer": "Up to 8 attempts with exponential backoff starting at 30 seconds.",
+      "question_type": "version_conflict",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q027",
+      "query": "Are SMS notifications sent at night?",
+      "evidence": [
+        "between 07:00 and 22:00",
+        "sent immediately"
+      ],
+      "expected_answer": "Only between 07:00 and 22:00 local time; others wait until 07:00, except EXC exceptions which are sent immediately.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q028",
+      "query": "What is the first response time for a Sev1 incident?",
+      "evidence": [
+        "Sev1",
+        "15 minutes"
+      ],
+      "expected_answer": "15 minutes, with updates every 30 minutes.",
+      "question_type": "table_lookup",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q029",
+      "query": "What happens if the primary on-call engineer does not acknowledge a page?",
+      "evidence": [
+        "within 10 minutes",
+        "secondary on-call engineer"
+      ],
+      "expected_answer": "After 10 minutes it escalates to the secondary on-call, and after another 10 minutes to the engineering manager.",
+      "question_type": "multi_hop",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q030",
+      "query": "When is a postmortem needed for a Sev3 incident?",
+      "evidence": [
+        "three or more times in 30 days"
+      ],
+      "expected_answer": "Only if the same issue occurred three or more times in 30 days.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q031",
+      "query": "Describe the canary rollout steps for production releases.",
+      "evidence": [
+        "5% of traffic for 20 minutes",
+        "25% of traffic for 30 minutes"
+      ],
+      "expected_answer": "5% for 20 minutes, 25% for 30 minutes, then 100%.",
+      "question_type": "multi_hop",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q032",
+      "query": "When is a canary rolled back automatically?",
+      "evidence": [
+        "1.5 times the error rate",
+        "more than 20%"
+      ],
+      "expected_answer": "If the new version's error rate is over 1.5x the old one, or P99 latency rises by more than 20%.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q033",
+      "query": "Can I deploy a new feature on 20 December?",
+      "evidence": [
+        "15 December to 5 January",
+        "Sev1 and Sev2 fixes"
+      ],
+      "expected_answer": "No. 20 December is inside the change freeze (15 December to 5 January); only approved Sev1/Sev2 fixes can be deployed.",
+      "question_type": "reasoning",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q034",
+      "query": "Are database schema migrations allowed on Fridays?",
+      "evidence": [
+        "not allowed on Fridays"
+      ],
+      "expected_answer": "No, never on Fridays.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q035",
+      "query": "What is the API rate limit per key?",
+      "evidence": [
+        "600 requests per minute",
+        "burst allowance of 100"
+      ],
+      "expected_answer": "600 requests per minute per API key with a burst of 100; enterprise customers can get up to 3,000.",
+      "question_type": "numeric",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q036",
+      "query": "How many shipment IDs can be sent to the bulk tracking endpoint?",
+      "evidence": [
+        "at most 1,000 shipment IDs"
+      ],
+      "expected_answer": "At most 1,000 per request.",
+      "question_type": "numeric",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q037",
+      "query": "How is PII encrypted and how often are keys rotated?",
+      "evidence": [
+        "AES-256-GCM",
+        "every 90 days"
+      ],
+      "expected_answer": "Field-level AES-256-GCM, keys in Azure Key Vault rotated every 90 days.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q038",
+      "query": "How long are audit logs kept compared to application logs?",
+      "evidence": [
+        "Audit logs",
+        "7 years",
+        "Application logs",
+        "30 days"
+      ],
+      "expected_answer": "Audit logs 7 years; application logs 30 days.",
+      "question_type": "distractor",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q039",
+      "query": "How long are invoices kept after an account is closed?",
+      "evidence": [
+        "kept for 8 years"
+      ],
+      "expected_answer": "8 years, for tax rules.",
+      "question_type": "distractor",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q040",
+      "query": "What changed in Kestrel version 3.1?",
+      "evidence": [
+        "600 seconds to 300 seconds",
+        "from 5 to 8"
+      ],
+      "expected_answer": "Rate quote cache TTL reduced from 600 to 300 seconds, and webhook retries increased from 5 to 8.",
+      "question_type": "factual",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "q041",
+      "query": "What is the temperature range and capacity of Chamber A?",
+      "evidence": [
+        "-18 C to -22 C",
+        "4,200 pallet positions"
+      ],
+      "expected_answer": "-18 C to -22 C, 4,200 pallet positions.",
+      "question_type": "table_lookup",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q042",
+      "query": "Which chamber stores vaccines?",
+      "evidence": [
+        "Chamber B (Chilled)",
+        "Vaccines"
+      ],
+      "expected_answer": "Chamber B (Chilled, 2 C to 8 C).",
+      "question_type": "table_lookup",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q043",
+      "query": "How many dock doors are reserved for reefer trucks?",
+      "evidence": [
+        "Doors 1 to 4 are reserved for reefer trucks"
+      ],
+      "expected_answer": "Four: doors 1 to 4.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q044",
+      "query": "Who is allowed to enter the pharma cage?",
+      "evidence": [
+        "Good Distribution Practice (GDP) certificate"
+      ],
+      "expected_answer": "Only staff with a valid GDP certificate.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q045",
+      "query": "How many pallet positions does the pharma cage have?",
+      "evidence": [
+        "600 pallet positions"
+      ],
+      "expected_answer": "600 (expanded from 400 in Rev 4).",
+      "question_type": "version_conflict",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q046",
+      "query": "What are the shift timings at Site PNQ-2?",
+      "evidence": [
+        "06:00 to 14:00",
+        "14:00 to 22:00",
+        "22:00 to 06:00"
+      ],
+      "expected_answer": "06:00-14:00, 14:00-22:00 and 22:00-06:00.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q047",
+      "query": "Can someone work alone in the frozen chamber?",
+      "evidence": [
+        "No one may work alone in Chamber A"
+      ],
+      "expected_answer": "No, at least two people are required in Chamber A.",
+      "question_type": "paraphrase_typo",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q048",
+      "query": "How far in advance must a dock appointment be booked?",
+      "evidence": [
+        "at least 24 hours in advance"
+      ],
+      "expected_answer": "At least 24 hours in advance.",
+      "question_type": "numeric",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q049",
+      "query": "What happens if a truck waits too long for a dock door?",
+      "evidence": [
+        "more than 45 minutes",
+        "shift lead"
+      ],
+      "expected_answer": "After 45 minutes the yard marshal escalates to the shift lead.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q050",
+      "query": "When is an inbound load rejected based on temperature?",
+      "evidence": [
+        "by more than 2 degrees Celsius"
+      ],
+      "expected_answer": "If any core reading is outside the product's allowed range by more than 2 degrees Celsius.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q051",
+      "query": "A chilled load reads 1.5 degrees above its range. What happens?",
+      "evidence": [
+        "accepted on hold",
+        "within 4 hours"
+      ],
+      "expected_answer": "It is accepted on hold in the quarantine bay and the quality checker decides within 4 hours.",
+      "question_type": "reasoning",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q052",
+      "query": "How often are probe thermometers calibrated?",
+      "evidence": [
+        "every 6 months"
+      ],
+      "expected_answer": "Every 6 months by an accredited lab.",
+      "question_type": "numeric",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q053",
+      "query": "How quickly must frozen products be put away?",
+      "evidence": [
+        "within 30 minutes"
+      ],
+      "expected_answer": "Within 30 minutes of the truck doors opening.",
+      "question_type": "distractor",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q054",
+      "query": "Which stock rotation rule applies to dairy products?",
+      "evidence": [
+        "FEFO",
+        "all dairy products"
+      ],
+      "expected_answer": "FEFO (first expiry, first out).",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q055",
+      "query": "How high can pallets be stacked in the frozen chamber?",
+      "evidence": [
+        "stacked more than 2 high in Chamber A"
+      ],
+      "expected_answer": "Not more than 2 high in Chamber A (3 high in Chambers B and C).",
+      "question_type": "distractor",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q056",
+      "query": "How often are pharma cage locations cycle counted?",
+      "evidence": [
+        "counted once a week"
+      ],
+      "expected_answer": "Once a week.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q057",
+      "query": "What is the same-day dispatch cutoff?",
+      "evidence": [
+        "before 18:30",
+        "20:00"
+      ],
+      "expected_answer": "18:30 (moved from 17:00 in Rev 4); express plan clients have 20:00.",
+      "question_type": "version_conflict",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q058",
+      "query": "How often are orders released for picking?",
+      "evidence": [
+        "every 2 hours, starting at 06:30"
+      ],
+      "expected_answer": "In waves every 2 hours, starting at 06:30.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q059",
+      "query": "How many temperature sensors are in Chamber B and how often do they record?",
+      "evidence": [
+        "Chamber B has 36 sensors",
+        "every 60 seconds"
+      ],
+      "expected_answer": "36 sensors, each recording every 60 seconds.",
+      "question_type": "multi_hop",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q060",
+      "query": "When is a yellow temperature alarm raised?",
+      "evidence": [
+        "more than 10 minutes"
+      ],
+      "expected_answer": "When a sensor is outside the chamber range for more than 10 minutes (changed from 15 minutes in Rev 3).",
+      "question_type": "version_conflict",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q061",
+      "query": "What triggers a black alarm?",
+      "evidence": [
+        "Two or more chambers in red",
+        "total power failure"
+      ],
+      "expected_answer": "Two or more chambers in red at the same time, or total power failure.",
+      "question_type": "table_lookup",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q062",
+      "query": "How long are temperature records kept for pharma clients?",
+      "evidence": [
+        "7 years or for one year after the product's expiry date"
+      ],
+      "expected_answer": "7 years, or one year after the product's expiry date, whichever is longer.",
+      "question_type": "distractor",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q063",
+      "query": "What refrigerant is used for Chambers A and B?",
+      "evidence": [
+        "ammonia (R717)"
+      ],
+      "expected_answer": "Ammonia (R717).",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q064",
+      "query": "When is the backup generator tested and how long can it run?",
+      "evidence": [
+        "every Monday at 07:00",
+        "36 hours"
+      ],
+      "expected_answer": "Every Monday at 07:00 under load; fuel lasts 36 hours at full load.",
+      "question_type": "version_conflict",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q065",
+      "query": "What is the maximum continuous working time in the freezer chamber?",
+      "evidence": [
+        "limited to 45 minutes",
+        "at least 15 minutes"
+      ],
+      "expected_answer": "45 minutes, then a break of at least 15 minutes.",
+      "question_type": "paraphrase_typo",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q066",
+      "query": "What should staff do if ammonia levels go above 25 ppm?",
+      "evidence": [
+        "above 25 ppm",
+        "Assembly Point B"
+      ],
+      "expected_answer": "Leave by the nearest exit and gather at Assembly Point B near the main gate.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q067",
+      "query": "What is the dock-to-stock time target?",
+      "evidence": [
+        "Below 4 hours"
+      ],
+      "expected_answer": "Below 4 hours from truck arrival to stock available in the system.",
+      "question_type": "table_lookup",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q068",
+      "query": "What happens if the site misses the same KPI two months in a row?",
+      "evidence": [
+        "two months in a row",
+        "10 working days"
+      ],
+      "expected_answer": "The general manager shares a corrective action plan with affected clients within 10 working days.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q069",
+      "query": "What are the time limits for handling a product recall?",
+      "evidence": [
+        "within 1 hour",
+        "within 2 hours",
+        "within 4 hours"
+      ],
+      "expected_answer": "Hold lots in the system within 1 hour, move to quarantine within 2 hours, send stock report within 4 hours.",
+      "question_type": "multi_hop",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q070",
+      "query": "How long is induction training for new staff?",
+      "evidence": [
+        "3-day induction"
+      ],
+      "expected_answer": "3 days, plus a half-day cold-store course for Chamber A staff.",
+      "question_type": "factual",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "q071",
+      "query": "Compare the shift handover or on-call escalation rules in Kestrel and Orion.",
+      "evidence": [
+        "Shift handover takes 20 minutes",
+        "secondary on-call engineer"
+      ],
+      "expected_answer": "Orion shift handover takes 20 minutes and is logged; Kestrel pages escalate to the secondary on-call after 10 minutes.",
+      "question_type": "cross_doc",
+      "source_document": "both"
+    },
+    {
+      "id": "q072",
+      "query": "How long are audit or temperature records kept in each document?",
+      "evidence": [
+        "7 years",
+        "5 years"
+      ],
+      "expected_answer": "Kestrel audit logs: 7 years. Orion temperature records: 5 years (7+ for pharma).",
+      "question_type": "cross_doc",
+      "source_document": "both"
+    },
+    {
+      "id": "u001",
+      "query": "What is the Kestrel Booking Service's database connection pool size?",
+      "evidence": [],
+      "expected_answer": "Not in the documents.",
+      "question_type": "unanswerable",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "u002",
+      "query": "Who is the general manager of Site PNQ-2?",
+      "evidence": [],
+      "expected_answer": "Not in the documents (only the role is mentioned).",
+      "question_type": "unanswerable",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "u003",
+      "query": "What is the price per pallet per day at Orion's Chamber A?",
+      "evidence": [],
+      "expected_answer": "Not in the documents.",
+      "question_type": "unanswerable",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "u004",
+      "query": "Which cloud region does Kestrel TMS run in?",
+      "evidence": [],
+      "expected_answer": "Not in the documents.",
+      "question_type": "unanswerable",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "u005",
+      "query": "What is the GraphQL schema of the Kestrel public API?",
+      "evidence": [],
+      "expected_answer": "Not in the documents.",
+      "question_type": "unanswerable",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "u006",
+      "query": "How many employees work at Site PNQ-2?",
+      "evidence": [],
+      "expected_answer": "Not in the documents.",
+      "question_type": "unanswerable",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v001",
+      "query": "what happens if I hit the API too hard?",
+      "evidence": [
+        "HTTP 429",
+        "600 requests per minute"
+      ],
+      "expected_answer": "Requests over 600 per minute per API key (burst 100) get HTTP 429 with a Retry-After header.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v002",
+      "query": "my client needs way more API calls than normal, is that possible?",
+      "evidence": [
+        "3,000 requests per minute"
+      ],
+      "expected_answer": "Enterprise customers can request up to 3,000 requests per minute, approved by the account manager with Team Falcon.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v003",
+      "query": "is there a time of year when we can't release anything?",
+      "evidence": [
+        "15 December to 5 January"
+      ],
+      "expected_answer": "Yes, a change freeze from 15 December to 5 January; only Sev1/Sev2 fixes with approval from the head of platform engineering.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v004",
+      "query": "who looks at tracking updates that show up really late?",
+      "evidence": [
+        "data quality team"
+      ],
+      "expected_answer": "Late events go to the tracking.late.v1 topic for review by the data quality team.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v005",
+      "query": "why did the price change right before I confirmed my booking?",
+      "evidence": [
+        "fresh quote"
+      ],
+      "expected_answer": "Quotes are valid for 30 minutes; with an expired quote the Booking Service asks the Rate Engine for a fresh quote and shows the new price.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v006",
+      "query": "how do I avoid accidentally creating the same booking twice?",
+      "evidence": [
+        "Idempotency-Key header"
+      ],
+      "expected_answer": "Send an Idempotency-Key header; a repeated key within 48 hours returns the original response.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v007",
+      "query": "where do delivery photos get stored and for how long?",
+      "evidence": [
+        "proof-of-delivery images and invoice PDFs",
+        "Proof-of-delivery images are kept for 3 years"
+      ],
+      "expected_answer": "In Azure Blob Storage; proof-of-delivery images are kept for 3 years.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v008",
+      "query": "who has to approve it when a dev wants to look at live customer data?",
+      "evidence": [
+        "approved by a second engineer"
+      ],
+      "expected_answer": "A just-in-time access request approved by a second engineer; access expires after 4 hours.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v009",
+      "query": "do the test environments have real customer info in them?",
+      "evidence": [
+        "synthetic data generated nightly"
+      ],
+      "expected_answer": "No; production PII must never be copied down, and staging uses synthetic data generated nightly.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v010",
+      "query": "when does a deploy undo itself?",
+      "evidence": [
+        "1.5 times the error rate"
+      ],
+      "expected_answer": "If the new version's error rate is more than 1.5 times the old one's, or P99 latency rises more than 20%, during any canary step.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v011",
+      "query": "anything special about shipping dangerous stuff?",
+      "evidence": [
+        "85 USD per shipment",
+        "specialist cargo desk"
+      ],
+      "expected_answer": "Hazardous goods carry an 85 USD surcharge; class 1 and class 7 must go through the specialist cargo desk.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v012",
+      "query": "what got stricter in the newest version of the platform guide?",
+      "evidence": [
+        "tightened from 600 ms to 450 ms"
+      ],
+      "expected_answer": "Version 3.2 tightened the Booking Service P99 objective from 600 ms to 450 ms (and raised shipment.events.v2 partitions to 48).",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v013",
+      "query": "is anything from the old platform still hanging around?",
+      "evidence": [
+        "backward compatibility"
+      ],
+      "expected_answer": "Some database tables still carry the atlas_ prefix for backward compatibility.",
+      "question_type": "vague",
+      "source_document": "kestrel_tms_platform_guide.md"
+    },
+    {
+      "id": "v014",
+      "query": "the power just went out, are the freezers going to be ok?",
+      "evidence": [
+        "starts automatically within 15 seconds"
+      ],
+      "expected_answer": "A 750 kVA diesel generator starts automatically within 15 seconds and can run 36 hours at full load.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v015",
+      "query": "I smell something weird near the cooling plant, what do I do?",
+      "evidence": [
+        "Assembly Point B"
+      ],
+      "expected_answer": "If ammonia reads above 25 ppm the alarm sounds; leave by the nearest exit and gather at Assembly Point B.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v016",
+      "query": "what should I wear in the cold rooms?",
+      "evidence": [
+        "full freezer suit",
+        "thermal jacket"
+      ],
+      "expected_answer": "Chamber A: full freezer suit, insulated gloves and a balaclava; Chamber B: a thermal jacket.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v017",
+      "query": "can a driver hang around the dock while we unload?",
+      "evidence": [
+        "drivers' lounge"
+      ],
+      "expected_answer": "No; drivers stay in the drivers' lounge unless the receiving clerk asks them to be present.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v018",
+      "query": "how often do we check that stock levels are right?",
+      "evidence": [
+        "cycle counts every day",
+        "at least once every 90 days"
+      ],
+      "expected_answer": "Cycle counts run every day; pharma cage locations weekly, every other location at least once every 90 days.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v019",
+      "query": "the count doesn't match the system, how fast does that need sorting out?",
+      "evidence": [
+        "resolved within 24 hours"
+      ],
+      "expected_answer": "The difference must be investigated and resolved within 24 hours.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v020",
+      "query": "a delivery came in short, who needs to know and by when?",
+      "evidence": [
+        "reported to the client within 2 hours of unloading"
+      ],
+      "expected_answer": "Differences over 1% of the ASN quantity are photographed and reported to the client within 2 hours of unloading.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v021",
+      "query": "someone slipped and got hurt, what's the reporting rule?",
+      "evidence": [
+        "safety officer before the end of the shift"
+      ],
+      "expected_answer": "Report it to the safety officer before the end of the shift; lost-time injuries go to the general manager within 1 hour.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v022",
+      "query": "a customer is unhappy with us, how quickly do we respond?",
+      "evidence": [
+        "acknowledged within 1 working day"
+      ],
+      "expected_answer": "Complaints are acknowledged within 1 working day and the root cause analysis is done within 7 working days.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v023",
+      "query": "how often do the gas leak alarms get tested?",
+      "evidence": [
+        "ammonia detection system is tested every month"
+      ],
+      "expected_answer": "The ammonia detection system is tested every month.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v024",
+      "query": "how heavy can a pallet be?",
+      "evidence": [
+        "1,000 kg"
+      ],
+      "expected_answer": "The maximum pallet weight anywhere on site is 1,000 kg.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v025",
+      "query": "does a forklift need checking before someone drives it?",
+      "evidence": [
+        "daily pre-use check"
+      ],
+      "expected_answer": "Yes; a forklift or reach truck that fails its daily pre-use check is tagged out until a maintenance engineer signs it off.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v026",
+      "query": "can a client's own contract override these rules?",
+      "evidence": [
+        "client agreement takes precedence"
+      ],
+      "expected_answer": "Yes, the client agreement takes precedence, provided it is not less strict on food safety or worker safety.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v027",
+      "query": "how long can a frozen delivery sit around before it goes in the freezer?",
+      "evidence": [
+        "within 30 minutes of the truck doors opening"
+      ],
+      "expected_answer": "Frozen products must be put away into Chamber A within 30 minutes of the truck doors opening.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v028",
+      "query": "how warm is the fridge section supposed to be?",
+      "evidence": [
+        "2 C to 8 C"
+      ],
+      "expected_answer": "Chamber B (chilled) runs at 2 C to 8 C.",
+      "question_type": "vague",
+      "source_document": "orion_warehouse_operations_manual.pdf"
+    },
+    {
+      "id": "v029",
+      "query": "what happens every Monday?",
+      "evidence": [
+        "tested under load every Monday",
+        "published every Monday"
+      ],
+      "expected_answer": "Orion tests the backup generator under load every Monday at 07:00; Kestrel's pricing team publishes the fuel index every Monday.",
+      "question_type": "vague",
+      "source_document": "both"
+    }
+  ]
+}

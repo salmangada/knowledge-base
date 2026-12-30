@@ -1,0 +1,132 @@
+name: Eval gate
+
+# Ingests a fixed corpus through the real pipeline and fails when retrieval
+# scores drop below internal/evaldata/gate/baseline.json by more than its
+# tolerance. Embeddings run on Ollama inside the job: no secrets, so pull
+# requests from forks are checked too.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      update_baseline:
+        description: "Record a new baseline (download it from the run's artifacts and commit it)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eval-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: Retrieval eval gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: kbgate
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kbgate"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      qdrant:
+        image: qdrant/qdrant:v1.13.2
+        ports: ["6334:6334"]
+    env:
+      DB_HOST: localhost
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: test
+      DB_NAME: kbgate
+      QDRANT_HOST: localhost
+      QDRANT_PORT: "6334"
+      DOCREADER_ADDR: localhost:50051
+      EMBEDDING_PROVIDER: ollama
+      OLLAMA_BASE_URL: http://localhost:11434
+      OLLAMA_ENABLE: "false"
+      # Pinned so scores only move when our code does. Changing either one
+      # changes the scores: record a new baseline in the same pull request.
+      OLLAMA_VERSION: "0.15.5"
+      OLLAMA_EMBEDDING_MODEL: nomic-embed-text:v1.5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install protoc and Go plugins
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.4
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+
+      - name: Generate proto code
+        run: make proto-gen
+
+      # The same image that ships, so the gate measures the real parser.
+      - uses: docker/setup-buildx-action@v3
+      - name: Build DocReader
+        uses: docker/build-push-action@v6
+        with:
+          context: docreader
+          load: true
+          tags: kb-docreader:ci
+          cache-from: type=gha,scope=docreader
+          cache-to: type=gha,mode=max,scope=docreader
+
+      - name: Start DocReader
+        run: docker run -d --name docreader -p 50051:50051 kb-docreader:ci
+
+      - name: Cache the embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama-models
+          key: ollama-models-${{ env.OLLAMA_EMBEDDING_MODEL }}
+
+      - name: Install and start Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          sudo systemctl stop ollama 2>/dev/null || true
+          OLLAMA_MODELS="$HOME/.ollama-models" nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for i in $(seq 1 30); do curl -sf localhost:11434/api/version && break; sleep 1; done
+          ollama pull "$OLLAMA_EMBEDDING_MODEL"
+
+      - name: Wait for DocReader
+        run: |
+          for i in $(seq 1 60); do
+            docker exec docreader grpc_health_probe -addr=:50051 >/dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          echo "DocReader did not become healthy"; docker logs docreader; exit 1
+
+      - name: Run the eval gate
+        if: ${{ !inputs.update_baseline }}
+        run: go run ./cmd/evalgate
+
+      - name: Record a new baseline
+        if: ${{ inputs.update_baseline }}
+        run: go run ./cmd/evalgate -update-baseline
+
+      - name: Upload the new baseline
+        if: ${{ inputs.update_baseline }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline
+          path: internal/evaldata/gate/baseline.json
+
+      - name: Service logs
+        if: failure()
+        run: |
+          docker logs docreader 2>&1 | tail -80
+          tail -80 "$RUNNER_TEMP/ollama.log" || true
