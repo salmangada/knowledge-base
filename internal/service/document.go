@@ -13,6 +13,8 @@ import (
 	"mime/multipart"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/salman/knowledge-base/internal/config"
@@ -24,6 +26,9 @@ import (
 )
 
 type DocumentService struct {
+	// running maps a document ID to the *workerStop of this process's worker on it.
+	running sync.Map
+
 	docRepo           repository.DocumentRepository
 	chunkRepo         repository.ChunkRepository
 	kbRepo            repository.KnowledgeBaseRepository
@@ -61,6 +66,12 @@ var (
 	ErrKBNotFound = errors.New("knowledge base not found")
 	// ErrDocNotProcessable means the document is not in a state that can be (re)started.
 	ErrDocNotProcessable = errors.New("This document is already being processed")
+	// ErrDocNotPausable means the document is not queued or being processed.
+	ErrDocNotPausable = errors.New("Only a queued or processing document can be paused")
+	// ErrDocNotReady is returned for an action that needs a ready document.
+	ErrDocNotReady = errors.New("Only a ready document can be summarized again")
+	// ErrSummariesOff: summaries are turned off for the server or the user.
+	ErrSummariesOff = errors.New("Summaries are turned off in Settings")
 )
 
 func NewDocumentService(
@@ -186,23 +197,22 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 		doc.Status = models.DocStatusAwaitingKey
 	}
 
-	replaced, err := s.docRepo.CreateChecked(ctx, doc, limits)
-	if err != nil {
+	if err := s.docRepo.CreateChecked(ctx, doc, limits); err != nil {
 		if derr := s.files.Delete(ctx, filePath); derr != nil {
 			log.Printf("Failed to remove file after a rejected upload: %v", derr)
 		}
 		var dup *repository.DuplicateError
 		if errors.As(err, &dup) {
+			// A failed or paused copy of the same file is resumed.
+			if resumable(dup.Existing.Status) && doc.Status == models.DocStatusPending {
+				return s.resume(ctx, dup.Existing)
+			}
 			return nil, &DuplicateDocumentError{Existing: dup.Existing}
 		}
 		if lerr := s.limitError(err); lerr != err {
 			return nil, lerr
 		}
 		return nil, fmt.Errorf("failed to save document record: %w", err)
-	}
-	if replaced != nil {
-		// A failed copy of the same file made way for this upload.
-		s.removeReplaced(ctx, replaced)
 	}
 
 	if doc.Status == models.DocStatusPending {
@@ -242,16 +252,6 @@ func (s *DocumentService) limitError(err error) error {
 	return err
 }
 
-// removeReplaced deletes what a replaced failed document left behind: its
-// chunks, vectors and file. Its row is already soft-deleted. Failures are
-// logged, not fatal.
-func (s *DocumentService) removeReplaced(ctx context.Context, old *models.Document) {
-	_ = s.purgeDocumentData(ctx, old) // failures are logged
-	if err := s.files.Delete(ctx, old.FilePath); err != nil {
-		trace.Logf(ctx, "Failed to delete file of replaced document %s: %v", old.ID, err)
-	}
-}
-
 // Process starts (or restarts) a document that is waiting for a key or failed.
 func (s *DocumentService) Process(ctx context.Context, userID, docID string) (*models.Document, error) {
 	doc, err := s.ownedDoc(ctx, userID, docID)
@@ -265,19 +265,115 @@ func (s *DocumentService) Process(ctx context.Context, userID, docID string) (*m
 	if err := readiness.Require(CapEmbedding); err != nil {
 		return nil, err
 	}
-	ok, err := s.docRepo.SetStatusIf(ctx, doc.ID,
-		[]models.DocumentStatus{models.DocStatusAwaitingKey, models.DocStatusFailed}, models.DocStatusPending)
+	return s.resume(ctx, doc)
+}
+
+// resumableStatuses are the statuses "try again" applies to.
+var resumableStatuses = []models.DocumentStatus{models.DocStatusAwaitingKey, models.DocStatusFailed, models.DocStatusPaused}
+
+func resumable(st models.DocumentStatus) bool {
+	for _, r := range resumableStatuses {
+		if st == r {
+			return true
+		}
+	}
+	return false
+}
+
+// resume queues a resumable document to continue after its last finished stage.
+func (s *DocumentService) resume(ctx context.Context, doc *models.Document) (*models.Document, error) {
+	ok, err := s.docRepo.ResumeIf(ctx, doc.ID, resumableStatuses, models.DocStatusPending)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, ErrDocNotProcessable
 	}
-	// The queue restarts it from the first stage, which clears whatever an
-	// earlier attempt left behind.
+	out := *doc
+	out.Status = models.DocStatusPending
+	out.ErrorMessage = ""
+	s.wake()
+	return &out, nil
+}
+
+// Pause stops a queued or processing document until it is resumed.
+func (s *DocumentService) Pause(ctx context.Context, userID, docID string) (*models.Document, error) {
+	doc, err := s.ownedDoc(ctx, userID, docID)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := s.docRepo.Pause(ctx, doc.ID, pausedByOwner)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrDocNotPausable
+	}
+	s.stopWorker(doc.ID)
+	doc.Status = models.DocStatusPaused
+	doc.ErrorMessage = pausedByOwner
+	return doc, nil
+}
+
+// pausedByOwner is the reason shown for a document its owner paused.
+const pausedByOwner = "Paused. Resume to continue where it stopped."
+
+// StartOver processes a document again from scratch, discarding its chunks, vectors and summary.
+func (s *DocumentService) StartOver(ctx context.Context, userID, docID string) (*models.Document, error) {
+	doc, err := s.ownedDoc(ctx, userID, docID)
+	if err != nil {
+		return nil, err
+	}
+	readiness, err := s.keys.Readiness(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load settings: %w", err)
+	}
+	if err := readiness.Require(CapEmbedding); err != nil {
+		return nil, err
+	}
+	ok, err := s.docRepo.StartOver(ctx, doc.ID, []models.DocumentStatus{
+		models.DocStatusReady, models.DocStatusFailed, models.DocStatusPaused, models.DocStatusAwaitingKey,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrDocNotProcessable
+	}
 	doc.Status = models.DocStatusPending
-	doc.ErrorMessage = ""
 	doc.Stage = models.StageNone
+	doc.ErrorMessage = ""
+	s.wake()
+	return doc, nil
+}
+
+// Resummarize queues a ready document to have its summary written again.
+func (s *DocumentService) Resummarize(ctx context.Context, userID, docID string) (*models.Document, error) {
+	doc, err := s.ownedDoc(ctx, userID, docID)
+	if err != nil {
+		return nil, err
+	}
+	if !s.summariesEnabled() || !s.userWantsSummaries(ctx, userID) {
+		return nil, ErrSummariesOff
+	}
+	readiness, err := s.keys.Readiness(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load settings: %w", err)
+	}
+	if err := readiness.Require(CapEmbedding, CapModel); err != nil {
+		return nil, err
+	}
+	ok, err := s.docRepo.RedoSummary(ctx, doc.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrDocNotReady
+	}
+	doc.Status = models.DocStatusPending
+	doc.Stage = models.StageEmbedded
+	doc.Summary = ""
+	doc.ErrorMessage = ""
 	s.wake()
 	return doc, nil
 }
@@ -337,7 +433,8 @@ func (s *DocumentService) copyFromReadyCopy(ctx context.Context, doc *models.Doc
 	if doc.ContentHash == "" || s.qdrant == nil || s.embedding == nil {
 		return nil, false
 	}
-	src, err := s.docRepo.FindReadyCopy(ctx, doc.UserID, doc.ContentHash, doc.ID)
+	model := s.embeddingModelLabel()
+	src, err := s.docRepo.FindReadyCopy(ctx, doc.UserID, doc.ContentHash, doc.ID, model)
 	if err != nil {
 		if !errors.Is(err, repository.ErrNotFound) {
 			trace.Logf(ctx, "Looking for a ready copy of %s failed: %v", doc.ID, err)
@@ -390,9 +487,24 @@ func (s *DocumentService) copyFromReadyCopy(ctx context.Context, doc *models.Doc
 			return nil, false
 		}
 	}
+	if err := s.docRepo.SetEmbeddingModel(ctx, doc.ID, doc.LeaseToken, model); err != nil {
+		trace.Logf(ctx, "Recording the embedding model of %s failed: %v", doc.ID, err)
+		s.purgeCopy(ctx, doc)
+		return nil, false
+	}
+	doc.EmbeddingModel = model
 	trace.Logf(ctx, "Copied %d chunks and vectors into %s from %s (same file, knowledge base %s)",
 		len(chunks), doc.ID, src.ID, src.KnowledgeBaseID)
 	return chunks, true
+}
+
+// embeddingModelLabel names the embedding model and size vectors are made
+// with now, as stored in documents.embedding_model.
+func (s *DocumentService) embeddingModelLabel() string {
+	if s.embedding == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s@%d", s.embedding.Label(), s.embedding.Dimension())
 }
 
 // purgeCopy removes a half-finished copy before normal processing takes over.
@@ -849,11 +961,57 @@ func (s *DocumentService) Get(ctx context.Context, userID, id string) (*models.D
 	return s.ownedDoc(ctx, userID, id)
 }
 
-func (s *DocumentService) GetChunks(ctx context.Context, userID, docID string) ([]*models.Chunk, error) {
+// MaxChunkPage caps the chunks one ChunkPage call returns.
+const MaxChunkPage = 200
+
+// ChunkPage returns a page of a document's chunks and the total; contains filters by text.
+func (s *DocumentService) ChunkPage(ctx context.Context, userID, docID, contains string, offset, limit int) ([]*models.Chunk, int, error) {
 	if _, err := s.ownedDoc(ctx, userID, docID); err != nil {
+		return nil, 0, err
+	}
+	if limit <= 0 || limit > MaxChunkPage {
+		limit = MaxChunkPage
+	}
+	return s.chunkRepo.ListPage(ctx, docID, strings.TrimSpace(contains), max(offset, 0), limit)
+}
+
+// DocumentOverview is a document's summary, processing trace and chunk progress.
+type DocumentOverview struct {
+	Document *models.Document          `json:"document"`
+	Summary  string                    `json:"summary"`
+	Sections []*models.DocumentSection `json:"sections"`
+	// Trace lists each stage run in order, retries included.
+	Trace    []models.IngestStep      `json:"trace"`
+	Progress repository.ChunkProgress `json:"progress"`
+}
+
+// Overview returns the summary, processing trace and chunk progress of one of
+// the user's documents.
+func (s *DocumentService) Overview(ctx context.Context, userID, docID string) (*DocumentOverview, error) {
+	doc, err := s.ownedDoc(ctx, userID, docID)
+	if err != nil {
 		return nil, err
 	}
-	return s.chunkRepo.ListByDocumentID(ctx, docID)
+	out := &DocumentOverview{Document: doc, Summary: doc.Summary, Sections: []*models.DocumentSection{}, Trace: []models.IngestStep{}}
+	if len(doc.IngestTrace) > 0 {
+		if err := json.Unmarshal(doc.IngestTrace, &out.Trace); err != nil {
+			log.Printf("Document %s: unreadable processing trace: %v", doc.ID, err)
+		}
+		if out.Trace == nil {
+			out.Trace = []models.IngestStep{}
+		}
+	}
+	if s.summaries != nil {
+		if sections, err := s.summaries.ListSections(ctx, doc.ID); err != nil {
+			log.Printf("Document %s: could not load section summaries: %v", doc.ID, err)
+		} else if sections != nil {
+			out.Sections = sections
+		}
+	}
+	if out.Progress, err = s.chunkRepo.CountProgress(ctx, doc.ID); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // purgeDocumentData removes everything derived from a document: vectors, graph
@@ -918,6 +1076,8 @@ func (s *DocumentService) removeDocument(ctx context.Context, doc *models.Docume
 			return err
 		}
 	}
+	// Stop this process's worker on it now.
+	s.stopWorker(doc.ID)
 	_ = s.purgeDocumentData(ctx, doc) // failures are logged
 	if doc.FilePath != "" {
 		if err := s.files.Delete(ctx, doc.FilePath); err != nil {
@@ -1068,65 +1228,188 @@ func questionsFromMetadata(metadata string) []string {
 	return questions
 }
 
-// enrichChunksWithQuestions generates likely user questions for each chunk and
-// stores them in the chunk metadata. These questions are embedded and used to
-// enrich rerank passages, narrowing the gap between query wording and content.
-// enrichChunksWithQuestions asks the LLM, ten chunks at a time, for 1-3
-// questions each chunk answers, and adds them to the chunk's metadata. Chunks
-// that already have questions (an interrupted earlier run) are skipped, and
-// save stores each batch at once, so a retry resumes where it stopped. A
-// failed LLM call only skips its batch; a failed save is returned.
+// questionBatchSize is how many chunks one question-generation call covers.
+const questionBatchSize = 10
+
+// defaultQuestionConcurrency is how many question-generation calls run at
+// once when knowledge_base.question_concurrency is not set.
+const defaultQuestionConcurrency = 8
+
+// questionRetryWait is the first wait before retrying a refused call; it doubles after.
+var questionRetryWait = 2 * time.Second
+
+// enrichChunksWithQuestions asks the model for 1-3 questions per chunk (ten chunks per call,
+// several calls at once) and saves them per batch. It skips answered chunks and fails if any stay unanswered.
 func (s *DocumentService) enrichChunksWithQuestions(ctx context.Context, doc *models.Document, chunks []*models.Chunk, save func([]*models.Chunk) error) error {
 	model := s.modelFor(ctx)
 	if model == nil {
 		return nil
 	}
+	todo := chunksWithoutQuestions(chunks)
+	if len(todo) < len(chunks) {
+		trace.Logf(ctx, "Questions already exist for %d of %d chunks of %s", len(chunks)-len(todo), len(chunks), doc.FileName)
+		noteStep(ctx, "already_done", len(chunks)-len(todo))
+	}
+	concurrency := s.config.KnowledgeBase.QuestionConcurrency
+	if concurrency <= 0 {
+		concurrency = defaultQuestionConcurrency
+	}
+	noteStep(ctx, "chunks", len(todo))
+	noteStep(ctx, "concurrency", concurrency)
+	noteStep(ctx, "provider", string(model.Provider()))
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error // a failed save: stops the stage
+		missing  int   // chunks of batches whose model call failed
+		callErr  error // the last such failure
+	)
+	sem := make(chan struct{}, concurrency)
+	for start := 0; start < len(todo); start += questionBatchSize {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		batch := todo[start:min(start+questionBatchSize, len(todo))]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			failed, err := s.questionBatch(ctx, model, doc, batch, save)
+			mu.Lock()
+			defer mu.Unlock()
+			if failed != nil {
+				missing += len(batch)
+				callErr = failed
+			}
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				cancel()
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if missing > 0 {
+		err := fmt.Errorf("questions are missing for %d of %d chunks after model errors (last: %v); a retry asks only for those",
+			missing, len(todo), callErr)
+		if isQuotaError(callErr) {
+			return permanent(fmt.Errorf("the model provider says your quota is used up: %w", err))
+		}
+		return err
+	}
+	return nil
+}
+
+// chunksWithoutQuestions returns the chunks not yet answered (an empty list counts as answered).
+func chunksWithoutQuestions(chunks []*models.Chunk) []*models.Chunk {
 	var todo []*models.Chunk
 	for _, c := range chunks {
-		if len(questionsFromMetadata(c.Metadata)) == 0 {
+		var parsed map[string]json.RawMessage
+		if json.Unmarshal([]byte(c.Metadata), &parsed) != nil || parsed["questions"] == nil {
 			todo = append(todo, c)
 		}
 	}
-	if len(todo) < len(chunks) {
-		trace.Logf(ctx, "Questions already exist for %d of %d chunks of %s", len(chunks)-len(todo), len(chunks), doc.FileName)
+	return todo
+}
+
+// questionBatch generates and saves one batch's questions; failed is the model error, err a save error.
+func (s *DocumentService) questionBatch(ctx context.Context, model llm.Client, doc *models.Document, batch []*models.Chunk, save func([]*models.Chunk) error) (failed, err error) {
+	var prompt strings.Builder
+	prompt.WriteString("For each chunk below, generate 1-3 short questions a user might ask that the chunk answers.\n")
+	prompt.WriteString("Return ONLY a JSON object with this exact shape: {\"chunks\":[{\"index\":0,\"questions\":[\"...\"]}]}.\n\n")
+	for i, c := range batch {
+		fmt.Fprintf(&prompt, "[%d] %s\n\n", i, truncate(c.Content, 400))
 	}
 
-	const batchSize = 10
-	for start := 0; start < len(todo); start += batchSize {
-		if err := ctx.Err(); err != nil {
-			return err
+	resp, err := chatWithRetry(ctx, model, []llm.Message{
+		{Role: "user", Content: prompt.String()},
+	}, llm.Options{Temperature: 0.2, MaxTokens: 1024})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil // stopped: the stage returns ctx's error
 		}
-		end := min(start+batchSize, len(todo))
-		batch := todo[start:end]
+		trace.Logf(ctx, "Question generation failed for %s: %v", doc.FileName, err)
+		addStepCount(ctx, "failed_batches", 1)
+		return err, nil
+	}
 
-		var prompt strings.Builder
-		prompt.WriteString("For each chunk below, generate 1-3 short questions a user might ask that the chunk answers.\n")
-		prompt.WriteString("Return ONLY a JSON object with this exact shape: {\"chunks\":[{\"index\":0,\"questions\":[\"...\"]}]}.\n\n")
-		for i, c := range batch {
-			fmt.Fprintf(&prompt, "[%d] %s\n\n", i, truncate(c.Content, 400))
+	questionMap := parseGeneratedQuestions(resp)
+	answered := 0
+	for i, chunk := range batch {
+		questions := questionMap[i]
+		if len(questions) > 0 {
+			answered++
+		} else {
+			questions = []string{}
 		}
+		chunk.Metadata = mergeChunkMetadata(chunk.Metadata, "questions", questions)
+	}
+	if err := save(batch); err != nil {
+		return nil, fmt.Errorf("failed to save generated questions: %w", err)
+	}
+	addStepCount(ctx, "with_questions", answered)
+	if answered < len(batch) {
+		addStepCount(ctx, "without_questions", len(batch)-answered)
+	}
+	return nil, nil
+}
 
-		resp, err := model.Chat(ctx, []llm.Message{
-			{Role: "user", Content: prompt.String()},
-		}, llm.Options{Temperature: 0.2, MaxTokens: 1024})
-		if err != nil {
-			trace.Logf(ctx, "Question generation failed for %s: %v", doc.FileName, err)
-			continue
+// chatWithRetry calls the model, retrying twice on a rate limit or server error.
+func chatWithRetry(ctx context.Context, model llm.Client, messages []llm.Message, opts llm.Options) (string, error) {
+	wait := questionRetryWait
+	for attempt := 0; ; attempt++ {
+		resp, err := model.Chat(ctx, messages, opts)
+		if err == nil || attempt == 2 || !transientModelError(err) {
+			return resp, err
 		}
+		addStepCount(ctx, "retries", 1)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		wait *= 2
+	}
+}
 
-		questionMap := parseGeneratedQuestions(resp)
-		var changed []*models.Chunk
-		for i, chunk := range batch {
-			if questions, ok := questionMap[i]; ok && len(questions) > 0 {
-				chunk.Metadata = mergeChunkMetadata(chunk.Metadata, "questions", questions)
-				changed = append(changed, chunk)
-			}
-		}
-		if err := save(changed); err != nil {
-			return fmt.Errorf("failed to save generated questions: %w", err)
+// transientModelError reports a rate limit, overload or server error (matched on the error text).
+func transientModelError(err error) bool {
+	if isQuotaError(err) {
+		return false // a 429 too, but waiting does not bring quota back
+	}
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{"429", "rate limit", "rate_limit", "too many requests", "overloaded",
+		"500", "502", "503", "504", "529", "temporarily unavailable"} {
+		if strings.Contains(msg, s) {
+			return true
 		}
 	}
-	return nil
+	return false
+}
+
+// isQuotaError reports whether a provider refused because the account's
+// quota or credit is used up (OpenAI sends this as a 429 too).
+func isQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "insufficient_quota") || strings.Contains(msg, "exceeded your current quota") ||
+		strings.Contains(msg, "credit balance is too low")
 }
 
 func parseGeneratedQuestions(response string) map[int][]string {

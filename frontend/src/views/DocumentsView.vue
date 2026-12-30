@@ -473,6 +473,7 @@ function startChat() {
               :embedding-ready="embeddingReady"
               :busy="store.processingIds.includes(doc.id)"
               @process="store.process(doc.id)"
+              @pause="store.pause(doc.id)"
               @open="viewing = doc"
               @delete="confirmDoc = doc"
             />

@@ -89,3 +89,15 @@ def test_file_without_text_is_failed_precondition(stub):
     with pytest.raises(grpc.RpcError) as err:
         collect(stub.ParseDocumentStream(requests(b"   \n\n  ")))
     assert err.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+
+def test_done_reports_how_the_file_was_read(stub):
+    """ParseDone carries the stats the document's processing trace shows."""
+    text = paragraphs(40)
+    _, done = collect(stub.ParseDocumentStream(requests(text, pieces=5)))
+    assert done.parser == "text"
+    assert done.chars == len(text.decode())
+    assert done.processes == 1
+    assert done.pages == 0 and done.ocr_pages == 0
+    for field in ("receive_ms", "extract_ms", "split_ms"):
+        assert getattr(done, field) >= 0

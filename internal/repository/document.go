@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -31,6 +32,18 @@ type DocumentRepository interface {
 	// SetStatusIf atomically moves a document to `to` only if its status is one of `from`.
 	// It reports whether the transition happened.
 	SetStatusIf(ctx context.Context, id string, from []models.DocumentStatus, to models.DocumentStatus) (bool, error)
+	// ResumeIf queues the document again, keeping its stage and progress.
+	ResumeIf(ctx context.Context, id string, from []models.DocumentStatus, to models.DocumentStatus) (bool, error)
+	// StartOver queues the document to be processed from scratch.
+	StartOver(ctx context.Context, id string, from []models.DocumentStatus) (bool, error)
+	// RedoSummary queues a ready document to be summarized again.
+	RedoSummary(ctx context.Context, id string) (bool, error)
+	// Pause pauses a pending or processing document with a reason.
+	Pause(ctx context.Context, id, reason string) (bool, error)
+	// PauseIngest is the worker holding the lease pausing the document.
+	PauseIngest(ctx context.Context, id, token, reason string) error
+	// SetEmbeddingModel records the model the document's vectors are made with.
+	SetEmbeddingModel(ctx context.Context, id, token, model string) error
 
 	// Ingest queue. Writes that take a lease token succeed only while that
 	// claim is current; otherwise they return ErrLeaseLost.
@@ -43,9 +56,12 @@ type DocumentRepository interface {
 	// was deleted, restarted or taken over).
 	RenewLease(ctx context.Context, id, token string, leaseFor time.Duration) (bool, error)
 	SetStage(ctx context.Context, id, token string, stage models.IngestStage) error
-	// CompleteIngest marks the document ready with its chunk count and adds
-	// it to its knowledge base's document count.
-	CompleteIngest(ctx context.Context, id, token string, chunkCount int) error
+	// AppendIngestStep adds a step to the processing trace of a document the
+	// caller still leases.
+	AppendIngestStep(ctx context.Context, id, token string, step models.IngestStep) error
+	// CompleteIngest marks the document ready, adds it to its knowledge base's count
+	// and sets notice as its message ("" = none).
+	CompleteIngest(ctx context.Context, id, token string, chunkCount int, notice string) error
 	// RetryIngest returns the document to pending, due again after `after`.
 	RetryIngest(ctx context.Context, id, token string, after time.Duration, errMsg string) error
 	FailIngest(ctx context.Context, id, token, errMsg string) error
@@ -64,10 +80,10 @@ type DocumentRepository interface {
 	// is soft-deleted and returned as replaced, so the caller can clean up its
 	// chunks, vectors and file. Errors: *DuplicateError, ErrKBDocLimit,
 	// ErrUserStorageLimit.
-	CreateChecked(ctx context.Context, doc *models.Document, limits UploadLimits) (replaced *models.Document, err error)
+	CreateChecked(ctx context.Context, doc *models.Document, limits UploadLimits) error
 	// FindReadyCopy returns the user's most recent ready document with this
 	// content hash, other than excludeID, or ErrNotFound.
-	FindReadyCopy(ctx context.Context, userID, contentHash, excludeID string) (*models.Document, error)
+	FindReadyCopy(ctx context.Context, userID, contentHash, excludeID, embeddingModel string) (*models.Document, error)
 }
 
 // UploadLimits caps what a user may upload. Zero means no limit.
@@ -145,42 +161,36 @@ func checkUploadLimits(ctx context.Context, q sqlx.QueryerContext, userID, kbID 
 	return nil
 }
 
-func (r *documentRepository) CreateChecked(ctx context.Context, doc *models.Document, limits UploadLimits) (*models.Document, error) {
+func (r *documentRepository) CreateChecked(ctx context.Context, doc *models.Document, limits UploadLimits) error {
 	now := time.Now()
 	doc.CreatedAt = now
 	doc.UpdatedAt = now
 
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, DocLockUserUploads, doc.UserID); err != nil {
-		return nil, err
+		return err
 	}
 
-	// Replace a failed copy before counting, so it does not use up the limit.
-	var replaced *models.Document
+	// Any copy of the same file in the knowledge base is a duplicate.
 	if doc.ContentHash != "" {
 		var existing models.Document
 		err := tx.GetContext(ctx, &existing, DocSelectByKBAndHash, doc.KnowledgeBaseID, doc.ContentHash)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 		case err != nil:
-			return nil, err
-		case existing.Status == models.DocStatusFailed:
-			if _, err := tx.ExecContext(ctx, DocSoftDelete, now, existing.ID); err != nil {
-				return nil, err
-			}
-			replaced = &existing
+			return err
 		default:
-			return nil, &DuplicateError{Existing: &existing}
+			return &DuplicateError{Existing: &existing}
 		}
 	}
 
 	if err := checkUploadLimits(ctx, tx, doc.UserID, doc.KnowledgeBaseID, doc.FileSize, limits); err != nil {
-		return nil, err
+		return err
 	}
 
 	if err := insertDoc(ctx, tx, doc); err != nil {
@@ -189,23 +199,20 @@ func (r *documentRepository) CreateChecked(ctx context.Context, doc *models.Docu
 			// Only reachable if a row was written without taking the lock.
 			var existing models.Document
 			if gerr := r.db.GetContext(ctx, &existing, DocSelectByKBAndHash, doc.KnowledgeBaseID, doc.ContentHash); gerr == nil {
-				return nil, &DuplicateError{Existing: &existing}
+				return &DuplicateError{Existing: &existing}
 			}
 		}
-		return nil, err
+		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return replaced, nil
+	return tx.Commit()
 }
 
-func (r *documentRepository) FindReadyCopy(ctx context.Context, userID, contentHash, excludeID string) (*models.Document, error) {
-	if contentHash == "" {
+func (r *documentRepository) FindReadyCopy(ctx context.Context, userID, contentHash, excludeID, embeddingModel string) (*models.Document, error) {
+	if contentHash == "" || embeddingModel == "" {
 		return nil, ErrNotFound
 	}
 	var doc models.Document
-	err := r.db.GetContext(ctx, &doc, DocSelectReadyCopy, userID, contentHash, excludeID)
+	err := r.db.GetContext(ctx, &doc, DocSelectReadyCopy, userID, contentHash, excludeID, embeddingModel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -278,6 +285,56 @@ func (r *documentRepository) ListByUserAndStatus(ctx context.Context, userID, kb
 	return docs, err
 }
 
+func (r *documentRepository) RedoSummary(ctx context.Context, id string) (bool, error) {
+	var n int
+	if err := r.db.GetContext(ctx, &n, DocRedoSummary, id, time.Now()); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func (r *documentRepository) StartOver(ctx context.Context, id string, from []models.DocumentStatus) (bool, error) {
+	froms := make([]string, len(from))
+	for i, f := range from {
+		froms[i] = string(f)
+	}
+	var n int
+	if err := r.db.GetContext(ctx, &n, DocStartOver, id, time.Now(), pq.Array(froms)); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func (r *documentRepository) Pause(ctx context.Context, id, reason string) (bool, error) {
+	res, err := r.db.ExecContext(ctx, DocPause, id, reason)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (r *documentRepository) PauseIngest(ctx context.Context, id, token, reason string) error {
+	return r.execLeased(ctx, DocPauseIngest, id, token, reason)
+}
+
+func (r *documentRepository) SetEmbeddingModel(ctx context.Context, id, token, model string) error {
+	return r.execLeased(ctx, DocSetEmbeddingModel, id, token, model)
+}
+
+func (r *documentRepository) ResumeIf(ctx context.Context, id string, from []models.DocumentStatus, to models.DocumentStatus) (bool, error) {
+	froms := make([]string, len(from))
+	for i, f := range from {
+		froms[i] = string(f)
+	}
+	res, err := r.db.ExecContext(ctx, DocResumeIf, to, time.Now(), id, pq.Array(froms))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 func (r *documentRepository) SetStatusIf(ctx context.Context, id string, from []models.DocumentStatus, to models.DocumentStatus) (bool, error) {
 	froms := make([]string, len(from))
 	for i, f := range from {
@@ -315,9 +372,17 @@ func (r *documentRepository) SetStage(ctx context.Context, id, token string, sta
 	return r.execLeased(ctx, DocSetStage, id, token, stage)
 }
 
-func (r *documentRepository) CompleteIngest(ctx context.Context, id, token string, chunkCount int) error {
+func (r *documentRepository) AppendIngestStep(ctx context.Context, id, token string, step models.IngestStep) error {
+	b, err := json.Marshal(step)
+	if err != nil {
+		return err
+	}
+	return r.execLeased(ctx, DocAppendIngestStep, id, token, string(b), models.MaxIngestSteps)
+}
+
+func (r *documentRepository) CompleteIngest(ctx context.Context, id, token string, chunkCount int, notice string) error {
 	var n int
-	if err := r.db.GetContext(ctx, &n, DocCompleteIngest, id, token, chunkCount); err != nil {
+	if err := r.db.GetContext(ctx, &n, DocCompleteIngest, id, token, chunkCount, notice); err != nil {
 		return err
 	}
 	if n == 0 {

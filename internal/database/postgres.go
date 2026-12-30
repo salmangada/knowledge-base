@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"log"
@@ -29,8 +30,7 @@ func InitDB(cfg *config.DBConfig) (*sqlx.DB, error) {
 	db.SetMaxOpenConns(100)
 	db.SetConnMaxLifetime(10 * time.Minute)
 
-	// Run migrations
-	if err := runMigrations(db); err != nil {
+	if err := Migrate(context.Background(), db, migrations.UpFS); err != nil {
 		return nil, fmt.Errorf("failed to run migrations: %w", err)
 	}
 
@@ -38,12 +38,16 @@ func InitDB(cfg *config.DBConfig) (*sqlx.DB, error) {
 	return db, nil
 }
 
-func runMigrations(db *sqlx.DB) error {
-	entries, err := fs.ReadDir(migrations.UpFS, ".")
-	if err != nil {
-		return fmt.Errorf("failed to read embedded migrations: %w", err)
-	}
+// migrationLockID is the advisory lock held while migrating.
+const migrationLockID = 727_154_001
 
+// Migrate applies, in filename order, the *.up.sql files in src not yet recorded in
+// app_migrations, each in one transaction with its record.
+func Migrate(ctx context.Context, db *sqlx.DB, src fs.FS) error {
+	entries, err := fs.ReadDir(src, ".")
+	if err != nil {
+		return fmt.Errorf("read migrations: %w", err)
+	}
 	var files []string
 	for _, entry := range entries {
 		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".up.sql") {
@@ -52,16 +56,61 @@ func runMigrations(db *sqlx.DB) error {
 	}
 	sort.Strings(files)
 
-	for _, file := range files {
-		content, err := migrations.UpFS.ReadFile(file)
-		if err != nil {
-			return fmt.Errorf("failed to read migration %s: %w", file, err)
-		}
-		if _, err := db.Exec(string(content)); err != nil {
-			return fmt.Errorf("failed to apply migration %s: %w", file, err)
-		}
-		log.Printf("Applied migration %s", file)
+	// One connection: the advisory lock belongs to its session.
+	conn, err := db.Connx(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, migrationLockID); err != nil {
+		return fmt.Errorf("lock migrations: %w", err)
+	}
+	defer conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationLockID) //nolint:errcheck
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS app_migrations (
+		version    TEXT PRIMARY KEY,
+		applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`); err != nil {
+		return fmt.Errorf("create app_migrations: %w", err)
+	}
+	var applied []string
+	if err := sqlx.SelectContext(ctx, conn, &applied, `SELECT version FROM app_migrations`); err != nil {
+		return fmt.Errorf("read app_migrations: %w", err)
+	}
+	done := make(map[string]bool, len(applied))
+	for _, v := range applied {
+		done[v] = true
 	}
 
+	ran := 0
+	for _, file := range files {
+		if done[file] {
+			continue
+		}
+		content, err := fs.ReadFile(src, file)
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", file, err)
+		}
+		tx, err := conn.BeginTxx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, string(content)); err != nil {
+			tx.Rollback() //nolint:errcheck
+			return fmt.Errorf("apply migration %s: %w", file, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO app_migrations (version) VALUES ($1)`, file); err != nil {
+			tx.Rollback() //nolint:errcheck
+			return fmt.Errorf("record migration %s: %w", file, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %s: %w", file, err)
+		}
+		log.Printf("Applied migration %s", file)
+		ran++
+	}
+	if ran == 0 {
+		log.Printf("Database schema up to date (%d migrations)", len(files))
+	}
 	return nil
 }

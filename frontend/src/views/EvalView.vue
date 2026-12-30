@@ -44,6 +44,15 @@ const expanded = ref<Set<number>>(new Set())
 const isActive = (j: EvalJob) => j.status === 'pending' || j.status === 'processing'
 const selectedJob = computed(() => jobs.value.find((j) => j.id === selectedJobId.value) || null)
 const report = computed(() => (selectedJob.value?.status === 'completed' ? selectedJob.value.report || null : null))
+// The most common reason questions were skipped, e.g. "embedding failed: …".
+const skipReason = computed(() => {
+  const counts = new Map<string, number>()
+  for (const r of report.value?.results ?? []) if (r.error) counts.set(r.error, (counts.get(r.error) ?? 0) + 1)
+  let best = ''
+  let most = 0
+  for (const [err, n] of counts) if (n > most) [best, most] = [err, n]
+  return best
+})
 const showForm = computed(() => composing.value || (loaded.value && jobs.value.length === 0))
 
 const kbNames = computed(() => new Map(docStore.knowledgeBases.map((kb) => [kb.id, kb.name])))
@@ -587,6 +596,9 @@ function elapsed(job: EvalJob) {
               <p class="text-xs text-gray-500">
                 {{ report.retrieval.evaluated }} evaluated<template v-if="report.skipped"> · {{ report.skipped }} skipped</template>
               </p>
+            </div>
+            <div v-if="report.skipped && skipReason" class="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              {{ report.skipped }} question{{ report.skipped === 1 ? ' was' : 's were' }} skipped and left out of the metrics. Most common reason: {{ skipReason }}
             </div>
             <div class="grid grid-cols-2 gap-3 md:grid-cols-3">
               <div

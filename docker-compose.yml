@@ -37,7 +37,7 @@ services:
       - DOCREADER_ADDR=docreader:50051
       - DOCREADER_TIMEOUT_MINUTES=${DOCREADER_TIMEOUT_MINUTES:-30}
       - INGEST_WORKERS=${INGEST_WORKERS:-2}
-      - INGEST_MAX_PER_USER=${INGEST_MAX_PER_USER:-1}
+      - INGEST_MAX_PER_USER=${INGEST_MAX_PER_USER:-2}
       - RERANKER_URL=http://reranker:8001/rerank
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
       - CHAT_MODEL=${CHAT_MODEL:-gpt-4o-mini}

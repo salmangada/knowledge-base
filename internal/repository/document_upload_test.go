@@ -23,11 +23,11 @@ func TestCreateChecked_RejectsDuplicateInSameKB(t *testing.T) {
 	ctx := context.Background()
 
 	first := hashedDoc("u1", "kb1", "h1", 10)
-	if _, err := repo.CreateChecked(ctx, first, UploadLimits{}); err != nil {
+	if err := repo.CreateChecked(ctx, first, UploadLimits{}); err != nil {
 		t.Fatal(err)
 	}
 
-	_, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "h1", 10), UploadLimits{})
+	err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "h1", 10), UploadLimits{})
 	var dup *DuplicateError
 	if !errors.As(err, &dup) {
 		t.Fatalf("err = %v, want *DuplicateError", err)
@@ -37,18 +37,20 @@ func TestCreateChecked_RejectsDuplicateInSameKB(t *testing.T) {
 	}
 
 	// The same file in another knowledge base is allowed.
-	if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb2", "h1", 10), UploadLimits{}); err != nil {
+	if err := repo.CreateChecked(ctx, hashedDoc("u1", "kb2", "h1", 10), UploadLimits{}); err != nil {
 		t.Errorf("same file in another KB: %v", err)
 	}
 	// Documents without a hash (uploaded before this feature) never collide.
 	for i := 0; i < 2; i++ {
-		if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "", 10), UploadLimits{}); err != nil {
+		if err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "", 10), UploadLimits{}); err != nil {
 			t.Errorf("unhashed document %d: %v", i, err)
 		}
 	}
 }
 
-func TestCreateChecked_ReplacesFailedCopy(t *testing.T) {
+// A failed copy is a duplicate too: the service resumes it rather than
+// starting a new document, so nothing it finished is paid for again.
+func TestCreateChecked_FailedCopyIsADuplicate(t *testing.T) {
 	db := newMigratedTestDB(t)
 	repo := NewDocumentRepository(db)
 	ctx := context.Background()
@@ -59,15 +61,13 @@ func TestCreateChecked_ReplacesFailedCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replaced, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "h1", 10), UploadLimits{MaxDocsPerKB: 1})
-	if err != nil {
-		t.Fatalf("upload over a failed copy: %v (the failed copy must not count against the limit)", err)
+	err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "h1", 10), UploadLimits{MaxDocsPerKB: 1})
+	var dup *DuplicateError
+	if !errors.As(err, &dup) || dup.Existing.ID != failed.ID || dup.Existing.Status != models.DocStatusFailed {
+		t.Fatalf("upload over a failed copy: %v, want a duplicate naming the failed document", err)
 	}
-	if replaced == nil || replaced.ID != failed.ID {
-		t.Fatalf("replaced = %v, want the failed document", replaced)
-	}
-	if _, err := repo.GetByID(ctx, failed.ID); !errors.Is(err, ErrNotFound) {
-		t.Errorf("failed copy still visible: %v", err)
+	if _, err := repo.GetByID(ctx, failed.ID); err != nil {
+		t.Errorf("the failed copy must stay: %v", err)
 	}
 }
 
@@ -78,22 +78,22 @@ func TestCreateChecked_EnforcesLimits(t *testing.T) {
 
 	limits := UploadLimits{MaxDocsPerKB: 2, MaxBytesPerUser: 100}
 	for i, size := range []int64{40, 40} {
-		if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", uuid.NewString(), size), limits); err != nil {
+		if err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", uuid.NewString(), size), limits); err != nil {
 			t.Fatalf("upload %d: %v", i, err)
 		}
 	}
-	if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", uuid.NewString(), 1), limits); !errors.Is(err, ErrKBDocLimit) {
+	if err := repo.CreateChecked(ctx, hashedDoc("u1", "kb1", uuid.NewString(), 1), limits); !errors.Is(err, ErrKBDocLimit) {
 		t.Errorf("third document in kb1: err = %v, want ErrKBDocLimit", err)
 	}
 	// kb2 has room, but the user has only 20 bytes left.
-	if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb2", uuid.NewString(), 21), limits); !errors.Is(err, ErrUserStorageLimit) {
+	if err := repo.CreateChecked(ctx, hashedDoc("u1", "kb2", uuid.NewString(), 21), limits); !errors.Is(err, ErrUserStorageLimit) {
 		t.Errorf("21 bytes over 80 used: err = %v, want ErrUserStorageLimit", err)
 	}
-	if _, err := repo.CreateChecked(ctx, hashedDoc("u1", "kb2", uuid.NewString(), 20), limits); err != nil {
+	if err := repo.CreateChecked(ctx, hashedDoc("u1", "kb2", uuid.NewString(), 20), limits); err != nil {
 		t.Errorf("exactly filling the limit: %v", err)
 	}
 	// Another user's usage is separate.
-	if _, err := repo.CreateChecked(ctx, hashedDoc("u2", "kb3", uuid.NewString(), 100), limits); err != nil {
+	if err := repo.CreateChecked(ctx, hashedDoc("u2", "kb3", uuid.NewString(), 100), limits); err != nil {
 		t.Errorf("other user: %v", err)
 	}
 	// The quick pre-check agrees.
@@ -115,7 +115,7 @@ func TestCreateChecked_ParallelUploadsOfSameFile(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, errs[i] = repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "same", 10), UploadLimits{MaxDocsPerKB: 100})
+			errs[i] = repo.CreateChecked(ctx, hashedDoc("u1", "kb1", "same", 10), UploadLimits{MaxDocsPerKB: 100})
 		}(i)
 	}
 	wg.Wait()
@@ -152,17 +152,24 @@ func TestFindReadyCopy(t *testing.T) {
 		}
 	}
 
-	got, err := repo.FindReadyCopy(ctx, "u1", "h1", "new-doc")
+	const model = "openai/m@4"
+	if _, err := db.Exec(`UPDATE documents SET embedding_model = $1`, model); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := repo.FindReadyCopy(ctx, "u1", "h1", "new-doc", model)
 	if err != nil || got.ID != ready.ID {
 		t.Fatalf("FindReadyCopy = %v, %v; want the ready document", got, err)
 	}
-	for name, args := range map[string][3]string{
-		"other user":      {"u2", "h1", "new-doc"},
-		"excluded itself": {"u1", "h1", ready.ID},
-		"not ready":       {"u1", "h2", "new-doc"},
-		"no hash":         {"u1", "", "new-doc"},
+	for name, args := range map[string][4]string{
+		"other user":            {"u2", "h1", "new-doc", model},
+		"excluded itself":       {"u1", "h1", ready.ID, model},
+		"not ready":             {"u1", "h2", "new-doc", model},
+		"no hash":               {"u1", "", "new-doc", model},
+		"other embedding model": {"u1", "h1", "new-doc", "openai/other@4"},
+		"unknown model":         {"u1", "h1", "new-doc", ""},
 	} {
-		if _, err := repo.FindReadyCopy(ctx, args[0], args[1], args[2]); !errors.Is(err, ErrNotFound) {
+		if _, err := repo.FindReadyCopy(ctx, args[0], args[1], args[2], args[3]); !errors.Is(err, ErrNotFound) {
 			t.Errorf("%s: err = %v, want ErrNotFound", name, err)
 		}
 	}

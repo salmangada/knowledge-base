@@ -5,6 +5,9 @@ const api = vi.hoisted(() => ({
   listKnowledgeBases: vi.fn(),
   listDocuments: vi.fn(),
   processDocument: vi.fn(),
+  pauseDocument: vi.fn(),
+  startOverDocument: vi.fn(),
+  resummarizeDocument: vi.fn(),
   processPending: vi.fn(),
   listProfiles: vi.fn(),
 }))
@@ -59,9 +62,23 @@ describe('documents store', () => {
   it('process 409 surfaces as a toast and does not throw', async () => {
     const store = setup()
     api.processDocument.mockRejectedValue({ response: { status: 409, data: { error: 'This document is already being processed' } } })
-    await expect(store.process('d1')).resolves.toBeUndefined()
+    await expect(store.process('d1')).resolves.toBeNull()
     expect(useToastStore().toasts.map((t) => t.body)).toContain('This document is already being processed')
     expect(store.processingIds).toEqual([])
+  })
+
+  it('pause and start over put the returned document in the list', async () => {
+    const store = setup([doc('processing')])
+    api.pauseDocument.mockResolvedValue({ data: doc('paused') })
+    expect((await store.pause('d1'))?.status).toBe('paused')
+    expect(store.documents[0].status).toBe('paused')
+    api.startOverDocument.mockResolvedValue({ data: doc('pending') })
+    await store.startOver('d1')
+    expect(store.documents[0].status).toBe('pending')
+    store.documents = [doc('ready')]
+    api.resummarizeDocument.mockResolvedValue({ data: doc('pending') })
+    await store.resummarize('d1')
+    expect(store.documents[0].status).toBe('pending')
   })
 
   it('process 400 surfaces as a toast', async () => {

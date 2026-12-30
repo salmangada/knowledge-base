@@ -89,7 +89,7 @@ func TestLeaseGuardsEveryWorkerWrite(t *testing.T) {
 	if ok, err := repo.RenewLease(ctx, d.ID, got.LeaseToken, testLease); !ok || err != nil {
 		t.Fatalf("RenewLease = %v, %v", ok, err)
 	}
-	if err := repo.CompleteIngest(ctx, d.ID, got.LeaseToken, 7); err != nil {
+	if err := repo.CompleteIngest(ctx, d.ID, got.LeaseToken, 7, ""); err != nil {
 		t.Fatal(err)
 	}
 	ready, _ := repo.GetByID(ctx, d.ID)
@@ -101,7 +101,7 @@ func TestLeaseGuardsEveryWorkerWrite(t *testing.T) {
 		t.Errorf("KB doc_count = %d, %v; want 1", count, err)
 	}
 	// A second completion (a duplicate worker) changes nothing.
-	if err := repo.CompleteIngest(ctx, d.ID, got.LeaseToken, 7); !errors.Is(err, ErrLeaseLost) {
+	if err := repo.CompleteIngest(ctx, d.ID, got.LeaseToken, 7, ""); !errors.Is(err, ErrLeaseLost) {
 		t.Errorf("second complete: %v, want ErrLeaseLost", err)
 	}
 	if err := db.Get(&count, `SELECT doc_count FROM knowledge_bases WHERE id = $1`, kbID); err != nil || count != 1 {

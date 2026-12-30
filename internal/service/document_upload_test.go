@@ -82,34 +82,42 @@ func TestUpload_DuplicateInSameKBIsRejectedAndFileRemoved(t *testing.T) {
 	}
 }
 
-func TestUpload_ReplacesFailedCopy(t *testing.T) {
-	sum := sha256.Sum256([]byte("retry me"))
-	failed := mkDoc("old", "A", "kbA", models.DocStatusFailed)
-	failed.ContentHash = hex.EncodeToString(sum[:])
-	f := newDocFixture(t, true, failed)
-	oldFile := filepath.Join(f.dir, "old.txt")
-	if err := os.WriteFile(oldFile, []byte("retry me"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	f.docs.docs["old"].FilePath = oldFile
+// Uploading a file again that failed or was paused continues that document:
+// nothing it finished (chunks, questions, vectors) is discarded or paid for
+// again, and no second document appears.
+func TestUpload_AgainResumesAFailedOrPausedCopy(t *testing.T) {
+	for _, status := range []models.DocumentStatus{models.DocStatusFailed, models.DocStatusPaused} {
+		t.Run(string(status), func(t *testing.T) {
+			sum := sha256.Sum256([]byte("retry me"))
+			old := mkDoc("old", "A", "kbA", status)
+			old.ContentHash = hex.EncodeToString(sum[:])
+			old.Stage = models.StageEnriched
+			f := newDocFixture(t, true, old)
+			oldFile := filepath.Join(f.dir, "old.txt")
+			if err := os.WriteFile(oldFile, []byte("retry me"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f.docs.docs["old"].FilePath = oldFile
 
-	doc, err := uploadBytes(t, f.svc, "A", "kbA", "retry.txt", "retry me")
-	if err != nil {
-		t.Fatalf("upload over a failed copy: %v", err)
-	}
-	f.waitCalled(t)
+			doc, err := uploadBytes(t, f.svc, "A", "kbA", "retry.txt", "retry me")
+			if err != nil {
+				t.Fatalf("upload over a %s copy: %v", status, err)
+			}
+			f.waitCalled(t)
 
-	if _, err := f.docs.GetByID(context.Background(), "old"); !errors.Is(err, repository.ErrNotFound) {
-		t.Error("failed copy still present")
-	}
-	if len(f.chunks.deletedDocs) != 1 || f.chunks.deletedDocs[0] != "old" {
-		t.Errorf("purged chunks of %v, want the failed copy's", f.chunks.deletedDocs)
-	}
-	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
-		t.Error("failed copy's file was not removed")
-	}
-	if doc.Status != models.DocStatusPending {
-		t.Errorf("new upload status = %s, want pending", doc.Status)
+			if doc.ID != "old" || doc.Status != models.DocStatusPending || doc.Stage != models.StageEnriched {
+				t.Fatalf("got %s (%s, stage %q), want the old document resumed at its stage", doc.ID, doc.Status, doc.Stage)
+			}
+			if len(f.docs.docs) != 1 {
+				t.Errorf("%d documents, want only the old one", len(f.docs.docs))
+			}
+			if len(f.chunks.deletedDocs) != 0 {
+				t.Errorf("purged chunks of %v: nothing finished may be discarded", f.chunks.deletedDocs)
+			}
+			if files := storedFiles(t, f.dir); len(files) != 1 || files[0] != "old.txt" {
+				t.Errorf("stored files = %v, want only the old document's", files)
+			}
+		})
 	}
 }
 

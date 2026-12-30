@@ -53,6 +53,15 @@ message ChunkBatch {
 
 message ParseDone {
   int32 total_chunks = 1;
+  // How the file was read (parser, pages, timings), for the processing trace.
+  string parser = 2;      // e.g. "pymupdf4llm", "MarkItDown", "OCR", "MinerU", "text"
+  int32 pages = 3;        // pages read; 0 for formats without pages
+  int32 ocr_pages = 4;    // pages read with OCR
+  int32 processes = 5;    // processes that read pages in parallel; 1 = in process
+  int64 chars = 6;        // characters of extracted text
+  int64 receive_ms = 7;   // receiving the file
+  int64 extract_ms = 8;   // reading the file into text
+  int64 split_ms = 9;     // cleaning and splitting the text into chunks
 }
 
 message ParseStreamResponse {

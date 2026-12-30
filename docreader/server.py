@@ -1,5 +1,6 @@
 import logging
 import sys
+import time
 from concurrent import futures
 
 import grpc
@@ -14,6 +15,7 @@ from parsers.image_parser import ImageParser
 from parsers.text_parser import TextParser
 from splitter import TextSplitter
 from provenance import ProvenanceIndex
+import parse_stats
 
 logging.basicConfig(
     level=logging.INFO,
@@ -60,12 +62,15 @@ def parse_to_chunks(content: bytes, file_name: str, file_type: str,
         raise ParseFailure(grpc.StatusCode.INVALID_ARGUMENT,
                            f"Unsupported file type: {file_type}")
 
+    started = time.monotonic()
     raw_text = parser.parse(content, file_name)
+    parse_stats.record(extract_ms=_ms_since(started))
     if not raw_text or not raw_text.strip():
         raise ParseFailure(grpc.StatusCode.FAILED_PRECONDITION,
                            "No text content extracted from document")
 
     logger.info(f"Extracted {len(raw_text)} characters from {file_name}")
+    started = time.monotonic()
 
     splitter = TextSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
     # Offsets, pages and sections all refer to the splitter's normalized text,
@@ -85,8 +90,24 @@ def parse_to_chunks(content: bytes, file_name: str, file_type: str,
             )
         )
 
+    parse_stats.record(chars=len(raw_text), split_ms=_ms_since(started))
     logger.info(f"Split into {len(chunks)} chunks")
     return chunks
+
+
+def _ms_since(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
+# Parser names for the trace when the parser doesn't record its own.
+PARSER_NAMES = {
+    "docx": "Word",
+    "xlsx": "Excel",
+    "csv": "CSV",
+    "image": "OCR (image)",
+    "txt": "text",
+    "markdown": "text",
+}
 
 
 def _read_upload(request_iterator):
@@ -117,12 +138,16 @@ def _read_upload(request_iterator):
 
 class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
     def ParseDocumentStream(self, request_iterator, context):
+        record = parse_stats.begin()
         try:
+            started = time.monotonic()
             header, content = _read_upload(request_iterator)
+            record["receive_ms"] = _ms_since(started)
             chunks = parse_to_chunks(
                 content, header.file_name, header.file_type,
                 header.chunk_size, header.chunk_overlap,
             )
+            record.setdefault("parser", PARSER_NAMES.get(header.file_type, header.file_type))
         except ParseFailure as e:
             logger.warning(f"Parse rejected: {e.message}")
             context.abort(e.code, e.message)
@@ -135,7 +160,17 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
                 batch=docreader_pb2.ChunkBatch(chunks=chunks[i:i + BATCH_SIZE])
             )
         yield docreader_pb2.ParseStreamResponse(
-            done=docreader_pb2.ParseDone(total_chunks=len(chunks))
+            done=docreader_pb2.ParseDone(
+                total_chunks=len(chunks),
+                parser=str(record.get("parser", "")),
+                pages=int(record.get("pages", 0)),
+                ocr_pages=int(record.get("ocr_pages", 0)),
+                processes=int(record.get("processes", 1)),
+                chars=int(record.get("chars", 0)),
+                receive_ms=int(record.get("receive_ms", 0)),
+                extract_ms=int(record.get("extract_ms", 0)),
+                split_ms=int(record.get("split_ms", 0)),
+            )
         )
 
 

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"strings"
@@ -160,7 +161,16 @@ func RunEval(
 	outcomes := make([]outcome, len(dataset.Queries))
 	var wg sync.WaitGroup
 
+	// Stop the run on an error every question would hit.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var stopOnce sync.Once
+	var stopErr error
+
 	for idx, q := range dataset.Queries {
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(idx int, q evaldata.EvalQuery) {
@@ -188,6 +198,9 @@ func RunEval(
 			}
 			results, err := searchSvc.HybridSearch(ctx, q.Query, kbIDs, candidateTopK)
 			if err != nil {
+				if failsEveryQuery(err) {
+					stopOnce.Do(func() { stopErr = err; cancel() })
+				}
 				o.result.Error = err.Error()
 				outcomes[idx] = o
 				return
@@ -226,6 +239,9 @@ func RunEval(
 		}(idx, q)
 	}
 	wg.Wait()
+	if stopErr != nil {
+		return nil, fmt.Errorf("Evaluation stopped: %w", stopErr)
+	}
 
 	retrieval := EvalMetrics{}
 	reranked := EvalMetrics{}
@@ -244,6 +260,11 @@ func RunEval(
 			reranked.Evaluated++
 			accumulate(&reranked, o.rerankFirst, o.rerankAt5, o.rerankNDCG, o.rerankAP)
 		}
+	}
+
+	// A report in which no question could be searched measures nothing.
+	if retrieval.Evaluated == 0 && report.Skipped > 0 {
+		return nil, fmt.Errorf("No question could be searched: %s", firstError(report.Results))
 	}
 
 	finalize(&retrieval)
@@ -353,4 +374,18 @@ func normalizeText(s string) string {
 		}
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// failsEveryQuery reports errors that every other question would hit too.
+func failsEveryQuery(err error) bool {
+	return errors.Is(err, ErrEmbeddingQuota) || errors.Is(err, ErrEmbeddingKeyRejected) || errors.Is(err, ErrNoEmbeddingKey)
+}
+
+func firstError(results []EvalQueryResult) string {
+	for _, r := range results {
+		if r.Error != "" {
+			return r.Error
+		}
+	}
+	return "unknown error"
 }

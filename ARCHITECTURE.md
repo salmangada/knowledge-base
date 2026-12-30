@@ -86,12 +86,12 @@ processes queued documents in the background.
 4. Duplicates: the same content in the same knowledge base is rejected with
    `409 {"code":"duplicate_document","document":{...}}`. A unique index on
    `(knowledge_base_id, content_hash)` makes this hold even for parallel
-   uploads, and a per-user advisory lock keeps the limit checks exact. A
-   failed earlier copy of the file is replaced instead of blocking the upload.
+   uploads, and a per-user advisory lock keeps the limit checks exact.
+   Uploading a failed or paused file again resumes that copy.
 
 The same file in *another* of the user's knowledge bases is allowed: its
-chunks and vectors are copied from the ready copy, with no parsing, LLM or
-embedding calls. The copy gets new chunk IDs and is independent: deleting
+chunks and vectors are copied from a ready copy with the same embedding
+model, with no parsing, LLM or embedding calls. The copy gets new chunk IDs and is independent: deleting
 either document leaves the other intact. Because it reuses the stored chunks,
 a copy keeps the chunking of the document it came from; after a splitter
 change, delete the old copies to get the new chunking.
@@ -108,23 +108,23 @@ The `documents` table is the queue; there is no separate broker.
           │  worker 1…N │──────────────────────────────────────────────┐
           └─────────────┘                                              │
    stage ''  ──▶ parse (stream to DocReader, save chunks as they come) │
-   'parsed'  ──▶ enrich (LLM questions, saved per batch of 10)         │
-   'enriched'──▶ embed (200 chunks a page; chunks.embedded marks done) │
+   'parsed'  ──▶ enrich (LLM questions, 8 batches of 10 at once)       │
+   'enriched'──▶ embed (1000 chunks a page; chunks.embedded marks done)│
    'embedded'──▶ summarize (section + document summaries; optional)     │
    'summarized'─▶ finalize (graph entities, resume profile) ──▶ ready  │
 ```
 
 - **Leases.** A claim sets `locked_until` and a fresh `lease_token`. Every
   write a worker makes checks the token, so a worker that lost the document
-  (deleted, restarted by the user, or taken over after its lease ran out)
-  cannot overwrite the newer state.
+  (deleted, paused, started over, or taken over) cannot overwrite the newer
+  state; a worker that cannot renew for ¾ of the lease stops itself.
 - **Stages.** Each finished stage is saved in `documents.stage`; a retry
   resumes after the last one. Within embedding, `chunks.embedded` marks each
   page whose vectors are stored, so only missing vectors are computed again.
-- **Retries.** Transient errors (DocReader unavailable, provider 5xx, a
-  stream that ends early) are retried with backoff (30 s, 60 s) up to 3
-  attempts. Permanent ones fail at once: unsupported or empty file, rejected
-  embedding key, missing file.
+- **Retries.** 429 and 5xx are retried inside the call first; errors that
+  still fail a stage are retried by the queue (30 s, 60 s, up to 3 attempts),
+  each resuming where the last stopped. Permanent ones fail at once:
+  unsupported or empty file, rejected key, used-up quota, missing file.
 - **Shutdown and crashes.** On shutdown, workers hand their document back
   (`pending`, attempt not counted). If the process dies, the lease expires and
   another worker takes the document over; a document that keeps crashing
@@ -133,8 +133,23 @@ The `documents` table is the queue; there is no separate broker.
   are processed at once, so one large upload cannot hold every worker.
 
 Document status lifecycle: `pending → processing → ready | failed`, with
-`awaiting_key` for documents uploaded before an embedding key was saved. A
-pending document with an error message is waiting for a retry.
+`awaiting_key` (no embedding key yet) and `paused`. A message on a pending
+document means it waits for a retry; on a ready one, that the summary failed.
+
+### Pause, resume and start over
+
+Every way to try again resumes; only Start over discards work.
+
+| Action | API | Effect |
+|---|---|---|
+| Pause | `POST /documents/:id/pause` | stops the worker; stays paused across restarts |
+| Resume / Retry | `POST /documents/:id/process` | continues from the saved stage |
+| Summarize again | `POST /documents/:id/resummarize` | redoes only the summary |
+| Start over | `POST /documents/:id/start-over` | discards everything and parses again |
+
+Above `question_confirm_chunks` a document pauses before questions with a
+cost estimate; Resume approves. A changed embedding model re-embeds the
+document instead of mixing vectors.
 
 ### Where a stopped document resumes
 
@@ -145,7 +160,7 @@ never changed, so any stage can be redone from it.
 | Stopped during | Saved so far | Resumes with |
 |---|---|---|
 | parse | nothing usable: a parse is only complete once DocReader's `total_chunks` is confirmed | the whole parse again, from byte 0 of the stored file; the chunks of the broken attempt are deleted first |
-| enrich (questions) | questions of each finished batch of 10 chunks | the chunks that have no questions yet |
+| enrich (questions) | questions of every answered chunk | the chunks that have no questions yet |
 | embed | `chunks.embedded = true` for each stored page of 200 | the chunks with `embedded = false` |
 | summarize | each finished section summary (`document_sections`) | the sections without a summary, then the document summary |
 | finalize | — | finalize again; graph entities and the resume profile are deleted first, so nothing is duplicated |
@@ -198,6 +213,13 @@ total is added to `documents.llm_calls` (migration 000012), failed attempts
 included. Processing a document again from the start resets the count. The
 document list shows it ("12 model calls"), and the log prints it per
 attempt.
+
+### Processing trace
+
+`documents.ingest_trace` records each stage run (status, duration, model
+calls, facts such as DocReader's parse stats). `GET /documents/:id/overview`
+returns it with the summary and live chunk counts; chunks are paged with
+`GET /documents/:id/chunks?offset&limit&q`.
 
 Stored in `documents.summary` and `document_sections` (migration 000011);
 deleted with the document's other derived data.
@@ -273,6 +295,9 @@ used; less, or an error, moves on to the next. OCR comes last because it is
 the slowest: it renders every page as an image. If nothing reaches 100
 characters, the longest partial result is used, and an empty one fails the
 document as "no text".
+
+PDF page workers: PDFs of 16+ pages are read by `PDF_PAGE_WORKERS`
+processes in parallel (default min(4, CPUs)).
 
 PDF page markers: `pymupdf4llm` and the OCR step work per page and insert
 `<!-- PAGE n -->` markers, which the server uses to derive page provenance.
@@ -355,7 +380,9 @@ How DocReader fills it (`server.py`, with `ProvenanceIndex` from `provenance.py`
 ### Index-time generated questions (HyDE)
 
 `document.go` → `enrichChunksWithQuestions` asks the LLM, in batches of 10
-chunks, to generate 1–3 questions each chunk answers. Those questions are:
+chunks, to generate 1–3 questions each chunk answers (`question_concurrency`
+batches at once). The stage completes only when every chunk is answered; a
+retry asks only for the missing ones. Those questions are:
 
 1. included in the embedding input (so the vector matches query wording), and
 2. included in the rerank passage (so the reranker has more signal).
@@ -423,7 +450,7 @@ embedding input is enriched.
 
 ### Batching
 
-`BatchEmbedWithPool` splits chunks into batches (`BATCH_EMBED_SIZE`, default 5)
+`BatchEmbedWithPool` splits chunks into batches (`BATCH_EMBED_SIZE`, default 100)
 and submits them to a goroutine pool (`CONCURRENCY_POOL_SIZE`, default 5).
 Vectors are then upserted into Qdrant in groups of 40.
 
@@ -446,6 +473,8 @@ Vectors are then upserted into Qdrant in groups of 40.
 
 Full-text: migration `000002` adds `search_vector tsvector`, a GIN index, and a
 trigger that keeps it updated from `content`.
+
+Migrations run at startup, each once (recorded in `app_migrations`).
 
 ### Qdrant (vectors)
 
@@ -1097,13 +1126,16 @@ Reading the results (the run above is one local DocReader process):
 | `answer_temperature` | sampling temperature of the answer | 0.2 |
 | `context_budget_chars` | max characters of lookup context (0 = no cap) | 20000 |
 | `summarize_documents` | write section and document summaries at ingest (≤ 25 model calls per document); users can also turn it off for themselves | true |
-| `BATCH_EMBED_SIZE` | embeddings per batch | 5 |
+| `BATCH_EMBED_SIZE` | embeddings per batch | 100 |
 | `CONCURRENCY_POOL_SIZE` | embedding goroutine pool | 5 |
 | `RERANKER_URL` | cross-encoder endpoint | empty = LLM fallback |
 | `MAX_DOCS_PER_KB` | documents per knowledge base (0 = no limit) | 100 |
 | `MAX_STORAGE_MB_PER_USER` | total file size per user (0 = no limit) | 2048 |
 | `INGEST_WORKERS` | documents processed at once | 2 |
-| `INGEST_MAX_PER_USER` | one user's documents processed at once (0 = no cap) | 1 |
+| `INGEST_MAX_PER_USER` | one user's documents processed at once (0 = no cap) | 2 |
+| `question_concurrency` | question batches generated at once per document | 8 |
+| `question_confirm_chunks` | pause before questions above this many chunks (0 = off) | 2000 |
+| `PDF_PAGE_WORKERS` | DocReader processes reading one PDF's pages | min(4, CPUs) |
 | `DOCREADER_TIMEOUT_MINUTES` | max time for parsing one document | 30 |
 
 ---

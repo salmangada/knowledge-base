@@ -37,7 +37,7 @@ func TestDocReaderIntegration_StreamsLargeTextFile(t *testing.T) {
 
 	var got []*pb.DocChunk
 	batches := 0
-	total, err := c.ParseStream(context.Background(), strings.NewReader(text), int64(len(text)),
+	done, err := c.ParseStream(context.Background(), strings.NewReader(text), int64(len(text)),
 		"big.txt", "txt", 512, 50, func(batch []*pb.DocChunk) error {
 			batches++
 			got = append(got, batch...)
@@ -46,6 +46,7 @@ func TestDocReaderIntegration_StreamsLargeTextFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
+	total := int(done.GetTotalChunks())
 	if total != len(got) || total < 1000 {
 		t.Fatalf("DocReader reported %d chunks, received %d", total, len(got))
 	}
@@ -59,6 +60,10 @@ func TestDocReaderIntegration_StreamsLargeTextFile(t *testing.T) {
 	}
 	if !strings.Contains(got[0].GetContent(), "Paragraph 0") {
 		t.Fatalf("first chunk: %q", got[0].GetContent())
+	}
+	// How the file was read reaches the app, for the processing trace.
+	if done.GetParser() != "text" || done.GetChars() < int64(len(text))/2 {
+		t.Fatalf("parse stats: parser %q, %d chars", done.GetParser(), done.GetChars())
 	}
 }
 

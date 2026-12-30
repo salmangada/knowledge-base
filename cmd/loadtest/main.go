@@ -164,13 +164,13 @@ func runLevel(ctx context.Context, client *service.DocReaderClient, inputs []inp
 func parseOne(ctx context.Context, client *service.DocReaderClient, in input, opts options) result {
 	started := time.Now()
 	received := 0
-	total, err := client.ParseStream(ctx, bytes.NewReader(in.data), int64(len(in.data)),
+	done, err := client.ParseStream(ctx, bytes.NewReader(in.data), int64(len(in.data)),
 		in.name, in.fileType, opts.chunkSize, opts.chunkOverlap, func(batch []*pb.DocChunk) error {
 			received += len(batch)
 			return nil
 		})
-	if err == nil && received != total {
-		err = fmt.Errorf("received %d of %d chunks", received, total)
+	if err == nil && received != int(done.GetTotalChunks()) {
+		err = fmt.Errorf("received %d of %d chunks", received, done.GetTotalChunks())
 	}
 	return result{took: time.Since(started), bytes: len(in.data), chunks: received, err: err}
 }

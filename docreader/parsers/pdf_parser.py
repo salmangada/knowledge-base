@@ -1,8 +1,14 @@
 import io
 import logging
+import multiprocessing
 import os
+import tempfile
+import threading
+from concurrent.futures import ProcessPoolExecutor
 from typing import Optional
 
+import parse_stats as stats
+import pdf_pages
 from .base import BaseParser
 from .markitdown_parser import MarkItDownParser
 from .pdf_cleanup import clean_pdf_text
@@ -12,12 +18,66 @@ logger = logging.getLogger(__name__)
 _ocr_engine = None
 
 # A page with at least this much text in its text layer is not OCR'd.
-MIN_TEXT_LAYER_CHARS = 20
+MIN_TEXT_LAYER_CHARS = pdf_pages.MIN_TEXT_LAYER_CHARS
 
 # A text-layer parser's result is accepted when it has at least this many
 # characters; less (a scan with only a page number, say) falls through to the
 # next parser and finally to OCR.
 MIN_DOCUMENT_CHARS = 100
+
+
+# Parallel page reading: PDF_PAGE_WORKERS worker processes (default min(4, cores);
+# 0 or 1 reads in-process), each with PDF_WORKER_THREADS layout threads (default cores / workers).
+PARALLEL_MIN_PAGES = 16  # smaller PDFs are read in process: workers cost a start-up
+PAGES_PER_TASK = 8       # consecutive pages one worker reads at a time
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def page_workers() -> int:
+    return max(_env_int("PDF_PAGE_WORKERS", min(4, os.cpu_count() or 1)), 1)
+
+
+def worker_threads(workers: int) -> int:
+    return max(_env_int("PDF_WORKER_THREADS", (os.cpu_count() or 1) // max(workers, 1)), 1)
+
+
+_pool: Optional[ProcessPoolExecutor] = None
+_pool_size = 0
+_pool_lock = threading.Lock()
+
+
+def _get_pool(workers: int) -> ProcessPoolExecutor:
+    """The shared page-worker pool, started on first use. Workers are
+    spawned, not forked: forking a process that runs gRPC threads is unsafe."""
+    global _pool, _pool_size
+    with _pool_lock:
+        if _pool is None or _pool_size != workers:
+            if _pool is not None:
+                _pool.shutdown(wait=False, cancel_futures=True)
+            _pool = ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=pdf_pages.init_worker,
+                initargs=(worker_threads(workers),),
+            )
+            _pool_size = workers
+            logger.info(f"PDF page workers: {workers} processes x {worker_threads(workers)} threads")
+        return _pool
+
+
+def _drop_pool() -> None:
+    """Discard a broken pool (a worker died); the next PDF starts a new one."""
+    global _pool, _pool_size
+    with _pool_lock:
+        if _pool is not None:
+            _pool.shutdown(wait=False, cancel_futures=True)
+        _pool, _pool_size = None, 0
 
 
 def _get_ocr_engine():
@@ -99,46 +159,58 @@ class PyMuPDFParser(BaseParser):
     """Parse PDFs via pymupdf4llm (CPU-only, no GPU needed).
 
     Preserves document formatting: headings, tables, bold/italic, lists,
-    multi-column layouts, and reading order.
+    multi-column layouts, and reading order. PDFs of PARALLEL_MIN_PAGES or
+    more are read by the page-worker pool; if the pool fails, the pages are
+    read in process instead.
     """
 
     def parse(self, file_content: bytes, file_name: str) -> str:
-        import pymupdf4llm
         import pymupdf
 
         logger.info(f"Parsing {file_name} via pymupdf4llm ({len(file_content)} bytes)")
 
         doc = pymupdf.open(stream=file_content, filetype="pdf")
-        page_texts = []
-        ocr_pages = 0
         try:
-            for page in doc:
-                # pymupdf4llm OCRs every page that has images, even when the
-                # page already carries a text layer. That OCR changes nothing
-                # in the output but makes a 300-page book take minutes, so it
-                # only runs for pages with no extractable text (scans).
-                has_text = len(page.get_text("text").strip()) >= MIN_TEXT_LAYER_CHARS
-                if not has_text:
-                    ocr_pages += 1
-                md_text = pymupdf4llm.to_markdown(
-                    doc, pages=[page.number], use_ocr=not has_text
-                )
-                # Remove pymupdf4llm suggestion line if present
-                if md_text.startswith("Consider using the pymupdf_layout"):
-                    md_text = md_text.split("\n", 1)[-1].lstrip()
-                if md_text.strip():
-                    page_texts.append(
-                        f"<!-- PAGE {page.number + 1} -->\n\n{md_text.strip()}"
-                    )
+            page_count = doc.page_count
+            workers = page_workers()
+            pages = None
+            if workers > 1 and page_count >= PARALLEL_MIN_PAGES:
+                try:
+                    pages = self._read_in_workers(file_content, page_count, workers)
+                except Exception as e:
+                    logger.warning(f"Page workers failed for {file_name}, reading in process: {e}")
+                    _drop_pool()
+            if pages is None:
+                workers = 1
+                pages = [pdf_pages.page_markdown(doc, n) for n in range(page_count)]
         finally:
             doc.close()
 
-        result = "\n\n".join(page_texts)
+        ocr_pages = sum(1 for _, _, ocr in pages if ocr)
+        result = "\n\n".join(
+            f"<!-- PAGE {n + 1} -->\n\n{text}" for n, text, _ in pages if text
+        )
+        stats.record(parser="pymupdf4llm", pages=page_count, ocr_pages=ocr_pages, processes=workers)
         logger.info(
-            f"pymupdf4llm extracted {len(result)} chars from {file_name} "
-            f"({ocr_pages} page(s) without a text layer sent to OCR)"
+            f"pymupdf4llm extracted {len(result)} chars from {file_name}: {page_count} pages, "
+            f"{workers} process(es), {ocr_pages} page(s) without a text layer sent to OCR"
         )
         return result
+
+    def _read_in_workers(self, file_content: bytes, page_count: int, workers: int):
+        """Read all pages with the worker pool, in page order. The PDF goes to
+        a temporary file once, rather than to every worker task."""
+        pool = _get_pool(workers)
+        with tempfile.NamedTemporaryFile(suffix=".pdf") as tmp:
+            tmp.write(file_content)
+            tmp.flush()
+            runs = [list(range(i, min(i + PAGES_PER_TASK, page_count)))
+                    for i in range(0, page_count, PAGES_PER_TASK)]
+            futures = [pool.submit(pdf_pages.read_pages, tmp.name, run) for run in runs]
+            pages = []
+            for f in futures:
+                pages.extend(f.result())
+        return pages
 
 
 class PDFParser(BaseParser):
@@ -180,6 +252,7 @@ class PDFParser(BaseParser):
             try:
                 result = mineru.parse(file_content, file_name)
                 if result and result.strip():
+                    stats.record(parser="MinerU")
                     return result
             except Exception as e:
                 logger.warning(f"MinerU parsing failed for {file_name}: {e}")
@@ -195,6 +268,8 @@ class PDFParser(BaseParser):
                 continue
             text = (result or "").strip()
             if len(text) >= MIN_DOCUMENT_CHARS:
+                if name != "pymupdf4llm":  # pymupdf4llm records its own pages
+                    stats.record(parser=name, pages=0, ocr_pages=0, processes=1)
                 return result
             if text:
                 partial.append(result)
@@ -205,6 +280,7 @@ class PDFParser(BaseParser):
         try:
             result = self._parse_scanned_pdf(file_content, file_name)
             if result and result.strip():
+                stats.record(parser="OCR", processes=1)
                 return result
         except Exception as e:
             logger.warning(f"Scanned PDF OCR failed for {file_name}: {e}")
@@ -220,6 +296,7 @@ class PDFParser(BaseParser):
 
         doc = pymupdf.open(stream=file_content, filetype="pdf")
         page_texts = []
+        stats.record(pages=doc.page_count, ocr_pages=doc.page_count)
         try:
             engine = _get_ocr_engine()
             for page in doc:

@@ -121,7 +121,7 @@ func (e *EmbeddingService) postGeminiEmbed(ctx context.Context, url, key string,
 		if ge := llm.GeminiErrorFrom(resp); ge.KeyRejected {
 			return nil, ErrEmbeddingKeyRejected
 		}
-		return nil, &EmbeddingStatusError{Op: "embedding", Status: resp.StatusCode}
+		return nil, statusError("embedding", resp.StatusCode)
 	}
 	var parsed struct {
 		Embeddings []struct {
