@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"time"
 
 	"github.com/joho/godotenv"
 	"github.com/panjf2000/ants/v2"
 	"github.com/salman/knowledge-base/internal/config"
 	"github.com/salman/knowledge-base/internal/database"
 	"github.com/salman/knowledge-base/internal/evaldata"
+	"github.com/salman/knowledge-base/internal/evalgate"
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/service"
 	"github.com/salman/knowledge-base/internal/service/llm"
@@ -55,34 +55,7 @@ func main() {
 	}
 	defer qdrant.Close()
 
-	r := cfg.ResolveEmbedding()
-	embeddingCfg := service.EmbeddingConfig{
-		Model:     r.Model,
-		Dimension: r.Dimension,
-		BatchSize: cfg.Embedding.BatchSize,
-		Pool:      pool,
-		NeedsKey:  r.NeedsKey,
-		BaseURL:   r.BaseURL,
-	}
-	switch r.Provider {
-	case "ollama":
-		embeddingCfg.Provider = service.EmbeddingProviderOllama
-		embeddingCfg.OllamaBaseURL = r.BaseURL
-		embeddingCfg.BaseURL = ""
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if dim, err := service.DetectOllamaEmbeddingDimension(ctx, r.BaseURL, r.Model); err == nil && dim > 0 {
-			embeddingCfg.Dimension = dim
-		} else {
-			embeddingCfg.Dimension = 768
-		}
-		cancel()
-	case "deepseek", "openai-compatible":
-		embeddingCfg.Provider = service.EmbeddingProviderOpenAICompatible
-	case "gemini":
-		embeddingCfg.Provider = service.EmbeddingProviderGemini
-	default:
-		embeddingCfg.Provider = service.EmbeddingProviderOpenAI
-	}
+	embeddingCfg := evalgate.EmbeddingConfig(cfg, pool)
 	embeddingSvc := service.NewEmbeddingService(embeddingCfg)
 
 	chunkRepo := repository.NewChunkRepository(db)

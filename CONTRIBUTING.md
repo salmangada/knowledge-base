@@ -56,10 +56,13 @@ make frontend-dev # frontend on http://localhost:5173
   `proto/docreader.proto`, copy it to `docreader/proto/docreader.proto`, run
   `make proto-gen` and rebuild DocReader with `make dev-infra`. CI checks that
   the two files match.
-- **Measure retrieval and answer changes.** Before and after any change to
-  chunking, embeddings, search, reranking or prompts, run the retrieval eval
-  (Eval page, or `go run ./cmd/eval`) and, for answers, `make chat-eval`.
-  Put the numbers in the pull request.
+- **Keep the eval gate green.** Every pull request runs the retrieval eval
+  gate: it indexes a fixed set of documents and fails if search scores drop
+  below `internal/evaldata/gate/baseline.json`. Run it locally with
+  `make eval-gate` (needs `make dev-infra` and Ollama). If a drop is intended,
+  run `make eval-baseline`, commit the new baseline and explain why in the
+  pull request. For prompt or answer changes, also run `make chat-eval` and
+  put the numbers in the pull request.
 
 ## Open a pull request
 

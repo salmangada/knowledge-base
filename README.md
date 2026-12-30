@@ -40,7 +40,7 @@ A self-hosted RAG app built with Go and Vue. Bring your own model, or run everyt
 - **Understands the question first.** A planner decides whether to look something up, summarize a document, compare documents, or ask which one you mean.
 - **Handles big, messy files.** Scanned pages are OCR'd, chunks follow headings and tables, and processing picks up where it stopped after a crash.
 - **Your models, your keys.** OpenAI, Claude, Gemini, DeepSeek or local Ollama. Keys are stored encrypted, per user.
-- **Measured, not guessed.** Built-in retrieval and answer evals show whether a change helped.
+- **Measured, not guessed.** Built-in retrieval and answer evals, and every pull request must pass a retrieval eval gate.
 
 ## Features
 
@@ -180,6 +180,8 @@ make check               # everything CI runs
 make test                # Go tests
 make lint                # golangci-lint
 make chat-eval           # score the planner and answers (calls your model)
+make eval-gate           # retrieval quality gate, as CI runs it
+make eval-baseline       # record new gate scores after an intended change
 make loadtest            # load-test DocReader
 make proto-gen           # regenerate gRPC code
 make setup               # first-time setup
