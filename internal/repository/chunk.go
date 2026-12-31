@@ -252,7 +252,7 @@ func (r *chunkRepository) FuzzySearch(ctx context.Context, query string, kbIDs, 
 				AND (cardinality($2::text[]) = 0 OR c.document_id = ANY($2))
 			LIMIT $4
 		) m
-		ORDER BY rank DESC
+		ORDER BY rank DESC, m.chunk_index, m.document_id
 		LIMIT $3`
 	var results []FullTextResult
 	if err := r.db.SelectContext(ctx, &results, q, args...); err != nil {

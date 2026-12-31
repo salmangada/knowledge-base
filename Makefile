@@ -1,4 +1,4 @@
-.PHONY: check chat-eval eval-gate eval-baseline run build dev-infra dev-infra-down dev-infra-reranker dev-infra-gpu proto-gen test lint loadtest frontend-dev frontend-build docker-up docker-down
+.PHONY: stop stop-backend stop-frontend check chat-eval eval-gate eval-baseline run build dev-infra dev-infra-down dev-infra-reranker dev-infra-gpu proto-gen test lint loadtest frontend-dev frontend-build docker-up docker-down
 
 # Go backend
 run:
@@ -91,6 +91,19 @@ frontend-dev:
 
 frontend-build:
 	cd frontend && npm run build
+
+# Stop what make run / make frontend-dev started: the process listening on
+# the backend port (APP_PORT in .env, default 8080) or the Vite port (5173).
+FRONTEND_PORT ?= 5173
+BACKEND_PORT ?= $(or $(shell sed -n 's/^APP_PORT=\([0-9]*\).*/\1/p' .env 2>/dev/null),8080)
+
+stop: stop-backend stop-frontend
+
+stop-backend:
+	@./scripts/stop-port.sh $(BACKEND_PORT) backend
+
+stop-frontend:
+	@./scripts/stop-port.sh $(FRONTEND_PORT) frontend
 
 # Setup (first-time)
 setup:

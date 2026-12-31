@@ -24,7 +24,7 @@ func NewMessageRepository(db *sqlx.DB) MessageRepository {
 
 func (r *messageRepository) Create(ctx context.Context, msg *models.Message) error {
 	msg.CreatedAt = time.Now()
-	_, err := r.db.ExecContext(ctx, MessageInsert, msg.ID, msg.SessionID, msg.Role, msg.Content, msg.References, msg.CreatedAt)
+	_, err := r.db.ExecContext(ctx, MessageInsert, msg.ID, msg.SessionID, msg.Role, msg.Content, msg.References, msg.Status, msg.CreatedAt)
 	return err
 }
 

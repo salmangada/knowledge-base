@@ -2,6 +2,7 @@ package evalgate
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -156,5 +157,47 @@ func TestBaseline_SaveAndLoad(t *testing.T) {
 	}
 	if got.Metrics != b.Metrics || got.EmbeddingModel != model || got.Ranks["b"] != 2 || got.Tolerance != DefaultTolerance() || got.UpdatedAt != "2026-12-30" {
 		t.Fatalf("round trip lost data: %+v", got)
+	}
+}
+
+// withContext adds context scores to a report: hits of 100, and the questions
+// whose evidence did not reach the context.
+func withContext(r service.EvalReport, hits int, missed ...string) service.EvalReport {
+	r.Context = &service.ContextMetrics{Evaluated: 100, Hits: hits, HitAt20: 97, HitAt50: 99, AvgChars: 9000, RepeatedShare: 0.1}
+	for i := range r.Results {
+		r.Results[i].ContextHit = !slices.Contains(missed, r.Results[i].Query)
+	}
+	return r
+}
+
+func contextBaseline() Baseline {
+	r := withContext(report(baseMetrics(), map[string]int{"a": 1, "b": 2}), 90, "b")
+	return NewBaseline(r, "golden.json", model, DefaultTolerance(), time.Now())
+}
+
+func TestCompare_ContextHitIsGated(t *testing.T) {
+	ranks := map[string]int{"a": 1, "b": 2}
+	if v := Compare(contextBaseline(), withContext(report(baseMetrics(), ranks), 89, "b"), model); !v.Pass {
+		t.Fatalf("one question fewer is within tolerance:\n%s", v.Markdown())
+	}
+	v := Compare(contextBaseline(), withContext(report(baseMetrics(), ranks), 88, "a", "b"), model)
+	if v.Pass {
+		t.Fatal("losing evidence from the context must fail even when the ranks did not move")
+	}
+	md := v.Markdown()
+	for _, want := range []string{"| Context hit | 90/100 | 88/100 | -2 | ❌ below tolerance |", "| Hit@20 | 97/100 | 97/100 | +0 | info |", "Evidence no longer reaches the answer model (1)", "- a\n"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("markdown lacks %q:\n%s", want, md)
+		}
+	}
+}
+
+func TestCompare_BaselineWithoutContextScoresIsNotGatedOnThem(t *testing.T) {
+	v := Compare(baseline(t), withContext(report(baseMetrics(), map[string]int{"a": 1}), 10), model)
+	if !v.Pass {
+		t.Fatalf("an older baseline has nothing to compare the context with:\n%s", v.Markdown())
+	}
+	if md := v.Markdown(); !strings.Contains(md, "| Context hit | — | 10/100 |") {
+		t.Errorf("the new score must still be shown:\n%s", md)
 	}
 }

@@ -112,6 +112,8 @@ async function copyAnswer() {
         <span>{{ message.error }}</span>
       </div>
 
+      <p v-if="message.stopped && !streaming" class="mt-2 text-xs text-gray-400">Stopped before it finished.</p>
+
       <SourceList v-if="sources.length && (message.content || !streaming)" ref="sourceList" :sources="sources" />
 
       <!-- Follow-up suggestions -->

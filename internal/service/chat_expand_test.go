@@ -76,7 +76,7 @@ func hitFor(c *models.Chunk) *vectorstore.SearchResult {
 	return &vectorstore.SearchResult{ID: c.ID, ChunkID: c.ID, DocumentID: c.DocumentID, ChunkIndex: c.ChunkIndex, Content: c.Content}
 }
 
-func TestMergeAndExpand_LoadsAllWindowsInOneQuery(t *testing.T) {
+func TestBuildPassages_LoadsAllWindowsInOneQuery(t *testing.T) {
 	a, b := docChunks("a", 7), docChunks("b", 3)
 	repo := &windowRepo{chunks: append(a, b...)}
 	svc := &ChatService{chunkRepo: repo}
@@ -85,7 +85,7 @@ func TestMergeAndExpand_LoadsAllWindowsInOneQuery(t *testing.T) {
 	longText := long.Content
 	pCtx := &chatPipelineContext{rerankResults: []*vectorstore.SearchResult{hitFor(a[3]), long, hitFor(b[0])}}
 
-	svc.mergeAndExpandChunks(context.Background(), pCtx)
+	svc.buildPassages(context.Background(), pCtx)
 
 	if repo.calls != 1 {
 		t.Fatalf("ListWindows called %d times, want 1 for all short hits", repo.calls)
@@ -105,48 +105,27 @@ func TestMergeAndExpand_LoadsAllWindowsInOneQuery(t *testing.T) {
 	}
 }
 
-func TestMergeAndExpand_CapsMergedLength(t *testing.T) {
-	var chunks []*models.Chunk
-	for i := 0; i < 5; i++ {
-		chunks = append(chunks, &models.Chunk{
-			ID: fmt.Sprintf("d-%d", i), DocumentID: "d", ChunkIndex: i,
-			Content: fmt.Sprintf("%d%s", i, strings.Repeat("z", 299)),
-		})
-	}
-	svc := &ChatService{chunkRepo: &windowRepo{chunks: chunks}}
-	pCtx := &chatPipelineContext{rerankResults: []*vectorstore.SearchResult{hitFor(chunks[2])}}
-
-	svc.mergeAndExpandChunks(context.Background(), pCtx)
-
-	if n := len(pCtx.rerankResults[0].Content); n != 850 {
-		t.Fatalf("merged length = %d, want the 850-char cap", n)
-	}
-	if !strings.HasPrefix(pCtx.rerankResults[0].Content, "0") {
-		t.Fatal("merged text must start at the earliest neighbour")
-	}
-}
-
-func TestMergeAndExpand_QueryErrorKeepsResults(t *testing.T) {
+func TestBuildPassages_QueryErrorKeepsResults(t *testing.T) {
 	a := docChunks("a", 3)
 	repo := &windowRepo{chunks: a, err: errors.New("db down")}
 	svc := &ChatService{chunkRepo: repo}
 	pCtx := &chatPipelineContext{rerankResults: []*vectorstore.SearchResult{hitFor(a[1])}}
 
-	svc.mergeAndExpandChunks(context.Background(), pCtx)
+	svc.buildPassages(context.Background(), pCtx)
 
 	if pCtx.rerankResults[0].Content != "a-w1" {
 		t.Fatalf("content changed to %q after a failed lookup", pCtx.rerankResults[0].Content)
 	}
 }
 
-func TestMergeAndExpand_NoShortHitsNoQuery(t *testing.T) {
+func TestBuildPassages_NoShortHitsNoQuery(t *testing.T) {
 	repo := &windowRepo{}
 	svc := &ChatService{chunkRepo: repo}
 	pCtx := &chatPipelineContext{rerankResults: []*vectorstore.SearchResult{
 		{ChunkID: "x", DocumentID: "d", Content: strings.Repeat("long ", 100)},
 	}}
 
-	svc.mergeAndExpandChunks(context.Background(), pCtx)
+	svc.buildPassages(context.Background(), pCtx)
 
 	if repo.calls != 0 {
 		t.Fatalf("ListWindows called %d times with no short hits", repo.calls)

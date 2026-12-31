@@ -43,7 +43,7 @@ class ExcelParser(BaseParser):
 
             rows = []
             for row in ws.iter_rows(values_only=True):
-                cells = [str(cell or "").strip() for cell in row]
+                cells = ["" if cell is None else str(cell).strip() for cell in row]
                 if any(cells):
                     rows.append("| " + " | ".join(cells) + " |")
 

@@ -100,3 +100,13 @@ func keys(m map[string]*pb.Value) []string {
 	}
 	return out
 }
+
+// The collection is created by the first upload. Until then a search finds
+// nothing; it does not fail.
+func TestQdrant_SearchBeforeTheFirstUploadFindsNothing(t *testing.T) {
+	q := newTestQdrant(t)
+	got, err := q.Search(context.Background(), 4, []float32{1, 0, 0, 0}, 5, 0, "kb1")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("%d results, err %v; want none and no error", len(got), err)
+	}
+}

@@ -158,6 +158,10 @@ func run(ctx context.Context, dir string, update bool, summaryPath string, keep 
 	if err != nil {
 		return 0, fmt.Errorf("eval: %w", err)
 	}
+	chatSvc := service.NewChatService(searchSvc, nil, noModels, nil, nil, chunkRepo, docRepo, kbRepo, profileRepo, cfg)
+	if err := chatSvc.ScoreContext(ctx, dataset, report); err != nil {
+		return 0, fmt.Errorf("scoring the context: %w", err)
+	}
 	datasetName := fmt.Sprintf("golden.json (%d questions)", len(dataset.Queries))
 
 	baselinePath := filepath.Join(dir, "baseline.json")
@@ -169,14 +173,17 @@ func run(ctx context.Context, dir string, update bool, summaryPath string, keep 
 		tol := evalgate.DefaultTolerance()
 		if haveBaseline && existing.Tolerance != (evalgate.Tolerance{}) {
 			tol = existing.Tolerance
+			if existing.Context == nil { // made before the context was scored
+				tol.ContextHits = evalgate.DefaultTolerance().ContextHits
+			}
 		}
 		b := evalgate.NewBaseline(*report, datasetName, model, tol, time.Now())
 		if err := b.Save(baselinePath); err != nil {
 			return 0, err
 		}
 		m := report.Retrieval
-		fmt.Printf("Baseline written to %s: MRR %.3f, nDCG@5 %.3f, MAP %.3f, Hit@1 %d/%d, Hit@5 %d/%d\n",
-			baselinePath, m.MRR, m.NDCGAt5, m.MAP, m.HitAt1, m.Evaluated, m.HitAt5, m.Evaluated)
+		fmt.Printf("Baseline written to %s: MRR %.3f, nDCG@5 %.3f, MAP %.3f, Hit@1 %d/%d, Hit@5 %d/%d, context hit %d/%d\n",
+			baselinePath, m.MRR, m.NDCGAt5, m.MAP, m.HitAt1, m.Evaluated, m.HitAt5, m.Evaluated, report.Context.Hits, report.Context.Evaluated)
 		return 0, nil
 	}
 	if !haveBaseline {

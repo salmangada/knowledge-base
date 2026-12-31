@@ -359,7 +359,7 @@ Questions:
 | `documents` | File metadata, content hash, status, summary, model-call count; queue fields (stage, attempts, lease) |
 | `document_sections` | Section summaries of long documents |
 | `chunks` | Text, position, metadata JSON, neighbour links, `embedded` flag, full-text index |
-| `sessions` / `messages` | Chat history with references |
+| `sessions` / `messages` | Chat history with references and how each answer ended (`complete`, `stopped`, `failed`) |
 | `resume_profiles` | Structured resume fields extracted by a model |
 | `user_settings` | Each user's provider keys (encrypted) and defaults |
 | `eval_jobs` | Evaluation runs and their reports |
@@ -506,11 +506,12 @@ composite = clamp01( (0.6·modelScore + 0.3·baseScore + 0.1·sourceWeight) × p
 **In short:** `StreamChat` plans the question, gathers the right context for that plan, and streams a cited answer.
 
 ```
-load history ─▶ plan ─┬─ lookup ──── search ─▶ (rerank) ─▶ add neighbours ─▶ top 16 within the budget
+load history ─▶ save question
+             ─▶ plan ─┬─ lookup ──── search ─▶ (rerank) ─▶ add neighbours ─▶ top 16 within the budget
                       ├─ summarize ─┐
                       ├─ compare ───┴─ gather documents (an equal share each)
                       └─ clarify ──── ask which document (no search, no model call)
-                 ─▶ format context ─▶ stream the answer ─▶ save messages
+                 ─▶ format context ─▶ stream the answer ─▶ save answer
 ```
 
 | Plan | Context sent to the model |
@@ -521,6 +522,8 @@ load history ─▶ plan ─┬─ lookup ──── search ─▶ (rerank) �
 | `clarify` | None: the reply asks which document is meant and offers buttons |
 
 - Answers use temperature 0.2 so they stay close to the sources, cite with `[n]`, and end with 2–3 suggested follow-up questions.
+- If the search fails, the user gets an error; if it finds nothing, a reply saying so. The model never answers without sources, except to small talk.
+- A stopped or failed answer is saved with the text written so far.
 - The chat UI selects whole knowledge bases, not documents; the planner works out which document "it" or "these" means.
 
 <details>
@@ -552,9 +555,9 @@ For a long document with a stored summary, the context is that summary, the best
 <details>
 <summary><b>Details: adding neighbours and the context budget</b></summary>
 
-`mergeAndExpandChunks`:
+`buildPassages` (`context_passages.go`):
 
-1. A short hit (< 350 characters) gets the chunks up to 2 positions before and after it, joined without the overlap (`concatNoOverlap`), capped at 850 characters. One query loads the windows of all short hits:
+1. A short hit (< 350 characters) grows by whole chunks, next then previous, up to 2 on each side, while it is still short or fits in 850 characters. A hit is never cut. One query loads the windows of all short hits:
 
    ```sql
    SELECT c.* FROM chunks c
@@ -567,7 +570,7 @@ For a long document with a stored summary, the context is that summary, the best
    ```
 
    20 hits in a 200k-chunk table take about 2 ms (the old version walked the links one query at a time, up to 5 per hit).
-2. Adjacent chunks of the same document are merged.
+2. Hits of one document that overlap or touch become one passage, so no text is sent twice. The splitter's `start`/`end` offsets remove the overlap between chunks.
 
 Then `filterTopK` keeps the best `rerank_top_k` (16) and `withinBudget` drops the lowest-ranked past `context_budget_chars` (20,000 characters, about 5k tokens; the first result is always kept).
 
@@ -585,9 +588,9 @@ The response is Server-Sent Events, each `{"type": …, "data": …}`:
 | `thinking` | `{content}`, a stage label such as "Searching your knowledge base" or "Reading Kafka.pdf" | As it works |
 | `references` | `{references: [...]}`: chunk text, `document_title`, `chunk_index`, `match_type`, `score` | Once, before the answer |
 | `stream` | `{content}`, answer tokens | Repeatedly |
-| `complete` / `error` | none / `{message}` | Once, at the end |
+| `complete` / `error` | none / `{message}` | Once, at the end, written only by `StreamToSSE` (comments keep an idle stream open) |
 
-The prompts ask for scannable Markdown (headings, lists, bold key terms, tables), inline `[n]` citations matching the source numbers, and a trailing `:::followups` block. The UI shows citations as hover chips and follow-ups as buttons; `StripFollowups` removes the block before an answer is reused as history.
+The prompts ask for scannable Markdown (headings, lists, bold key terms, tables), inline `[n]` citations matching the source numbers, and a trailing `:::followups` block. The UI shows citations as hover chips and follow-ups as buttons; `modelHistory` removes the block and the citation numbers before an answer is reused as history, and keeps the history within `history_budget_chars`.
 
 **Quick research** (`POST /api/v1/research/chat`) uses the same format with `web_sources` instead of `references`. It accepts an optional `history` (up to 8 messages); a follow-up is first rewritten into a standalone search query. Research threads are kept in the browser (`localStorage`, per user).
 
@@ -700,7 +703,8 @@ internal/evaldata/gate/golden.json ─▶ 107 questions, top 5 ─▶ compare wi
 ```
 
 - **Fixed inputs.** Two fictional documents (a Markdown guide and a PDF manual) and their golden set, including vague, reworded questions. Embeddings run on Ollama 0.15.5 with `nomic-embed-text:v1.5`, both pinned, inside the job: no secrets, so pull requests from forks are checked too. No chat model runs, so there are no generated questions or summaries; the gate measures parsing, chunking, embedding and search.
-- **Tolerance.** Identical code can score slightly differently (one question moving between rank 1 and 2 was seen, about 0.005 MRR), so a metric fails only when it drops by more than its tolerance in `baseline.json`: 0.02 for MRR, nDCG@5 and MAP; 2 questions for Hit@1; 1 for Hit@5. Precision@5 is shown but not gated. A run with another embedding model, or with questions that errored, fails outright.
+- **Context hit.** Each question also runs through the chat's own passage steps (`ScoreContext`), to check that the evidence reaches the answer model. Hit@20, Hit@50, context size and repeated text are shown but not gated.
+- **Tolerance.** A metric fails only when it drops by more than its tolerance in `baseline.json`: 0.02 for MRR, nDCG@5 and MAP; 2 questions for Hit@1; 1 for Hit@5 and context hit. Precision@5 is shown but not gated. A run with another embedding model, or with questions that errored, fails outright.
 - **Report.** The job summary shows a table per metric and the questions that got worse or better.
 - **Updating the baseline.** After an intended change, run `make eval-baseline` (or the workflow by hand with *update baseline*, which uploads `baseline.json` as an artifact), commit the file, and explain why in the pull request. Improvements become the new floor the same way.
 - **Locally:** `make eval-gate` runs the same check against `make dev-infra` and a local Ollama, with its own eval user and Qdrant collection, and deletes its knowledge base afterwards.
@@ -801,6 +805,7 @@ Settings come from `config/config.yaml` (behaviour) and environment variables (d
 | `context_budget_chars` | Maximum characters of lookup context (0 = no cap) | 20000 |
 | `answer_temperature` | Sampling temperature of answers | 0.2 |
 | `max_rounds` | Conversation turns sent as history | 5 |
+| `history_budget_chars` | Maximum characters of that history; the last turn is always whole (0 = no cap) | 8000 |
 | **Ingestion** | | |
 | `summarize_documents` | Write document summaries (≤ 25 model calls each; users can opt out) | true |
 | `INGEST_WORKERS` | Documents processed at once | 2 |

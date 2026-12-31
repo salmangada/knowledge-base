@@ -26,7 +26,9 @@ WORKDIR /app
 COPY --from=builder /app/server .
 COPY config/config.yaml ./config/config.yaml
 
-RUN mkdir -p /app/uploads
+RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app \
+    && mkdir -p /app/uploads && chown -R app:app /app
+USER app
 
 EXPOSE 8080
 

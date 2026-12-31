@@ -140,3 +140,41 @@ func TestEvalJob_SavesRunDetails(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalJobFailInterrupted_ClosesOnlyUnfinishedJobs(t *testing.T) {
+	db := newMigratedTestDB(t)
+	repo := NewEvalJobRepository(db)
+	ctx := context.Background()
+	ids := map[string]string{}
+	for _, status := range []string{"pending", "processing", "completed", "failed"} {
+		j := &models.EvalJob{ID: uuid.NewString(), UserID: "u1", Dataset: "{}", Status: "pending"}
+		if err := repo.Create(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+		j.Status = status
+		if err := repo.Update(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+		ids[status] = j.ID
+	}
+	n, err := repo.FailInterrupted(ctx, "restarted")
+	if err != nil || n != 2 {
+		t.Fatalf("FailInterrupted = %d, %v; want 2", n, err)
+	}
+	for status, id := range ids {
+		j, err := repo.GetByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := status
+		if status == "pending" || status == "processing" {
+			want = "failed"
+			if j.Error != "restarted" {
+				t.Errorf("%s job error = %q", status, j.Error)
+			}
+		}
+		if j.Status != want {
+			t.Errorf("%s job is now %q, want %q", status, j.Status, want)
+		}
+	}
+}

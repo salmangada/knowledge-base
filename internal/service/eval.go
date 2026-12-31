@@ -33,6 +33,7 @@ type EvalQueryResult struct {
 	FirstRelevantRank         int      `json:"first_relevant_rank"`
 	RerankedFirstRelevantRank int      `json:"reranked_first_relevant_rank,omitempty"`
 	Relevant                  bool     `json:"relevant"`
+	ContextHit                bool     `json:"context_hit,omitempty"` // set by ScoreContext
 	Preview                   []string `json:"preview,omitempty"`
 	Error                     string   `json:"error,omitempty"`
 }
@@ -44,6 +45,7 @@ type EvalReport struct {
 	Skipped      int               `json:"skipped"`
 	Retrieval    EvalMetrics       `json:"retrieval"`
 	Reranked     *EvalMetrics      `json:"reranked,omitempty"`
+	Context      *ContextMetrics   `json:"context,omitempty"` // set by ScoreContext
 	Results      []EvalQueryResult `json:"results"`
 }
 
@@ -103,16 +105,21 @@ func ScopeEval(ctx context.Context, kbs repository.KnowledgeBaseRepository, user
 func EvalSearchedKBIDs(dataset evaldata.Dataset, fallbackKBIDs []string) []string {
 	var all []string
 	for _, q := range dataset.Queries {
-		ids := q.KnowledgeBaseIDs
-		if len(ids) == 0 {
-			ids = dataset.DefaultKBIDs
-		}
-		if len(ids) == 0 {
-			ids = fallbackKBIDs
-		}
-		all = append(all, ids...)
+		all = append(all, evalKBIDs(q, dataset, fallbackKBIDs)...)
 	}
 	return uniqueIDs(all)
+}
+
+// evalKBIDs is where one question is searched: its own knowledge bases, else
+// the dataset default, else fallback.
+func evalKBIDs(q evaldata.EvalQuery, dataset evaldata.Dataset, fallback []string) []string {
+	if len(q.KnowledgeBaseIDs) > 0 {
+		return q.KnowledgeBaseIDs
+	}
+	if len(dataset.DefaultKBIDs) > 0 {
+		return dataset.DefaultKBIDs
+	}
+	return fallback
 }
 
 // RunEval runs the golden dataset through retrieval and, optionally, reranking.
@@ -177,14 +184,7 @@ func RunEval(
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			kbIDs := q.KnowledgeBaseIDs
-			if len(kbIDs) == 0 {
-				kbIDs = dataset.DefaultKBIDs
-			}
-			if len(kbIDs) == 0 {
-				kbIDs = fallbackKBIDs
-			}
-
+			kbIDs := evalKBIDs(q, dataset, fallbackKBIDs)
 			o := outcome{idx: idx, result: EvalQueryResult{Query: q.Query}}
 			if len(kbIDs) == 0 {
 				o.result.Error = "no knowledge base ids configured"

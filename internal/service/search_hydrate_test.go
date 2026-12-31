@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/salman/knowledge-base/internal/models"
@@ -61,7 +62,7 @@ func TestHydrateResultsFillsVectorHitsInOneQuery(t *testing.T) {
 		{ChunkID: "c", MatchType: "vector"},
 	}
 
-	got := s.hydrateResults(context.Background(), results)
+	got, _ := s.hydrateResults(context.Background(), results)
 
 	want := []string{"a", "k", "graph:Entity: Kafka", "c"}
 	if g := ids(got); len(g) != len(want) {
@@ -94,7 +95,7 @@ func TestHydrateResultsDropsVectorHitsWhenLookupFails(t *testing.T) {
 		{ChunkID: "k", Content: "keyword text", MatchType: "keyword"},
 	}
 
-	got := s.hydrateResults(context.Background(), results)
+	got, _ := s.hydrateResults(context.Background(), results)
 
 	if g := ids(got); len(g) != 1 || g[0] != "k" {
 		t.Fatalf("results = %v, want only the keyword hit (never a hit without text)", g)
@@ -106,9 +107,27 @@ func TestHydrateResultsSkipsQueryWithoutVectorHits(t *testing.T) {
 	s := &SearchService{chunkRepo: repo}
 	results := []*vectorstore.SearchResult{{ChunkID: "k", Content: "keyword text"}}
 
-	got := s.hydrateResults(context.Background(), results)
+	got, _ := s.hydrateResults(context.Background(), results)
 
 	if len(got) != 1 || repo.calls != 0 {
 		t.Fatalf("got %d results and %d queries, want 1 result and no query", len(got), repo.calls)
+	}
+}
+
+func TestFuseRRF_TiesKeepSourceOrder(t *testing.T) {
+	list := func(ids ...string) (out []*vectorstore.SearchResult) {
+		for i, id := range ids {
+			out = append(out, &vectorstore.SearchResult{ChunkID: id, Score: 1 - float64(i)/10})
+		}
+		return out
+	}
+	for i := 0; i < 50; i++ {
+		var got []string
+		for _, r := range fuseRRF(list("v1", "v2", "v3"), list("k1", "k2", "k3")) {
+			got = append(got, r.ChunkID)
+		}
+		if strings.Join(got, " ") != "v1 k1 v2 k2 v3 k3" {
+			t.Fatalf("run %d: order = %v; equal ranks must keep the source order", i, got)
+		}
 	}
 }

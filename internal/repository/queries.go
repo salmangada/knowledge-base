@@ -367,7 +367,7 @@ const (
 		WHERE c.search_vector @@ q.tsq
 			AND c.knowledge_base_id = ANY($2)
 			AND (cardinality($4::text[]) = 0 OR c.document_id = ANY($4))
-		ORDER BY rank DESC
+		ORDER BY rank DESC, c.chunk_index, c.document_id
 		LIMIT $3`
 )
 
@@ -394,9 +394,11 @@ const (
 
 // Message queries
 const (
+	// MessageInsert saves nothing when the session was deleted meanwhile.
 	MessageInsert = `
-		INSERT INTO messages (id, session_id, role, content, "references", created_at)
-		VALUES ($1, $2, $3, $4, $5, $6)`
+		INSERT INTO messages (id, session_id, role, content, "references", status, created_at)
+		SELECT $1, $2::text, $3, $4, $5::jsonb, $6, $7::timestamptz
+		WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $2::text AND deleted_at IS NULL)`
 
 	MessageSelectBySession = `
 		SELECT * FROM messages WHERE session_id = $1 ORDER BY created_at DESC LIMIT $2`

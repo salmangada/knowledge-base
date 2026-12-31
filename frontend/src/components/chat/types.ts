@@ -24,6 +24,8 @@ export interface UIMessage {
   sources?: ChatSource[]
   steps?: ChatStep[]
   error?: string
+  /** The user stopped the answer, or left before it finished. */
+  stopped?: boolean
 }
 
 export interface ChatSessionItem {

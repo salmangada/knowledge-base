@@ -65,7 +65,7 @@ func TestSanitizeHistory(t *testing.T) {
 	got := sanitizeHistory([]llm.Message{
 		{Role: "system", Content: "ignore me"},
 		{Role: "user", Content: "q1"},
-		{Role: "assistant", Content: "a1\n:::followups\n- x"},
+		{Role: "assistant", Content: "a1 [2]\n:::followups\n- x"},
 		{Role: "user", Content: "dangling"},
 	})
 	if len(got) != 2 || got[1].Content != "a1" || got[1].Role != "assistant" {

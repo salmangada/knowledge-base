@@ -7,7 +7,9 @@ import (
 
 	pb "github.com/qdrant/go-client/qdrant"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // VectorPoint is one chunk's vector. The chunk text and metadata live only in
@@ -211,6 +213,9 @@ func (q *QdrantStore) Search(ctx context.Context, dimension int, queryVector []f
 			},
 		},
 	})
+	if status.Code(err) == codes.NotFound {
+		return nil, nil // no collection yet: nothing was indexed
+	}
 	if err != nil {
 		return nil, fmt.Errorf("qdrant search failed: %w", err)
 	}

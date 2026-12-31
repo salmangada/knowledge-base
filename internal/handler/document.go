@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"github.com/salman/knowledge-base/internal/middleware"
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/service"
 )
@@ -62,6 +63,10 @@ func (h *DocumentHandler) Upload(c *gin.Context) {
 	userID := c.GetString("userID")
 
 	file, header, err := c.Request.FormFile("file")
+	if middleware.IsBodyTooLarge(err) {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "file is larger than the upload limit"})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "file is required"})
 		return

@@ -93,6 +93,11 @@ func main() {
 	resumeProfileRepo := repository.NewResumeProfileRepository(db)
 	userSettingsRepo := repository.NewUserSettingsRepository(db)
 	evalJobRepo := repository.NewEvalJobRepository(db)
+	if n, err := evalJobRepo.FailInterrupted(context.Background(), "Interrupted by a server restart; run it again."); err != nil {
+		log.Printf("Failed to close interrupted eval jobs: %v", err)
+	} else if n > 0 {
+		log.Printf("Marked %d interrupted eval job(s) failed", n)
+	}
 	researchReportRepo := repository.NewResearchReportRepository(db)
 
 	// 8. Initialize services
@@ -171,6 +176,11 @@ func main() {
 	// 11. Setup router
 	r := router.NewRouter(
 		cfg.JWT.Secret,
+		router.Options{
+			CORSOrigins:    cfg.Server.CORSOrigins,
+			MaxBodyBytes:   10 << 20,
+			MaxUploadBytes: int64(cfg.Storage.MaxFileSizeMB+1) << 20,
+		},
 		authHandler,
 		docHandler,
 		chatHandler,

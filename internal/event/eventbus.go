@@ -8,12 +8,10 @@ import (
 type EventType string
 
 const (
-	EventChatStream   EventType = "chat.stream"
-	EventChatComplete EventType = "chat.complete"
-	EventChatError    EventType = "chat.error"
-	EventReferences   EventType = "references"
-	EventThinking     EventType = "thinking"
-	EventWebSources   EventType = "web_sources"
+	EventChatStream EventType = "chat.stream"
+	EventReferences EventType = "references"
+	EventThinking   EventType = "thinking"
+	EventWebSources EventType = "web_sources"
 )
 
 type Event struct {
