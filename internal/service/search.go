@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/salman/knowledge-base/internal/trace"
 	"log"
@@ -16,9 +17,17 @@ import (
 	"github.com/salman/knowledge-base/internal/vectorstore"
 )
 
+// ErrSearchUnavailable means a search found nothing because a source failed.
+var ErrSearchUnavailable = errors.New("Couldn't search your knowledge base. Please try again.")
+
+// vectorIndex finds the chunks nearest to a query vector (Qdrant).
+type vectorIndex interface {
+	Search(ctx context.Context, dimension int, queryVector []float32, topK int, threshold float64, kbID string, docIDs ...string) ([]*vectorstore.SearchResult, error)
+}
+
 type SearchService struct {
 	embedding         *EmbeddingService
-	qdrant            *vectorstore.QdrantStore
+	qdrant            vectorIndex
 	neo4j             *vectorstore.Neo4jStore
 	chunkRepo         repository.ChunkRepository
 	resumeProfileRepo repository.ResumeProfileRepository
@@ -55,7 +64,8 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 
 // HybridSearchInDocs is HybridSearch limited to the documents in docIDs; an
 // empty docIDs searches the whole knowledge bases. Every source (vector,
-// keyword, graph and query expansion) applies the same scope.
+// keyword, graph and query expansion) applies the same scope. A failing
+// source is an error only when the others find nothing.
 func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]*vectorstore.SearchResult, error) {
 	if topK <= 0 {
 		topK = s.config.Conversation.EmbeddingTopK
@@ -75,6 +85,7 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 	var graphResults []*vectorstore.SearchResult
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	failed := false // a main source (vectors, keywords, chunk text) failed; under mu
 
 	dimension := s.embedding.Dimension()
 	threshold := s.config.Conversation.VectorThreshold
@@ -102,6 +113,9 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 			}
 			if err != nil {
 				trace.Logf(ctx, "Qdrant search error for KB %s: %v", kb, err)
+				mu.Lock()
+				failed = true
+				mu.Unlock()
 				return
 			}
 			trace.Logf(ctx, "Qdrant returned %d results for KB %s", len(results), kb)
@@ -116,7 +130,13 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			keywordResults = s.keywordSearch(ctx, query, kbIDs, docIDs, topK)
+			var err error
+			if keywordResults, err = s.keywordSearch(ctx, query, kbIDs, docIDs, topK); err != nil {
+				trace.Logf(ctx, "Keyword search error: %v", err)
+				mu.Lock()
+				failed = true
+				mu.Unlock()
+			}
 			if len(keywordResults) > 0 {
 				trace.Logf(ctx, "Keyword search returned %d results", len(keywordResults))
 			}
@@ -155,7 +175,11 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 
 	// Step 7: Vector hits carry only IDs; fetch their text from Postgres. This
 	// runs before the topK cut so dropped hits do not leave the list short.
-	allResults = s.hydrateResults(ctx, allResults)
+	allResults, err = s.hydrateResults(ctx, allResults)
+	failed = failed || err != nil
+	if len(allResults) == 0 && failed {
+		return nil, ErrSearchUnavailable
+	}
 
 	// Limit to topK
 	if len(allResults) > topK {
@@ -206,14 +230,14 @@ func inDocs(results []*vectorstore.SearchResult, docIDs []string) []*vectorstore
 	return kept
 }
 
-// hydrateResults fills the text and metadata of vector hits from Postgres,
+// hydrateResults fills the text, metadata and position of vector hits from Postgres,
 // the only place chunk text is stored, with one query for all of them. A hit
 // whose chunk is gone, or whose document is not ready (still processing,
 // failed or deleted), is dropped. Keyword hits already carry their text, and
 // graph hits have no chunk ID; both pass through unchanged.
-func (s *SearchService) hydrateResults(ctx context.Context, results []*vectorstore.SearchResult) []*vectorstore.SearchResult {
+func (s *SearchService) hydrateResults(ctx context.Context, results []*vectorstore.SearchResult) ([]*vectorstore.SearchResult, error) {
 	if s.chunkRepo == nil {
-		return results
+		return results, nil
 	}
 	var ids []string
 	for _, r := range results {
@@ -222,7 +246,7 @@ func (s *SearchService) hydrateResults(ctx context.Context, results []*vectorsto
 		}
 	}
 	if len(ids) == 0 {
-		return results
+		return results, nil
 	}
 
 	chunks, err := s.chunkRepo.ListSearchableByIDs(ctx, ids)
@@ -247,13 +271,14 @@ func (s *SearchService) hydrateResults(ctx context.Context, results []*vectorsto
 			}
 			r.Content = c.Content
 			r.Metadata = c.Metadata
+			r.ChunkIndex = c.ChunkIndex
 		}
 		kept = append(kept, r)
 	}
 	if dropped > 0 {
 		trace.Logf(ctx, "Dropped %d vector hits whose chunk is gone or not ready", dropped)
 	}
-	return kept
+	return kept, err
 }
 
 // needsHydration reports whether r is a vector hit still waiting for its text.
@@ -272,6 +297,7 @@ func fuseRRF(sources ...[]*vectorstore.SearchResult) []*vectorstore.SearchResult
 		score  float64
 	}
 	fused := map[string]*entry{}
+	var order []*entry // first seen first, so ties keep the source order
 
 	for _, source := range sources {
 		ranked := append([]*vectorstore.SearchResult(nil), source...)
@@ -287,20 +313,21 @@ func fuseRRF(sources ...[]*vectorstore.SearchResult) []*vectorstore.SearchResult
 			if e == nil {
 				e = &entry{result: r}
 				fused[key] = e
+				order = append(order, e)
 			}
 			e.score += 1.0 / (k + float64(rank+1))
 		}
 	}
 
-	results := make([]*vectorstore.SearchResult, 0, len(fused))
-	for _, e := range fused {
+	results := make([]*vectorstore.SearchResult, 0, len(order))
+	for _, e := range order {
 		r := e.result
 		r.Score = e.score
 		r.OriginalScore = e.score
 		results = append(results, r)
 	}
 
-	sort.Slice(results, func(i, j int) bool {
+	sort.SliceStable(results, func(i, j int) bool {
 		return results[i].Score > results[j].Score
 	})
 
@@ -308,14 +335,10 @@ func fuseRRF(sources ...[]*vectorstore.SearchResult) []*vectorstore.SearchResult
 }
 
 // keywordSearch performs PostgreSQL full-text search and converts results to SearchResult
-func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) []*vectorstore.SearchResult {
+func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]*vectorstore.SearchResult, error) {
 	ftResults, err := s.chunkRepo.FullTextSearch(ctx, query, kbIDs, docIDs, topK)
-	if err != nil {
-		trace.Logf(ctx, "Keyword search error: %v", err)
-		return nil
-	}
-	if len(ftResults) == 0 {
-		return nil
+	if err != nil || len(ftResults) == 0 {
+		return nil, err
 	}
 
 	normalized := normalizeKeywordScores(ftResults)
@@ -334,7 +357,7 @@ func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs, 
 			MatchType:       "keyword",
 		})
 	}
-	return results
+	return results, nil
 }
 
 // fuzzySearch matches query words that no chunk contains (typos, partial

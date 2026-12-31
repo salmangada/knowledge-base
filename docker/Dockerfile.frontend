@@ -19,6 +19,7 @@ RUN echo 'server { \
     location / { \
         try_files $uri $uri/ /index.html; \
     } \
+    client_max_body_size 0; \
     location /api/ { \
         proxy_pass http://app:8080; \
         proxy_set_header Host $host; \

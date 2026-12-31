@@ -178,16 +178,6 @@ func (s *ChatService) gatherDocuments(ctx context.Context, pCtx *chatPipelineCon
 	}
 }
 
-// joinChunks returns the document's text: its chunks in order, without the
-// overlap between neighbours.
-func joinChunks(chunks []*models.Chunk) string {
-	var text string
-	for _, c := range chunks {
-		text = concatNoOverlap(text, c.Content)
-	}
-	return text
-}
-
 func hitIDs(hits []*vectorstore.SearchResult) []string {
 	ids := make([]string, 0, len(hits))
 	for _, h := range hits {
@@ -335,8 +325,8 @@ func spreadOrder(n int) []int {
 	return order
 }
 
-// replyDirectly answers without retrieval or a model call (a clarifying
-// question) and saves the turn like any other answer. Follow-ups go in the
+// replyDirectly answers without a model call: a clarifying question, or that
+// nothing was found. Follow-ups go in the
 // same :::followups block the answer model writes, so the UI shows them as
 // buttons and StripFollowups keeps them out of later history.
 func (s *ChatService) replyDirectly(ctx context.Context, pCtx *chatPipelineContext, text string, followups []string) error {
@@ -345,10 +335,6 @@ func (s *ChatService) replyDirectly(ctx context.Context, pCtx *chatPipelineConte
 	}
 	pCtx.response.WriteString(text)
 	pCtx.eventBus.Emit(ctx, event.Event{Type: event.EventChatStream, Data: event.StreamData{Content: text}})
-	pCtx.eventBus.Emit(ctx, event.Event{Type: event.EventChatComplete, Data: event.StreamData{Done: true}})
-	if err := s.saveMessages(context.Background(), pCtx); err != nil {
-		trace.Logf(ctx, "Failed to save messages: %v", err)
-	}
 	return nil
 }
 

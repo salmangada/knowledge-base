@@ -205,8 +205,10 @@ func (s *ChatService) wholeDocumentText(ctx context.Context, docID string, budge
 		return "", false
 	}
 	var text string
+	var prev *models.Chunk
 	for _, c := range chunks { // ListByDocumentID returns chunk_index order
-		text = concatNoOverlap(text, c.Content)
+		text = appendChunk(text, prev, c)
+		prev = c
 		if len(text) > wholeDocMaxChars || len(text) > budget {
 			return "", false
 		}

@@ -1,0 +1,147 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/salman/knowledge-base/internal/config"
+	"github.com/salman/knowledge-base/internal/evaldata"
+	"github.com/salman/knowledge-base/internal/models"
+	"github.com/salman/knowledge-base/internal/repository"
+	"github.com/salman/knowledge-base/internal/vectorstore"
+)
+
+// fakeIndex is a vector index that returns hits (chunk IDs, best first) or err.
+type fakeIndex struct {
+	hits []string
+	err  error
+}
+
+func (f *fakeIndex) Search(_ context.Context, _ int, _ []float32, topK int, _ float64, kbID string, _ ...string) ([]*vectorstore.SearchResult, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	var out []*vectorstore.SearchResult
+	for i, id := range f.hits {
+		if i == topK {
+			break
+		}
+		doc, _, _ := strings.Cut(id, "-")
+		out = append(out, &vectorstore.SearchResult{ID: id, ChunkID: id, DocumentID: doc, KnowledgeBaseID: kbID, Score: 1 - float64(i)/100})
+	}
+	return out, nil
+}
+
+// corpus is an in-memory chunk store; keyword search finds nothing, or fails
+// with keywordErr.
+type corpus struct {
+	windowRepo
+	keywordErr error
+}
+
+func (c *corpus) ListSearchableByIDs(_ context.Context, ids []string) ([]*models.Chunk, error) {
+	var out []*models.Chunk
+	for _, ch := range c.chunks {
+		if containsString(ids, ch.ID) {
+			out = append(out, ch)
+		}
+	}
+	return out, nil
+}
+
+func (c *corpus) ListByIDs(ctx context.Context, ids []string) ([]*models.Chunk, error) {
+	return c.ListSearchableByIDs(ctx, ids)
+}
+
+func (c *corpus) ListByDocumentID(_ context.Context, doc string) ([]*models.Chunk, error) {
+	var out []*models.Chunk
+	for _, ch := range c.chunks {
+		if ch.DocumentID == doc {
+			out = append(out, ch)
+		}
+	}
+	return out, nil
+}
+
+func (c *corpus) FullTextSearch(context.Context, string, []string, []string, int) ([]repository.FullTextResult, error) {
+	return nil, c.keywordErr
+}
+
+func (c *corpus) FuzzySearch(context.Context, string, []string, []string, int) ([]string, []repository.FullTextResult, error) {
+	return nil, nil, c.keywordErr
+}
+
+// searchOver builds a search service over index and repo whose embedding
+// provider answers with embedStatus.
+func searchOver(t *testing.T, index vectorIndex, repo repository.ChunkRepository, embedStatus int) *SearchService {
+	t.Helper()
+	var hits int32
+	srv := openAIFake(t, &hits, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(embedStatus)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"index": 0, "embedding": []float32{1, 2, 3}}}})
+	})
+	cfg := &config.Config{}
+	cfg.Conversation.EmbeddingTopK = 20
+	cfg.Conversation.RerankTopK = 16
+	return &SearchService{embedding: newOpenAIEmbedder(srv.URL, false), qdrant: index, chunkRepo: repo, config: cfg}
+}
+
+func TestScoreContext(t *testing.T) {
+	// Long chunks, and more of them than are sent whole, so the context is
+	// exactly the hits.
+	var chunks []*models.Chunk
+	for i, c := range docChunks("a", 14) {
+		c.Content = strings.Repeat(string(rune('a'+i))+"filler ", 60) + " fact" + string(rune('a'+i))
+		chunks = append(chunks, c)
+	}
+	repo := &corpus{windowRepo: windowRepo{chunks: chunks}}
+	search := searchOver(t, &fakeIndex{hits: []string{"a-3", "a-7"}}, repo, http.StatusOK)
+	svc := &ChatService{searchSvc: search, chunkRepo: repo, config: search.config}
+	data := evaldata.Dataset{DefaultKBIDs: []string{"kb"}, Queries: []evaldata.EvalQuery{
+		{Query: "in context", Evidence: []string{"factd"}}, // chunk 3
+		{Query: "not found", Evidence: []string{"factz"}},
+	}}
+	report := &EvalReport{Results: []EvalQueryResult{{Query: "in context"}, {Query: "not found"}}}
+
+	if err := svc.ScoreContext(context.Background(), data, report); err != nil {
+		t.Fatal(err)
+	}
+
+	m := report.Context
+	if m == nil || m.Evaluated != 2 || m.Hits != 1 || m.HitAt20 != 1 || m.HitAt50 != 1 {
+		t.Fatalf("metrics = %+v, want 1 of 2 hits at every depth", m)
+	}
+	if want := len(chunks[3].Content) + len(chunks[7].Content); m.AvgChars != want {
+		t.Errorf("average context = %d chars, want %d", m.AvgChars, want)
+	}
+	if !report.Results[0].ContextHit || report.Results[1].ContextHit {
+		t.Errorf("per-question hits = %+v", report.Results)
+	}
+}
+
+func TestScoreContext_SearchFailureIsAnError(t *testing.T) {
+	repo := &corpus{}
+	search := searchOver(t, &fakeIndex{err: errors.New("down")}, repo, http.StatusUnauthorized)
+	svc := &ChatService{searchSvc: search, chunkRepo: repo, config: search.config}
+	data := evaldata.Dataset{DefaultKBIDs: []string{"kb"}, Queries: []evaldata.EvalQuery{{Query: "q", Evidence: []string{"x"}}}}
+
+	if err := svc.ScoreContext(context.Background(), data, &EvalReport{Results: make([]EvalQueryResult, 1)}); err == nil {
+		t.Fatal("a failed search must not be scored as a miss")
+	}
+}
+
+func TestRepeatedShare(t *testing.T) {
+	r := func(s string) *vectorstore.SearchResult { return &vectorstore.SearchResult{Content: s} }
+	words := "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
+	if got := repeatedShare([]*vectorstore.SearchResult{r(words), r("something else entirely that shares no run of words with the first one")}); got != 0 {
+		t.Errorf("distinct passages: %v, want 0", got)
+	}
+	if got := repeatedShare([]*vectorstore.SearchResult{r(words), r(words)}); got != 0.5 {
+		t.Errorf("the same passage twice: %v, want 0.5", got)
+	}
+}

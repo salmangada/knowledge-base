@@ -22,12 +22,14 @@ type Tolerance struct {
 	MAP     float64 `json:"map"`
 	HitAt1  int     `json:"hit_at_1"`
 	HitAt5  int     `json:"hit_at_5"`
+	// ContextHits is for questions whose evidence reaches the answer model.
+	ContextHits int `json:"context_hits"`
 }
 
 // DefaultTolerance absorbs tiny run-to-run noise. On 100 questions, one
 // question moving from rank 1 to rank 2 costs about 0.005 MRR.
 func DefaultTolerance() Tolerance {
-	return Tolerance{MRR: 0.02, NDCGAt5: 0.02, MAP: 0.02, HitAt1: 2, HitAt5: 1}
+	return Tolerance{MRR: 0.02, NDCGAt5: 0.02, MAP: 0.02, HitAt1: 2, HitAt5: 1, ContextHits: 1}
 }
 
 // Baseline is the committed result the gate compares against.
@@ -40,6 +42,11 @@ type Baseline struct {
 	// Ranks maps each question to the rank of its first relevant passage
 	// (0 = not in the top 5), so a failure can name the questions that moved.
 	Ranks map[string]int `json:"ranks"`
+	// Context is nil in baselines made before the context was scored.
+	Context *service.ContextMetrics `json:"context,omitempty"`
+	// ContextMissed lists the questions whose evidence did not reach the
+	// answer model.
+	ContextMissed []string `json:"context_missed,omitempty"`
 }
 
 // NewBaseline records report as the new baseline. An existing tolerance is
@@ -52,12 +59,17 @@ func NewBaseline(report service.EvalReport, dataset, model string, tol Tolerance
 		Tolerance:      tol,
 		Metrics:        report.Retrieval,
 		Ranks:          make(map[string]int, len(report.Results)),
+		Context:        report.Context,
 	}
 	for _, r := range report.Results {
 		if r.Error == "" {
 			b.Ranks[r.Query] = r.FirstRelevantRank
+			if report.Context != nil && !r.ContextHit {
+				b.ContextMissed = append(b.ContextMissed, r.Query)
+			}
 		}
 	}
+	sort.Strings(b.ContextMissed)
 	return b
 }
 
@@ -114,6 +126,9 @@ type Verdict struct {
 	Rows      []MetricRow
 	Regressed []QueryChange
 	Improved  []QueryChange
+	// ContextLost are questions whose evidence reached the answer model in
+	// the baseline and no longer does.
+	ContextLost []string
 }
 
 // Compare decides whether report is good enough against baseline b.
@@ -164,6 +179,7 @@ func Compare(b Baseline, report service.EvalReport, model string) Verdict {
 		Current: fmt.Sprintf("%.3f", cur.PrecisionAt5), Change: signed(cur.PrecisionAt5 - base.PrecisionAt5),
 		Pass: true,
 	})
+	v.compareContext(b, report)
 
 	for _, r := range report.Results {
 		before, known := b.Ranks[r.Query]
@@ -179,6 +195,53 @@ func Compare(b Baseline, report service.EvalReport, model string) Verdict {
 	}
 	sort.SliceStable(v.Regressed, func(i, j int) bool { return rankKey(v.Regressed[i].After) > rankKey(v.Regressed[j].After) })
 	return v
+}
+
+// compareContext adds the context scores. Only the hits are gated, and only
+// when the baseline has them.
+func (v *Verdict) compareContext(b Baseline, report service.EvalReport) {
+	cur, base := report.Context, b.Context
+	if cur == nil {
+		return
+	}
+	row := func(name, before, after, change string) *MetricRow {
+		if base == nil {
+			before, change = "—", ""
+		}
+		v.Rows = append(v.Rows, MetricRow{Name: name, Baseline: before, Current: after, Change: change, Pass: true})
+		return &v.Rows[len(v.Rows)-1]
+	}
+	old := service.ContextMetrics{}
+	if base != nil {
+		old = *base
+	}
+	hits := func(name string, before, after int) *MetricRow {
+		return row(name, fmt.Sprintf("%d/%d", before, old.Evaluated), fmt.Sprintf("%d/%d", after, cur.Evaluated), fmt.Sprintf("%+d", after-before))
+	}
+
+	gated := hits("Context hit", old.Hits, cur.Hits)
+	if base != nil {
+		gated.Gated = true
+		gated.Pass = cur.Hits >= old.Hits-b.Tolerance.ContextHits
+		v.Pass = v.Pass && gated.Pass
+	}
+	hits("Hit@20", old.HitAt20, cur.HitAt20)
+	hits("Hit@50", old.HitAt50, cur.HitAt50)
+	row("Context size (chars)", fmt.Sprint(old.AvgChars), fmt.Sprint(cur.AvgChars), fmt.Sprintf("%+d", cur.AvgChars-old.AvgChars))
+	row("Repeated text", fmt.Sprintf("%.1f%%", 100*old.RepeatedShare), fmt.Sprintf("%.1f%%", 100*cur.RepeatedShare), fmt.Sprintf("%+.1f%%", 100*(cur.RepeatedShare-old.RepeatedShare)))
+
+	if base == nil {
+		return
+	}
+	missed := make(map[string]bool, len(b.ContextMissed))
+	for _, q := range b.ContextMissed {
+		missed[q] = true
+	}
+	for _, r := range report.Results {
+		if _, known := b.Ranks[r.Query]; known && r.Error == "" && !r.ContextHit && !missed[r.Query] {
+			v.ContextLost = append(v.ContextLost, r.Query)
+		}
+	}
 }
 
 // worse reports whether a question ranked worse after than before (0 means
@@ -244,6 +307,12 @@ func (v Verdict) Markdown() string {
 	}
 	writeChanges("Questions that got worse", v.Regressed)
 	writeChanges("Questions that got better", v.Improved)
+	if len(v.ContextLost) > 0 {
+		fmt.Fprintf(&sb, "\n**Evidence no longer reaches the answer model (%d)**\n\n", len(v.ContextLost))
+		for _, q := range v.ContextLost {
+			fmt.Fprintf(&sb, "- %s\n", q)
+		}
+	}
 	if !v.Pass {
 		sb.WriteString("\nIf the drop is intended (for example a deliberate trade-off), run `make eval-baseline`, commit `internal/evaldata/gate/baseline.json`, and explain the change in the pull request.\n")
 	}

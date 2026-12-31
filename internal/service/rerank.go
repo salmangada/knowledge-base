@@ -378,7 +378,7 @@ func truncate(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "..."
+	return strings.ToValidUTF8(s[:maxLen], "") + "..." // no half character at the cut
 }
 
 // enrichedPassage combines the chunk text with its section and generated

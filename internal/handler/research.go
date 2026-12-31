@@ -78,14 +78,7 @@ func (h *ResearchHandler) Chat(c *gin.Context) {
 
 	eventBus := event.NewEventBus()
 
-	go func() {
-		if err := h.researchSvc.StreamResearch(ctx, researchReq, eventBus); err != nil {
-			eventBus.Emit(ctx, event.Event{
-				Type: event.EventChatError,
-				Data: event.ErrorData{Message: err.Error()},
-			})
-		}
-	}()
-
-	event.StreamToSSE(c, eventBus)
+	event.StreamToSSE(c, eventBus, func() error {
+		return h.researchSvc.StreamResearch(ctx, researchReq, eventBus)
+	})
 }

@@ -2,11 +2,9 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/salman/knowledge-base/internal/trace"
-	"sort"
 	"strings"
 	"time"
 
@@ -165,6 +163,18 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 		return fmt.Errorf("load history: %w", err)
 	}
 
+	// The question is saved first and the answer however it ends, so a stop,
+	// a closed tab or an error loses neither.
+	s.saveQuestion(ctx, pCtx)
+	err := s.answer(ctx, pCtx)
+	s.saveAnswer(ctx, pCtx, answerStatus(ctx, err))
+	return err
+}
+
+// answer plans, gathers context for and streams the answer to one question.
+func (s *ChatService) answer(ctx context.Context, pCtx *chatPipelineContext) error {
+	eventBus := pCtx.eventBus
+
 	// Stage 2: Plan the answer: a lookup, a summary, a comparison or a
 	// clarifying question, and over which documents. For follow-ups this also
 	// makes the question self-contained (it replaces the rewrite call).
@@ -186,11 +196,19 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 			// answering without context.
 			trace.Logf(ctx, "No document context gathered; falling back to lookup")
 			pCtx.taskNote = ""
-			s.runLookup(ctx, pCtx)
+			if err := s.runLookup(ctx, pCtx); err != nil {
+				return err
+			}
 		}
 
 	default:
-		s.runLookup(ctx, pCtx)
+		if err := s.runLookup(ctx, pCtx); err != nil {
+			return err
+		}
+	}
+
+	if len(pCtx.rerankResults) == 0 && len(pCtx.request.KnowledgeBaseIDs) > 0 && !isSmallTalk(pCtx.request.Query) {
+		return s.replyNothingFound(ctx, pCtx)
 	}
 
 	// Emit references (with document titles so the UI can label sources)
@@ -207,32 +225,20 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	emitThinking(ctx, eventBus, "Writing the answer")
 
 	// Stage 7: Stream LLM response
-	if err := s.streamGenerate(ctx, pCtx); err != nil {
-		if IsReadinessError(err) {
-			return err // short Settings hint, shown as is
-		}
-		return fmt.Errorf("generate: %w", err)
-	}
-
-	// Stage 8: Save messages (use background context to avoid cancellation)
-	if err := s.saveMessages(context.Background(), pCtx); err != nil {
-		trace.Logf(ctx, "Failed to save messages: %v", err)
-	}
-
-	return nil
+	return s.streamGenerate(ctx, pCtx)
 }
 
 // runLookup is the search path: hybrid search over the plan's scope, earlier
 // answers' sources, rerank, neighbour expansion, top-K and whole small
-// documents.
-func (s *ChatService) runLookup(ctx context.Context, pCtx *chatPipelineContext) {
+// documents. It fails when the knowledge bases could not be searched.
+func (s *ChatService) runLookup(ctx context.Context, pCtx *chatPipelineContext) error {
 	eventBus := pCtx.eventBus
 
 	// Stage 3: Hybrid search (vector + keyword + graph)
 	if len(pCtx.request.KnowledgeBaseIDs) > 0 {
 		emitThinking(ctx, eventBus, "Searching your knowledge base")
 		if err := s.search(ctx, pCtx); err != nil {
-			trace.Logf(ctx, "Search failed: %v", err)
+			return searchError(ctx, err)
 		}
 	}
 
@@ -250,13 +256,16 @@ func (s *ChatService) runLookup(ctx context.Context, pCtx *chatPipelineContext) 
 		pCtx.rerankResults = pCtx.searchResults
 	}
 
-	// Stage 4.5: Merge & Expand short chunks with neighbors
-	s.mergeAndExpandChunks(ctx, pCtx)
+	s.assembleContext(ctx, pCtx)
+	return nil
+}
 
-	// Stage 5: Filter top-K
+// assembleContext turns the ranked hits into the passages the answer model
+// gets: neighbours added, cut to top-K and the budget, and short documents
+// sent whole.
+func (s *ChatService) assembleContext(ctx context.Context, pCtx *chatPipelineContext) {
+	s.buildPassages(ctx, pCtx)
 	s.filterTopK(pCtx)
-
-	// Stage 5.5: Send short documents whole instead of as fragments
 	s.expandSmallDocuments(ctx, pCtx)
 }
 
@@ -274,13 +283,7 @@ func (s *ChatService) loadHistory(ctx context.Context, pCtx *chatPipelineContext
 	// Store raw messages for history reference extraction
 	pCtx.rawMessages = messages
 
-	pCtx.history = make([]llm.Message, 0, len(messages))
-	for _, msg := range messages {
-		pCtx.history = append(pCtx.history, llm.Message{
-			Role:    string(msg.Role),
-			Content: StripFollowups(msg.Content),
-		})
-	}
+	pCtx.history = modelHistory(messages, s.config.Conversation.HistoryBudgetChars)
 
 	return nil
 }
@@ -354,122 +357,6 @@ func (s *ChatService) rerank(ctx context.Context, pCtx *chatPipelineContext) err
 	pCtx.rerankResults = reranked
 	trace.Logf(ctx, "Rerank: %d -> %d results", len(pCtx.searchResults), len(reranked))
 	return nil
-}
-
-// mergeAndExpandChunks expands short chunks with neighboring content
-// and merges adjacent chunks from the same document.
-func (s *ChatService) mergeAndExpandChunks(ctx context.Context, pCtx *chatPipelineContext) {
-	if len(pCtx.rerankResults) == 0 || s.chunkRepo == nil {
-		return
-	}
-
-	const (
-		minLen         = 350 // Minimum content length in chars
-		maxLen         = 850 // Maximum merged content length
-		neighborRadius = 2   // chunks read on each side of a short chunk
-	)
-
-	// Step 1: Expand short chunks with the chunks around them. One query loads
-	// the window of every short hit; walking prev/next links instead cost a
-	// round trip per neighbour, one after another.
-	var short []*vectorstore.SearchResult
-	var shortIDs []string
-	for _, result := range pCtx.rerankResults {
-		if len(result.Content) >= minLen || result.DocumentID == "" || result.ChunkID == "" {
-			continue
-		}
-		short = append(short, result)
-		shortIDs = append(shortIDs, result.ChunkID)
-	}
-	if len(short) > 0 {
-		window, err := s.chunkRepo.ListWindows(ctx, shortIDs, neighborRadius)
-		if err != nil {
-			trace.Logf(ctx, "Loading neighbours of %d short chunks failed: %v", len(short), err)
-		}
-		byID := make(map[string]*models.Chunk, len(window))
-		byDoc := make(map[string][]*models.Chunk)
-		for _, c := range window {
-			byID[c.ID] = c
-			byDoc[c.DocumentID] = append(byDoc[c.DocumentID], c) // in chunk_index order
-		}
-
-		for _, result := range short {
-			base, ok := byID[result.ChunkID]
-			if !ok {
-				continue
-			}
-			var merged string
-			for _, c := range byDoc[base.DocumentID] {
-				if c.ChunkIndex < base.ChunkIndex-neighborRadius || c.ChunkIndex > base.ChunkIndex+neighborRadius || c.Content == "" {
-					continue
-				}
-				merged = concatNoOverlap(merged, c.Content)
-				if len(merged) > maxLen {
-					merged = merged[:maxLen]
-					break
-				}
-			}
-
-			if merged != "" && len(merged) > len(result.Content) {
-				trace.Logf(ctx, "Expanded chunk %s: %d -> %d chars", result.ChunkID, len(result.Content), len(merged))
-				result.Content = merged
-			}
-		}
-	}
-
-	// Step 2: Merge adjacent chunks from the same document
-	// Group by document ID
-	type docChunk struct {
-		result *vectorstore.SearchResult
-		idx    int // original index
-	}
-	docGroups := make(map[string][]docChunk)
-	for i, r := range pCtx.rerankResults {
-		if r.DocumentID != "" {
-			docGroups[r.DocumentID] = append(docGroups[r.DocumentID], docChunk{result: r, idx: i})
-		}
-	}
-
-	removeSet := make(map[int]bool)
-	for _, chunks := range docGroups {
-		if len(chunks) < 2 {
-			continue
-		}
-		// Sort by ChunkIndex
-		sort.Slice(chunks, func(i, j int) bool {
-			return chunks[i].result.ChunkIndex < chunks[j].result.ChunkIndex
-		})
-
-		// Merge consecutive chunks (ChunkIndex difference of 1)
-		for i := 0; i < len(chunks)-1; i++ {
-			curr := chunks[i]
-			next := chunks[i+1]
-			if next.result.ChunkIndex-curr.result.ChunkIndex == 1 {
-				// Merge next into curr
-				merged := curr.result.Content + "\n" + next.result.Content
-				if len(merged) <= maxLen {
-					curr.result.Content = merged
-					if next.result.Score > curr.result.Score {
-						curr.result.Score = next.result.Score
-					}
-					removeSet[next.idx] = true
-					trace.Logf(ctx, "Merged adjacent chunks %d and %d from doc %s",
-						curr.result.ChunkIndex, next.result.ChunkIndex, curr.result.DocumentID)
-				}
-			}
-		}
-	}
-
-	// Remove merged duplicates
-	if len(removeSet) > 0 {
-		var filtered []*vectorstore.SearchResult
-		for i, r := range pCtx.rerankResults {
-			if !removeSet[i] {
-				filtered = append(filtered, r)
-			}
-		}
-		pCtx.rerankResults = filtered
-	}
 }
 
 func (s *ChatService) filterTopK(pCtx *chatPipelineContext) {
@@ -630,14 +517,12 @@ func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineCont
 		return err
 	}
 
+	done := false
 	for chunk := range stream {
 		if chunk.Error != nil {
-			pCtx.eventBus.Emit(ctx, event.Event{
-				Type: event.EventChatError,
-				Data: event.ErrorData{Message: chunk.Error.Error()},
-			})
 			return chunk.Error
 		}
+		done = done || chunk.Done
 
 		if chunk.Content != "" {
 			pCtx.response.WriteString(chunk.Content)
@@ -646,63 +531,12 @@ func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineCont
 				Data: event.StreamData{Content: chunk.Content, Done: false},
 			})
 		}
-
-		if chunk.Done {
-			pCtx.eventBus.Emit(ctx, event.Event{
-				Type: event.EventChatComplete,
-				Data: event.StreamData{Content: "", Done: true},
-			})
-		}
 	}
 
+	if !done && ctx.Err() != nil {
+		return ctx.Err() // some providers end a cancelled stream without an error
+	}
 	return nil
-}
-
-func (s *ChatService) saveMessages(ctx context.Context, pCtx *chatPipelineContext) error {
-	// Save user message
-	userMsg := &models.Message{
-		ID:         uuid.New().String(),
-		SessionID:  pCtx.request.SessionID,
-		Role:       models.RoleUser,
-		Content:    pCtx.request.Query,
-		References: "[]",
-	}
-	if err := s.messageRepo.Create(ctx, userMsg); err != nil {
-		return err
-	}
-
-	// Touch the session so the most recently active chat sorts first, and
-	// auto-title it on the first message.
-	if session, err := s.sessionRepo.GetByID(ctx, pCtx.request.SessionID); err == nil {
-		if len(pCtx.history) == 0 {
-			title := []rune(pCtx.request.Query)
-			if len(title) > 60 {
-				title = append(title[:57], []rune("...")...)
-			}
-			session.Title = string(title)
-		}
-		if err := s.sessionRepo.Update(ctx, session); err != nil {
-			trace.Logf(ctx, "Failed to update session: %v", err)
-		}
-	}
-
-	// Build references JSON for assistant message
-	refsJSON := "[]"
-	if len(pCtx.references) > 0 {
-		if data, err := json.Marshal(pCtx.references); err == nil {
-			refsJSON = string(data)
-		}
-	}
-
-	// Save assistant message
-	assistantMsg := &models.Message{
-		ID:         uuid.New().String(),
-		SessionID:  pCtx.request.SessionID,
-		Role:       models.RoleAssistant,
-		Content:    pCtx.response.String(),
-		References: refsJSON,
-	}
-	return s.messageRepo.Create(ctx, assistantMsg)
 }
 
 // buildReferences converts the final ranked results into reference items and
@@ -819,8 +653,9 @@ func (s *ChatService) DeleteSession(ctx context.Context, userID, sessionID strin
 	if _, err := s.ownedSession(ctx, userID, sessionID); err != nil {
 		return err
 	}
-	if err := s.messageRepo.DeleteBySessionID(ctx, sessionID); err != nil {
+	// The session first: from then on a running answer can't be saved into it.
+	if err := s.sessionRepo.Delete(ctx, sessionID); err != nil {
 		return err
 	}
-	return s.sessionRepo.Delete(ctx, sessionID)
+	return s.messageRepo.DeleteBySessionID(ctx, sessionID)
 }

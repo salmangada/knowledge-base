@@ -17,6 +17,8 @@ type EvalJobRepository interface {
 	// Delete removes a finished (completed or failed) job of the user. It
 	// reports false when there is no such job.
 	Delete(ctx context.Context, id, userID string) (bool, error)
+	// FailInterrupted marks queued or running jobs failed and returns how many.
+	FailInterrupted(ctx context.Context, reason string) (int64, error)
 }
 
 type evalJobRepository struct {
@@ -76,4 +78,15 @@ func (r *evalJobRepository) Delete(ctx context.Context, id, userID string) (bool
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+func (r *evalJobRepository) FailInterrupted(ctx context.Context, reason string) (int64, error) {
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE eval_jobs
+		   SET status = 'failed', error = $1, updated_at = NOW()
+		 WHERE status IN ('pending', 'processing')`, reason)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

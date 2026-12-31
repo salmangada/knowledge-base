@@ -34,6 +34,10 @@ function parseReferences(raw: unknown): ReferenceItem[] | undefined {
   return undefined
 }
 
+function failedText(content: string): string {
+  return content ? 'An error cut this answer short.' : 'This answer failed. Ask again to retry.'
+}
+
 export const useChatStore = defineStore('chat', () => {
   const sessions = ref<Session[]>([])
   const currentSession = ref<Session | null>(null)
@@ -90,6 +94,8 @@ export const useChatStore = defineStore('chat', () => {
           role: m.role,
           content: m.content,
           sources: refs && refs.length ? referencesToSources(refs) : undefined,
+          stopped: m.status === 'stopped' || undefined,
+          error: m.status === 'failed' ? failedText(m.content) : undefined,
         }
       })
     } catch (err) {
@@ -143,7 +149,16 @@ export const useChatStore = defineStore('chat', () => {
     streamingSessionId.value = sessionId
     touchSession(sessionId)
 
+    // The server names a new chat when it saves the question, before its first event.
+    let titleKnown = !isFirstMessage
+    const refreshTitle = () => {
+      if (titleKnown) return
+      titleKnown = true
+      refreshSessionTitle(sessionId)
+    }
+
     const done = () => {
+      refreshTitle()
       finishSteps(assistant)
       if (streamingSessionId.value === sessionId) streamingSessionId.value = null
       abortController = null
@@ -153,17 +168,17 @@ export const useChatStore = defineStore('chat', () => {
       sessionId,
       { query, knowledge_base_ids: kbIds, model, provider },
       {
-        onThinking: (label) => label && pushStep(assistant, label),
+        onThinking: (label) => {
+          refreshTitle()
+          if (label) pushStep(assistant, label)
+        },
         onStream: (content) => {
           assistant.content += content
         },
         onReferences: (data) => {
           assistant.sources = referencesToSources(data.references)
         },
-        onComplete: () => {
-          done()
-          if (isFirstMessage) refreshSessionTitle(sessionId)
-        },
+        onComplete: done,
         onError: (error) => {
           assistant.error = error
           done()
@@ -193,7 +208,10 @@ export const useChatStore = defineStore('chat', () => {
       abortController = null
     }
     const last = messages.value[messages.value.length - 1]
-    if (last && streaming.value) finishSteps(last)
+    if (last && streaming.value) {
+      finishSteps(last)
+      last.stopped = true
+    }
     streamingSessionId.value = null
   }
 

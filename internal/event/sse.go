@@ -3,8 +3,12 @@ package event
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"runtime/debug"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -14,65 +18,101 @@ type SSEResponse struct {
 	Data interface{} `json:"data"`
 }
 
-func StreamToSSE(c *gin.Context, eventBus *EventBus) {
+// keepAliveInterval is how often a comment is sent, so proxies do not close
+// a stream that waits for the model.
+var keepAliveInterval = 15 * time.Second
+
+// sseEvents maps the events a pipeline emits to the names the client knows.
+var sseEvents = map[EventType]string{
+	EventChatStream: "stream",
+	EventReferences: "references",
+	EventThinking:   "thinking",
+	EventWebSources: "web_sources",
+}
+
+// StreamToSSE runs pipeline and sends the events it emits on eventBus to the
+// client. It alone ends the stream: with one "complete" event when pipeline
+// returns nil, else with one "error" event.
+func StreamToSSE(c *gin.Context, eventBus *EventBus, pipeline func() error) {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 
-	done := make(chan struct{})
-	clientGone := c.Request.Context().Done()
-
-	writeSSE := func(eventType string, data interface{}) {
-		payload, err := json.Marshal(SSEResponse{
-			Type: eventType,
-			Data: data,
+	w := &sseWriter{c: c}
+	defer w.close()
+	defer eventBus.Clear()
+	for eventType, name := range sseEvents {
+		eventBus.On(eventType, func(_ context.Context, evt Event) error {
+			w.event(name, evt.Data)
+			return nil
 		})
-		if err != nil {
-			log.Printf("SSE marshal error: %v", err)
+	}
+
+	result := make(chan error, 1)
+	go func() { result <- runPipeline(pipeline) }()
+
+	ticker := time.NewTicker(keepAliveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-result:
+			if err != nil {
+				w.event("error", ErrorData{Message: err.Error()})
+			} else {
+				w.event("complete", StreamData{Done: true})
+			}
+			return
+		case <-ticker.C:
+			w.write(": keep-alive\n\n")
+		case <-c.Request.Context().Done():
+			log.Println("SSE client disconnected")
 			return
 		}
-		fmt.Fprintf(c.Writer, "event: message\ndata: %s\n\n", payload)
-		c.Writer.Flush()
 	}
+}
 
-	eventBus.On(EventChatStream, func(ctx context.Context, evt Event) error {
-		writeSSE("stream", evt.Data)
-		return nil
-	})
+// runPipeline turns a panic into an error, so one bad answer cannot stop the
+// server.
+func runPipeline(pipeline func() error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("Panic while answering: %v\n%s", p, debug.Stack())
+			err = errors.New("Something went wrong. Please try again.")
+		}
+	}()
+	return pipeline()
+}
 
-	eventBus.On(EventReferences, func(ctx context.Context, evt Event) error {
-		writeSSE("references", evt.Data)
-		return nil
-	})
+// sseWriter serialises writes from the pipeline and the request goroutine,
+// and drops those made after the request ended.
+type sseWriter struct {
+	mu     sync.Mutex
+	c      *gin.Context
+	closed bool
+}
 
-	eventBus.On(EventThinking, func(ctx context.Context, evt Event) error {
-		writeSSE("thinking", evt.Data)
-		return nil
-	})
-
-	eventBus.On(EventWebSources, func(ctx context.Context, evt Event) error {
-		writeSSE("web_sources", evt.Data)
-		return nil
-	})
-
-	eventBus.On(EventChatComplete, func(ctx context.Context, evt Event) error {
-		writeSSE("complete", evt.Data)
-		close(done)
-		return nil
-	})
-
-	eventBus.On(EventChatError, func(ctx context.Context, evt Event) error {
-		writeSSE("error", evt.Data)
-		close(done)
-		return nil
-	})
-
-	select {
-	case <-done:
-	case <-clientGone:
-		log.Println("SSE client disconnected")
+func (w *sseWriter) event(name string, data interface{}) {
+	payload, err := json.Marshal(SSEResponse{Type: name, Data: data})
+	if err != nil {
+		log.Printf("SSE marshal error: %v", err)
+		return
 	}
+	w.write(fmt.Sprintf("event: message\ndata: %s\n\n", payload))
+}
 
-	eventBus.Clear()
+func (w *sseWriter) write(frame string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	_, _ = w.c.Writer.WriteString(frame)
+	w.c.Writer.Flush()
+}
+
+func (w *sseWriter) close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
 }

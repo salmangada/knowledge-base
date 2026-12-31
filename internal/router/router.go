@@ -1,15 +1,30 @@
 package router
 
 import (
+	"log"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/salman/knowledge-base/internal/handler"
 	"github.com/salman/knowledge-base/internal/middleware"
 )
 
+// Options holds the HTTP limits and origins the router enforces.
+type Options struct {
+	CORSOrigins    []string // cross-origin callers allowed; none = same-origin only
+	MaxBodyBytes   int64    // cap for every request body except uploads
+	MaxUploadBytes int64    // cap for a document upload request
+}
+
+// privateProxies are the addresses whose X-Forwarded-For is trusted.
+var privateProxies = []string{"127.0.0.1", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"}
+
+const uploadRoute = "/api/v1/knowledge-bases/:id/documents"
+
 func NewRouter(
 	jwtSecret string,
+	opts Options,
 	authHandler *handler.AuthHandler,
 	docHandler *handler.DocumentHandler,
 	chatHandler *handler.ChatHandler,
@@ -21,9 +36,15 @@ func NewRouter(
 	deepResearchHandler *handler.DeepResearchHandler,
 ) *gin.Engine {
 	r := gin.New()
+	if err := r.SetTrustedProxies(privateProxies); err != nil {
+		log.Fatalf("trusted proxies: %v", err)
+	}
 	r.Use(gin.Recovery())
 	r.Use(middleware.RequestID())
-	r.Use(middleware.CORSMiddleware())
+	if cors := middleware.CORSMiddleware(opts.CORSOrigins); cors != nil {
+		r.Use(cors)
+	}
+	r.Use(middleware.BodyLimit(opts.MaxBodyBytes, map[string]int64{uploadRoute: opts.MaxUploadBytes}))
 
 	// Health check
 	r.GET("/health", func(c *gin.Context) {
@@ -31,8 +52,9 @@ func NewRouter(
 	})
 
 	// Public auth routes
-	r.POST("/api/v1/auth/register", authHandler.Register)
-	r.POST("/api/v1/auth/login", authHandler.Login)
+	authLimit := middleware.RateLimit(10, time.Minute)
+	r.POST("/api/v1/auth/register", authLimit, authHandler.Register)
+	r.POST("/api/v1/auth/login", authLimit, authHandler.Login)
 
 	// Protected routes
 	api := r.Group("/api/v1")

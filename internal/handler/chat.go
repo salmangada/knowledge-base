@@ -64,18 +64,9 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 
 	eventBus := event.NewEventBus()
 
-	// Start chat pipeline in background
-	go func() {
-		if err := h.chatSvc.StreamChat(ctx, chatReq, userID, eventBus); err != nil {
-			eventBus.Emit(ctx, event.Event{
-				Type: event.EventChatError,
-				Data: event.ErrorData{Message: err.Error()},
-			})
-		}
-	}()
-
-	// Stream SSE to client (blocking)
-	event.StreamToSSE(c, eventBus)
+	event.StreamToSSE(c, eventBus, func() error {
+		return h.chatSvc.StreamChat(ctx, chatReq, userID, eventBus)
+	})
 }
 
 // Session management endpoints

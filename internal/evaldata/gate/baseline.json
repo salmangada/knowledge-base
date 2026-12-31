@@ -1,29 +1,30 @@
 {
   "dataset": "golden.json (107 questions)",
   "embedding_model": "ollama/nomic-embed-text:v1.5@768",
-  "updated_at": "2026-12-30",
+  "updated_at": "2026-12-31",
   "tolerance": {
     "mrr": 0.02,
     "ndcg_at_5": 0.02,
     "map": 0.02,
     "hit_at_1": 2,
-    "hit_at_5": 1
+    "hit_at_5": 1,
+    "context_hits": 1
   },
   "metrics": {
     "evaluated": 107,
-    "hit_at_1": 74,
-    "hit_at_3": 86,
-    "hit_at_5": 93,
-    "mrr": 0.7590342679127727,
-    "precision_at_5": 0.19065420560747637,
-    "ndcg_at_5": 0.7844953637871139,
-    "map": 0.7538940809968848
+    "hit_at_1": 75,
+    "hit_at_3": 87,
+    "hit_at_5": 92,
+    "mrr": 0.7637071651090342,
+    "precision_at_5": 0.18878504672897164,
+    "ndcg_at_5": 0.78562843544266,
+    "map": 0.7585669781931464
   },
   "ranks": {
     "A chilled load reads 1.5 degrees above its range. What happens?": 1,
     "Are SMS notifications sent at night?": 1,
     "Are database schema migrations allowed on Fridays?": 1,
-    "Can I deploy a new feature on 20 December?": 4,
+    "Can I deploy a new feature on 20 December?": 5,
     "Can a booking be amended once it is in transit?": 1,
     "Can explosives be booked online?": 1,
     "Can someone work alone in the frozen chamber?": 1,
@@ -58,7 +59,7 @@
     "I smell something weird near the cooling plant, what do I do?": 4,
     "If an ARR event arrives after a POD event, does the shipment status change?": 1,
     "What are the shift timings at Site PNQ-2?": 1,
-    "What are the time limits for handling a product recall?": 2,
+    "What are the time limits for handling a product recall?": 1,
     "What changed in Kestrel version 3.1?": 1,
     "What does the milestone code OFD mean?": 1,
     "What happens if a truck waits too long for a dock door?": 2,
@@ -98,7 +99,7 @@
     "Who is allowed to enter the pharma cage?": 1,
     "Who is the general manager of Site PNQ-2?": 0,
     "Why must Kestrel consumers be idempotent?": 1,
-    "a customer is unhappy with us, how quickly do we respond?": 5,
+    "a customer is unhappy with us, how quickly do we respond?": 0,
     "a delivery came in short, who needs to know and by when?": 2,
     "anything special about shipping dangerous stuff?": 1,
     "can a client's own contract override these rules?": 1,
@@ -107,7 +108,7 @@
     "does a forklift need checking before someone drives it?": 1,
     "how do I avoid accidentally creating the same booking twice?": 1,
     "how heavy can a pallet be?": 1,
-    "how long can a frozen delivery sit around before it goes in the freezer?": 4,
+    "how long can a frozen delivery sit around before it goes in the freezer?": 2,
     "how often do the gas leak alarms get tested?": 0,
     "how often do we check that stock levels are right?": 0,
     "how warm is the fridge section supposed to be?": 0,
@@ -127,5 +128,21 @@
     "who has to approve it when a dev wants to look at live customer data?": 1,
     "who looks at tracking updates that show up really late?": 1,
     "why did the price change right before I confirmed my booking?": 1
-  }
+  },
+  "context": {
+    "evaluated": 107,
+    "hits": 101,
+    "hit_at_20": 101,
+    "hit_at_50": 101,
+    "avg_chars": 9756,
+    "repeated_share": 0.0013135160206053519
+  },
+  "context_missed": [
+    "How many employees work at Site PNQ-2?",
+    "What is the GraphQL schema of the Kestrel public API?",
+    "What is the Kestrel Booking Service's database connection pool size?",
+    "What is the price per pallet per day at Orion's Chamber A?",
+    "Which cloud region does Kestrel TMS run in?",
+    "Who is the general manager of Site PNQ-2?"
+  ]
 }

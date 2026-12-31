@@ -106,6 +106,8 @@ export interface Message {
   role: 'user' | 'assistant'
   content: string
   references?: string
+  /** How an answer ended; stopped and failed ones keep the text written so far. */
+  status?: 'complete' | 'stopped' | 'failed'
   created_at: string
 }
 

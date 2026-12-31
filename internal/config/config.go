@@ -104,8 +104,9 @@ func (d DeepResearchConfig) Warnings() []string {
 }
 
 type ServerConfig struct {
-	Port int    `mapstructure:"port"`
-	Host string `mapstructure:"host"`
+	Port        int      `mapstructure:"port"`
+	Host        string   `mapstructure:"host"`
+	CORSOrigins []string `mapstructure:"-"`
 }
 
 type ConversationConfig struct {
@@ -126,7 +127,10 @@ type ConversationConfig struct {
 	AnswerTemperature float64 `mapstructure:"answer_temperature"`
 	// ContextBudgetChars caps the passages a lookup sends to the answer
 	// model, after top-K; 0 means no cap.
-	ContextBudgetChars int     `mapstructure:"context_budget_chars"`
+	ContextBudgetChars int `mapstructure:"context_budget_chars"`
+	// HistoryBudgetChars caps the earlier conversation sent with a question.
+	// The last round is always whole; 0 means no cap.
+	HistoryBudgetChars int     `mapstructure:"history_budget_chars"`
 	KeywordThreshold   float64 `mapstructure:"keyword_threshold"`
 }
 
@@ -398,8 +402,20 @@ func Load() (*Config, error) {
 	if cfg.Server.Host == "" {
 		cfg.Server.Host = "0.0.0.0"
 	}
+	cfg.Server.CORSOrigins = splitList(getEnv("CORS_ALLOWED_ORIGINS", ""))
 
 	return cfg, nil
+}
+
+// splitList splits a comma-separated value, dropping blanks.
+func splitList(v string) []string {
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func getEnv(key, fallback string) string {

@@ -31,6 +31,7 @@ function streamingStore() {
 }
 
 beforeEach(() => {
+  chatApi.listSessions.mockReset().mockResolvedValue({ data: [] })
   setActivePinia(createPinia())
   controllers.length = 0
   chatApi.streamChat.mockImplementation(() => {
@@ -60,5 +61,63 @@ describe('chat store', () => {
     expect(store.sessions).toEqual([])
     expect(store.currentSession).toBeNull()
     expect(store.messages).toEqual([])
+  })
+})
+
+describe('how an answer ended', () => {
+  const load = async (...messages: any[]) => {
+    chatApi.getSessionMessages.mockResolvedValue({ data: { messages } })
+    const store = useChatStore()
+    await store.selectSession(session)
+    return store.messages
+  }
+
+  it('marks a stopped answer after a reload and keeps its sources', async () => {
+    const [m] = await load({
+      id: 'm1', role: 'assistant', content: 'Seven', status: 'stopped',
+      references: '[{"document_id":"d1","chunk_id":"c1","content":"x","score":1}]',
+    })
+    expect(m.stopped).toBe(true)
+    expect(m.error).toBeUndefined()
+    expect(m.sources).toHaveLength(1)
+  })
+
+  it('shows a failed answer as an error after a reload', async () => {
+    const [cut, empty] = await load(
+      { id: 'm1', role: 'assistant', content: 'Seven', status: 'failed' },
+      { id: 'm2', role: 'assistant', content: '', status: 'failed' }
+    )
+    expect(cut.error).toBe('An error cut this answer short.')
+    expect(empty.error).toBe('This answer failed. Ask again to retry.')
+  })
+
+  it('leaves complete answers alone', async () => {
+    const [m] = await load({ id: 'm1', role: 'assistant', content: 'Done', status: 'complete' })
+    expect(m.stopped).toBeUndefined()
+    expect(m.error).toBeUndefined()
+  })
+
+  it('marks the answer when the user presses stop', () => {
+    const store = streamingStore()
+    store.stopStreaming()
+    expect(store.messages[1].stopped).toBe(true)
+  })
+
+  it('names a new chat as soon as the server has the question, even if it is stopped', async () => {
+    chatApi.listSessions.mockResolvedValue({ data: [{ ...session, title: 'hi' }] })
+    const store = streamingStore()
+    const callbacks = chatApi.streamChat.mock.lastCall![2]
+    callbacks.onThinking('Searching your knowledge base')
+    callbacks.onThinking('Writing the answer')
+    store.stopStreaming()
+    await vi.waitFor(() => expect(store.sessions[0].title).toBe('hi'))
+    expect(chatApi.listSessions).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not mark a finished answer when stop is called later', () => {
+    const store = streamingStore()
+    chatApi.streamChat.mock.lastCall![2].onComplete()
+    store.stopStreaming()
+    expect(store.messages[1].stopped).toBeUndefined()
   })
 })

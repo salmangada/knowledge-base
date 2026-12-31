@@ -111,7 +111,7 @@ func (s *ResearchService) StreamResearch(ctx context.Context, req *ResearchReque
 
 	// Stage 5: Stream LLM response
 	if err := s.streamGenerate(ctx, pCtx); err != nil {
-		return fmt.Errorf("generate: %w", err)
+		return err
 	}
 
 	return nil
@@ -164,10 +164,6 @@ func (s *ResearchService) streamGenerate(ctx context.Context, pCtx *researchPipe
 
 	for chunk := range stream {
 		if chunk.Error != nil {
-			pCtx.eventBus.Emit(ctx, event.Event{
-				Type: event.EventChatError,
-				Data: event.ErrorData{Message: chunk.Error.Error()},
-			})
 			return chunk.Error
 		}
 
@@ -176,13 +172,6 @@ func (s *ResearchService) streamGenerate(ctx context.Context, pCtx *researchPipe
 			pCtx.eventBus.Emit(ctx, event.Event{
 				Type: event.EventChatStream,
 				Data: event.StreamData{Content: chunk.Content, Done: false},
-			})
-		}
-
-		if chunk.Done {
-			pCtx.eventBus.Emit(ctx, event.Event{
-				Type: event.EventChatComplete,
-				Data: event.StreamData{Content: "", Done: true},
 			})
 		}
 	}
@@ -229,6 +218,9 @@ func sanitizeHistory(history []llm.Message) []llm.Message {
 			continue
 		}
 		content := strings.TrimSpace(StripFollowups(m.Content))
+		if m.Role == "assistant" {
+			content = stripCitations(content) // numbers of an earlier search
+		}
 		if content == "" {
 			continue
 		}
