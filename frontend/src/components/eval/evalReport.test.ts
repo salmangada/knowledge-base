@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { EvalMetrics, EvalQueryResult } from '../../api/eval'
-import { METRICS, formatDelta, formatMetric, metricFraction, queryOutcome } from './evalReport'
+import type { AnswerGrade, EvalMetrics, EvalQueryResult, EvalReport } from '../../api/eval'
+import { METRICS, answerOutcome, formatDelta, formatMetric, matchesFilter, metricFraction, metricsOf, questionFilters, queryOutcome, typeLabel } from './evalReport'
 
 const q = (over: Partial<EvalQueryResult>): EvalQueryResult => ({ query: 'q', retrieved: 5, first_relevant_rank: 2, relevant: true, ...over })
 const m = (over: Partial<EvalMetrics>): EvalMetrics => ({
@@ -12,6 +12,9 @@ describe('queryOutcome', () => {
   it('classifies skipped and missed queries first', () => {
     expect(queryOutcome(q({ error: 'no kb' }), true)).toBe('skipped')
     expect(queryOutcome(q({ relevant: false }), true)).toBe('miss')
+  })
+  it('does not count a question without an answer to find as missed', () => {
+    expect(queryOutcome(q({ relevant: false, unscored: true }), true)).toBe('unscored')
   })
   it('compares ranks before and after reranking', () => {
     expect(queryOutcome(q({ reranked_first_relevant_rank: 1 }), true)).toBe('better')
@@ -37,4 +40,45 @@ describe('metric formatting', () => {
     expect(formatDelta(before, after, def('precision_at_5'))).toBe('-4 pts')
     expect(formatDelta(before, after, def('map'))).toBe('')
   })
+})
+
+describe('reports from before the answer score', () => {
+  it('leaves out the metrics they do not have', () => {
+    const report = (over: Partial<EvalMetrics>) => ({ retrieval: m(over) }) as EvalReport
+    expect(metricsOf(report({})).map((d) => d.key)).not.toContain('recall_at_5')
+    expect(metricsOf(report({ recall_at_5: 0.9 })).map((d) => d.key)).toContain('recall_at_5')
+  })
+})
+
+describe('answers', () => {
+  const graded = (over: Partial<AnswerGrade>) => q({ answer: { answer: 'a', ...over } })
+  const report = {
+    total_queries: 5, skipped: 0, retrieval: m({}),
+    results: [
+      graded({ verdict: 'correct' }),
+      graded({ verdict: 'incorrect' }),
+      graded({ verdict: 'missing' }),
+      graded({ error: 'timeout' }),
+      q({ relevant: false }),
+    ],
+  } as EvalReport
+
+  it('names the outcome of an answer', () => {
+    expect(report.results.map(answerOutcome)).toEqual(['correct', 'incorrect', 'missing', 'ungraded', null])
+  })
+  it('offers a filter for each kind of bad answer', () => {
+    const tabs = questionFilters(report)
+    expect(tabs.map((t) => [t.key, t.n])).toEqual([['all', 5], ['miss', 1], ['incorrect', 1], ['missing', 1], ['ungraded', 1]])
+    expect(report.results.filter((r) => matchesFilter(r, 'incorrect', false))).toEqual([report.results[1]])
+    expect(report.results.filter((r) => matchesFilter(r, 'miss', false))).toEqual([report.results[4]])
+  })
+  it('has no answer filters without graded answers', () => {
+    const plain = { ...report, results: [q({}), q({ unscored: true, relevant: false })] }
+    expect(questionFilters(plain).map((t) => t.key)).toEqual(['all', 'miss', 'unscored'])
+  })
+})
+
+it('names question types in plain words', () => {
+  expect(typeLabel('multi_hop')).toBe('Multi hop')
+  expect(typeLabel('fact_lookup')).toBe('Fact lookup')
 })

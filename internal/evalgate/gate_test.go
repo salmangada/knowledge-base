@@ -192,6 +192,20 @@ func TestCompare_ContextHitIsGated(t *testing.T) {
 	}
 }
 
+func TestCompare_UnscoredQuestionsAreLeftOut(t *testing.T) {
+	r := withContext(report(baseMetrics(), map[string]int{"a": 1, "b": 2}), 90, "b")
+	r.Results = append(r.Results, service.EvalQueryResult{Query: "phone number?", Unscored: true})
+	b := NewBaseline(r, "golden.json", model, DefaultTolerance(), time.Now())
+	if _, ranked := b.Ranks["phone number?"]; ranked || slices.Contains(b.ContextMissed, "phone number?") {
+		t.Fatalf("a question without an answer in the documents is not a miss: %+v", b)
+	}
+	// A baseline from when it still counted as a miss reports no change.
+	b.Ranks["phone number?"] = 0
+	if v := Compare(b, r, model); !v.Pass || len(v.ContextLost) != 0 || len(v.Regressed) != 0 {
+		t.Fatalf("verdict:\n%s", v.Markdown())
+	}
+}
+
 func TestCompare_TwoPartQuestionsAreGated(t *testing.T) {
 	ranks := map[string]int{"a": 1, "b": 2}
 	run := func(both int) service.EvalReport {

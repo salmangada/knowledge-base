@@ -110,7 +110,7 @@ func TestRunPlannerEval_ScoresThePartsOfAQuestion(t *testing.T) {
 		},
 	}
 	model := &scriptedLLM{}
-	reply := `{"operation":"lookup","query":"q","searches":["limits","price"]}`
+	reply := `{"operation":"lookup","query":"What are the limits and the price?","searches":["limits","price"]}`
 	model.replies = []string{reply, reply}
 	ctx := llm.WithClients(context.Background(), map[llm.Provider]llm.Client{llm.ProviderOpenAI: model})
 	r := RunPlannerEval(ctx, &config.Config{}, data)

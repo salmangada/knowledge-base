@@ -72,13 +72,18 @@ Progress is saved after every step, so a document survives restarts and crashes.
 ### Flow 2: answering a question
 
 ```
-question ─▶ planner: lookup, summarize, compare, or ask which document?
+question ─▶ planner: what kind of question is it?
                │
-   lookup ─────┼─▶ hybrid search: vectors + keywords + typo match (+ graph)
+   lookup ─────┼─▶ hybrid search: vectors + keywords + names + typo match (+ graph)
                │       ─▶ fuse the lists (RRF) ─▶ add neighbouring chunks ─▶ fit the budget
+               │       ─▶ note what the sources have on the question, and what not
+               │       ─▶ the model can search again for a fact that is missing
    summarize / ┼─▶ stored document summaries (or excerpts)
    compare     │
-   unclear ────┴─▶ reply "Which document do you mean?" with buttons
+   which one? ─┼─▶ reply "Which document do you mean?" with buttons
+   about the   │
+   chat ───────┼─▶ the last answer, no search
+   unclear ────┴─▶ reply "I didn't understand that"
                ▼
        model writes the answer with [n] citations, streamed to the browser
 ```
@@ -363,7 +368,7 @@ Questions:
 | `documents` | File metadata, content hash, status, summary, model-call count; queue fields (stage, attempts, lease) |
 | `document_sections` | Section summaries of long documents |
 | `chunks` | Text, position, metadata JSON, neighbour links, `embedded` flag, full-text index (text, title, section, questions) |
-| `sessions` / `messages` | Chat history with references how each answer ended (`complete`, `stopped`, `failed`) and which question it replies to |
+| `sessions` / `messages` | Chat history with references, the tool calls of each answer (migration 000021), how it ended (`complete`, `stopped`, `failed`) and which question it replies to |
 | `message_feedback` | Thumbs up or down with a copy of the question and answer, so it survives asking again |
 | `resume_profiles` | Structured resume fields extracted by a model |
 | `user_settings` | Each user's provider keys (encrypted) and defaults |
@@ -405,12 +410,14 @@ Entities a model extracts (people, organizations, skills, concepts) and their re
 |---|---|---|
 | **Vector** | Same meaning, different words | Qdrant cosine similarity ≥ 0.3 |
 | **Keyword** | Exact terms, names, codes, also in the title, section or generated questions | Postgres full-text, any word may match |
+| **Name** | The exact thing named: `billing-api`, not `billing-api-lite`; `Site MEL-4`, not `Site MEL-46` | Postgres full-text, for names found in at most 200 chunks |
 | **Typo** | Misspellings and partial words ("bigtabel", "kestr") | Postgres trigram similarity, only for unknown words |
 | **Graph** (optional) | Related entities | Neo4j |
 
 ```
 query ─▶ embed ─┬─▶ vector  ─┐
                 ├─▶ keyword ─┼─▶ few results? expand the query and search again ─▶ RRF ─▶ top candidates
+                ├─▶ name    ─┤
                 ├─▶ typo    ─┤
                 └─▶ graph   ─┘
 ```
@@ -450,6 +457,7 @@ LIMIT $3
 - `to_tsvector('english', …)` tokenizes, drops stopwords and stems.
 - `websearch_to_tsquery` alone requires every word, so "what are big table used for" only matched chunks with *big*, *table* and *use*. Words are now OR'd (quoted phrases stay phrases; a query with `-exclude` is kept as typed), and `ts_rank` still puts chunks with more of the words first. Text, title, section and questions weigh the same: on the gate, higher weights for headings ranked worse.
 - `keywordCompounds` adds adjacent word pairs joined (`big table` → `bigtable`, up to 8, skipping stopwords).
+- `NameSearch` looks for joined names in the query (`billing-api`, or `billing api` typed with a space, up to 4 words), keeps those found in 1 to 200 chunks, and ranks their chunks as a list of its own. Median 4 ms on 38k chunks.
 - `normalizeKeywordScores` maps ranks to 0..1 using 5th/95th percentile bounds, so outliers don't squash the rest.
 
 </details>
@@ -508,14 +516,16 @@ composite = clamp01( (0.6·modelScore + 0.3·baseScore + 0.1·sourceWeight) × p
 
 ### 7. Chat
 
-**In short:** `StreamChat` plans the question, gathers the right context for that plan, and streams a cited answer.
+**In short:** `StreamChat` plans the question ([PLANNER.md](PLANNER.md), with examples), gathers the right context for that plan, and streams a cited answer.
 
 ```
 load history ─▶ save question
              ─▶ plan ─┬─ lookup ──── search ─▶ (rerank) ─▶ add neighbours ─▶ top 16 within the budget
                       ├─ summarize ─┐
                       ├─ compare ───┴─ gather documents (an equal share each)
-                      └─ clarify ──── ask which document (no search, no model call)
+                      ├─ clarify ──── ask which document (no search, no model call)
+                      ├─ conversation  the last answer (no search)
+                      └─ unclear ──── ask to rephrase (no model call)
                  ─▶ format context ─▶ stream the answer ─▶ save answer
 ```
 
@@ -525,9 +535,12 @@ load history ─▶ save question
 | `summarize` | Each document whole if it fits its share of 24k characters; otherwise its stored summaries, or an outline plus excerpts spread across it |
 | `compare` | Like summarize, an equal share per document (up to 4), plus each one's passages that best match the question |
 | `clarify` | None: the reply asks which document is meant and offers buttons |
+| `conversation` | "Make it shorter", "thanks": the last answer with its citations, no new sources |
+| `unclear` | None: gibberish is never answered from an earlier question. If a passage has all its words, it is looked up after all |
 
 - Answers use temperature 0.2 so they stay close to the sources, cite with `[n]`, and end with 2–3 suggested follow-up questions.
-- If the search fails, the user gets an error; if it finds nothing, a reply saying so. The model never answers without sources, except to small talk.
+- If the search fails, the user gets an error; if it finds nothing, a reply saying so, without a model call. The model never answers a question about the documents without sources.
+- A lookup ends with a note the app writes from the sources (`chat_evidence_note.go`): the lines closest to the question, names no source is about, and for a yes/no question the words no source has. It costs no model call and keeps small models from mixing up lines.
 - A stopped or failed answer is saved with the text written so far. Trying again or editing the last question replaces that turn, so the model never reads the discarded answer.
 - A question that asks 2 or 3 separate things gets a search for each, and the best 2 passages of every search are kept first (`chat_parts.go`).
 - The chat UI selects whole knowledge bases, not documents; the planner works out which document "it" or "these" means.
@@ -548,11 +561,11 @@ D2: Redis.md (cited)
 {"operation": "compare", "documents": ["D1", "D2"], "query": "What do Kafka.pdf and Redis.md suggest?", "searches": [], "clarify": "", "options": []}
 ```
 
-`resolvePlan` then applies rules, so a wrong reply can't widen the scope: unknown ids are dropped; a selection is a hard limit; an operation without documents takes the implied ones (named by title, the only document, the cited ones, or a small KB's documents) or becomes `clarify`; an unknown operation is `lookup`. A lookup is limited to a document only when its full title with extension is in the question; bare names like "notes" never narrow it.
+`resolvePlan` then applies rules, so a wrong reply can't widen the scope: unknown ids are dropped; a selection is a hard limit; an operation without documents takes the implied ones (named by title, the only document, the cited ones, or a small KB's documents) or becomes `clarify`; an unknown operation is `lookup`; a rewrite that lost the user's own words is dropped for the message itself. A lookup is limited to a document only when its full title with extension is in the question; bare names like "notes" never narrow it.
 
-A clarifying reply ends with the same `:::followups` block the answer model writes, shown as buttons: "Summarize Kafka.pdf", "Compare Kafka.pdf and Redis.md", or the planner's own `options`. Clicking one sends a question that names the document, so the title rule makes it land.
+A clarifying reply ends with the same `:::followups` block the answer model writes, shown as buttons: "Summarize Kafka.pdf", "Compare Kafka.pdf and Redis.md", or the planner's own `options`. Clicking one sends a question that names the document, so the title rule makes it land. To add a kind of question, add one entry to `questionKinds` (`chat_kinds.go`): when to choose it and what to gather.
 
-**Cost.** For follow-ups the planner replaces the query-rewrite call, so no extra call. A first question calls it only when its wording may need more than a lookup (`needsPlanning`: summary, overview, compare, "this document", "these", "and also", several question marks…). If the planner fails or replies with something unreadable, the question is a lookup. `conversation.enable_planner: false` turns it off.
+**Cost.** For follow-ups the planner replaces the query-rewrite call, so no extra call. A first question calls it only when its wording may need more than a lookup (`needsPlanning`: summary, overview, compare, "this document", "these", "and also", several question marks…). If the planner fails or replies with something unreadable, the question is a lookup. `conversation.enable_planner: false` turns it off. When the first search lacks a fact (it names the system a site uses, but not who owns it), the model can search again, at one extra model call each time: only when a source is about the question, only for something such a source names, at most twice, through the `search_knowledge_base` tool (OpenAI, DeepSeek; new tools are added in `toolsFor`, `chat_tools.go`), or once through a hidden first line of the reply (the other providers, `chat_second_search.go`).
 
 For a long document with a stored summary, the context is that summary, the best-matching passages (for a comparison), then the section summaries in order, as many as fit. Without one, it is an outline plus excerpts picked with `spreadOrder` (0, n/2, n/4, 3n/4…) so any budget covers the whole document; the task note tells the model which it got.
 
@@ -578,7 +591,7 @@ For a long document with a stored summary, the context is that summary, the best
    20 hits in a 200k-chunk table take about 2 ms (the old version walked the links one query at a time, up to 5 per hit).
 2. Hits of one document that overlap or touch become one passage, so no text is sent twice. The splitter's `start`/`end` offsets remove the overlap between chunks, and `header_chars` a repeated table header.
 
-Then `filterTopK` keeps the best `rerank_top_k` (16) and `withinBudget` leaves out passages that don't fit in `context_budget_chars` (20,000 characters, about 5k tokens; the first result is always kept).
+Then `filterTopK` keeps the best `rerank_top_k` (16) and `withinBudget` leaves out passages that don't fit in `context_budget_chars` (20,000 characters, about 5k tokens; the first result is always kept). For a follow-up, up to two passages the last answer cited keep a place if they are about the question, so it needn't search for them again.
 
 </details>
 
@@ -593,8 +606,9 @@ The response is Server-Sent Events, each `{"type": …, "data": …}`:
 |---|---|---|
 | `turn` | `{question_id, answer_id}`, the ids the turn is saved under | Once, first |
 | `thinking` | `{content}`, a stage label such as "Searching your knowledge base" or "Reading Kafka.pdf" | As it works |
-| `references` | `{references: [...]}`: chunk text, `document_title`, `chunk_index`, `section`, `page`, `match_type`, `score` | Once, before the answer |
-| `stream` | `{content}`, answer tokens | Repeatedly |
+| `references` | `{references: [...]}`: chunk text, `document_title`, `chunk_index`, `section`, `page`, `match_type`, `score` | Before the answer, and again when another search adds sources |
+| `tool_call` | `{tool, input}`, saved with the answer; the UI shows how often the search tool was used | Each time the model searches again |
+| `stream` | `{content, reset?}`, answer tokens; `reset` drops the text so far | Repeatedly |
 | `complete` / `error` | none / `{message}` | Once, at the end, written only by `StreamToSSE` (comments keep an idle stream open) |
 
 The prompts ask for scannable Markdown (headings, lists, bold key terms, tables), inline `[n]` citations matching the source numbers, and a trailing `:::followups` block. The UI shows citations as chips (hover to preview, click to open the document at that passage; PDFs open on the page with the text highlighted) and follow-ups as buttons; `modelHistory` removes the block and the citation numbers before an answer is reused as history, and keeps the history within `history_budget_chars`.
@@ -655,7 +669,7 @@ Chat needs `embedding` and `model`; quick research `model` and `search`; deep re
 - `SettingsService.WithUserKeys` decrypts a user's keys at the start of a request and puts them on the request context (`llm.WithClients`, the embedding key, a search registry). Services read keys only from the context, never from config.
 - Keys are encrypted with **AES-GCM**, keyed from `JWT_SECRET`.
 - `GET /api/v1/settings` returns provider status, masked key hints, models and base URLs, never raw keys. `PUT /api/v1/settings` saves keys and the default provider/model. `POST /api/v1/settings/test` tries a key.
-- Providers: OpenAI, Anthropic Claude, Google Gemini, DeepSeek, Ollama. Fallback order: OpenAI, Claude, Gemini, DeepSeek, Ollama.
+- Providers: OpenAI, Anthropic Claude, Google Gemini, DeepSeek, Ollama. Fallback order: OpenAI, Claude, Gemini, DeepSeek, Ollama. Requests with tools go to OpenAI's Responses API with `store: false`; its newer models take tools only there.
 
 **Gemini chat** (`llm/gemini.go`) uses the native API (`models/{model}:generateContent`, streaming via `:streamGenerateContent?alt=sse`) with the key in the `x-goog-api-key` header, never the URL. System messages become `systemInstruction`, the assistant role becomes `model`, and consecutive same-role messages are joined. Thinking tokens count against `maxOutputTokens`, so the client never asks for fewer than 2,048; thought parts are dropped from the answer. A blocked prompt or empty answer is an error. Google answers an invalid key with 400 `API_KEY_INVALID`; that and 401/403 count as a rejected key. Default model: `GEMINI_CHAT_MODEL` (`gemini-3.5-flash-lite`).
 
@@ -669,29 +683,39 @@ Chat needs `embedding` and `model`; quick research `model` and `search`; deep re
 
 | Tool | Measures | Runs |
 |---|---|---|
-| **Retrieval eval** (Eval page, `cmd/eval`) | Whether search finds the right passages for a golden set | On demand, on your data |
+| **Eval page** (search only: `cmd/eval`) | Whether search finds what a golden set needs, whether it reaches the chat and, if asked, how good the chat's answers are | On demand, on your data |
 | **Eval gate** (`cmd/evalgate`) | The same, on a fixed corpus, against a committed baseline | **Every pull request**: fails the build if search gets worse |
 | **Chat eval** (`make chat-eval`) | Planner decisions and answer quality, graded by a model | On demand and nightly, report only |
 
-A retrieved chunk counts as relevant if it contains any of the question's `evidence` strings (lowercased, punctuation stripped, whitespace collapsed).
+A retrieved chunk counts as relevant if it contains one of the question's facts as whole words (lowercased, punctuation stripped, whitespace collapsed). Questions the documents don't answer are left out of the search metrics.
 
 ```text
-Hit@K       = questions with a relevant chunk in the top K / questions evaluated
-MRR         = mean of 1 / rank of the first relevant chunk
+Hit@K       = questions with every needed fact in the top K / questions evaluated
+MRR         = mean of 1 / rank of the chunk that completes the facts
+Recall@K    = mean share of the needed facts in the top K
 Precision@K = mean of relevant chunks in the top K / K
 nDCG@K      = DCG / ideal DCG
 MAP         = mean average precision
+
+Answer score   = (correct − wrong) / graded answers; "not found" counts 0 (CRAG)
+Faithfulness   = claims the sources support / claims in the answer (RAGAS)
+Context recall = reference facts the sources state / reference facts (RAGAS)
 ```
 
 <details>
-<summary><b>Details: the retrieval eval and eval runs</b></summary>
+<summary><b>Details: golden sets and eval runs</b></summary>
 
 Golden set format (`internal/evaldata/golden.json`, a file uploaded on the Eval page, or the user's own set, built there from answers rated thumbs down):
 
 ```json
 { "default_kb_ids": [],
-  "queries": [ { "query": "What year was the refund policy last updated?", "evidence": ["2024"] } ] }
+  "queries": [
+    { "query": "What year was the refund policy last updated?", "evidence": ["2024"], "expected_answer": "2024" },
+    { "query": "Which team owns billing, and who leads it?", "facts": ["Team Heron", ["Ana Ruiz", "A. Ruiz"]], "question_type": "two_part" },
+    { "query": "What is the CEO's phone number?", "unanswerable": true } ] }
 ```
+
+`evidence` lists wordings of one fact, any of which counts; `facts` lists several facts, all needed. `question_type` groups the results. Grading the answers (`answer_score.go`, `grade_answers` on a job) saves nothing and makes 3 model calls per question, plus one per extra search; five failures in a row stop it.
 
 Runs from the Eval page are background jobs (`POST /api/v1/eval/jobs`, then `pending → processing → completed | failed`), saved in `eval_jobs`; the UI polls every 6 seconds. Each run records what it ran on (migration 000014): the golden file's name, the question count, and a snapshot of the knowledge bases searched, so a run still says what it searched after a KB is renamed or deleted (deleted ones are struck through).
 
@@ -704,12 +728,12 @@ Runs from the Eval page are background jobs (`POST /api/v1/eval/jobs`, then `pen
 
 ```
 internal/evaldata/gate/corpus/*    ─▶ real ingestion: DocReader → chunks → Ollama embeddings → Qdrant + Postgres
-internal/evaldata/gate/golden.json ─▶ 117 questions, top 5 ─▶ compare with baseline.json
+internal/evaldata/gate/golden.json ─▶ 111 questions, top 5 ─▶ compare with baseline.json
                                                                 ├─ within tolerance ─▶ pass
                                                                 └─ below ─▶ fail, listing the questions that moved
 ```
 
-- **Fixed inputs.** Two fictional documents (a Markdown guide and a PDF manual) and their golden set, including vague, reworded questions. Embeddings run on Ollama 0.15.5 with `nomic-embed-text:v1.5`, both pinned, inside the job: no secrets, so pull requests from forks are checked too. No chat model runs, so there are no generated questions or summaries; the gate measures parsing, chunking, embedding and search.
+- **Fixed inputs.** Four fictional documents (Markdown, PDF, Word and CSV) and their golden set, including vague, reworded questions. Embeddings run on Ollama 0.15.5 with `nomic-embed-text:v1.5`, both pinned, inside the job: no secrets, so pull requests from forks are checked too. No chat model runs, so there are no generated questions or summaries; the gate measures parsing, chunking, embedding and search.
 - **Context hit.** Each question also runs through the chat's own passage steps (`ScoreContext`), to check that the evidence reaches the answer model. Hit@20, Hit@50, context size and repeated text are shown but not gated. Twelve two-part questions must have the evidence for both parts in the context.
 - **Tolerance.** A metric fails only when it drops by more than its tolerance in `baseline.json`: 0.02 for MRR, nDCG@5 and MAP; 2 questions for Hit@1; 1 for Hit@5 and context hit. Precision@5 is shown but not gated. A run with another embedding model, or with questions that errored, fails outright.
 - **Report.** The job summary shows a table per metric and the questions that got worse or better.
@@ -723,7 +747,7 @@ internal/evaldata/gate/golden.json ─▶ 117 questions, top 5 ─▶ compare wi
 
 `cmd/chateval` scores the planner and answers on fixed, made-up documents (`internal/evaldata/planner.json`, `answers.json`). It reads no stored data and calls only the model (`$OPENAI_API_KEY`; `-model`, default `CHAT_MODEL`), so runs are comparable.
 
-- **Planner** (37 questions, about 31 model calls): runs the real `planQuestion` over a 6-document catalog, with optional history and selection, and checks the operation, the exact documents and whether separate questions are split. A clarifying reply must offer follow-ups.
+- **Planner** (54 questions, about 47 model calls): runs the real `planQuestion` over a 6-document catalog, with optional history and selection, and checks the operation, the exact documents, the rewritten query and whether separate questions are split. A clarifying reply must offer follow-ups.
 - **Answers** (12 questions, 24 calls): runs the real context formatting and answer generation over each case's sources. Citations are checked in code (every `[n]` must exist, required ones must be cited). A judge model (`-judge-model`, default the same) grades which required facts are stated, lists unsupported statements, and checks that unanswerable questions are declined.
 
 ```text
@@ -807,6 +831,7 @@ Settings come from `config/config.yaml` (behaviour) and environment variables (d
 | `RERANKER_URL` | Cross-encoder endpoint | empty (model fallback) |
 | **Chat** | | |
 | `enable_planner` | Plan each question | true |
+| `enable_second_search` | Let the model search again for a fact the first search lacks | true |
 | `enable_rewrite` | Rewrite follow-ups into standalone questions | true |
 | `rerank_top_k` | Passages kept for the answer | 16 |
 | `context_budget_chars` | Maximum characters of lookup context (0 = no cap) | 20000 |

@@ -4,7 +4,7 @@
     {
       "id": "q001",
       "query": "Which team owns the Rate Engine and what language is it written in?",
-      "evidence": [
+      "facts": [
         "Team Osprey",
         "Kotlin"
       ],
@@ -15,7 +15,7 @@
     {
       "id": "q002",
       "query": "What was the name of the legacy system Kestrel TMS replaced, and when was it decommissioned?",
-      "evidence": [
+      "facts": [
         "Atlas",
         "March 2025"
       ],
@@ -37,7 +37,7 @@
     {
       "id": "q004",
       "query": "How many partitions does the shipment.events.v2 topic have?",
-      "evidence": [
+      "facts": [
         "shipment.events.v2",
         "48"
       ],
@@ -48,7 +48,7 @@
     {
       "id": "q005",
       "query": "What is the message key on shipment.events.v2 and why?",
-      "evidence": [
+      "facts": [
         "keyed by `shipment_id`",
         "processed in order"
       ],
@@ -59,7 +59,7 @@
     {
       "id": "q006",
       "query": "Why must Kestrel consumers be idempotent?",
-      "evidence": [
+      "facts": [
         "at-least-once delivery",
         "consumer rebalance"
       ],
@@ -110,7 +110,7 @@
     {
       "id": "q011",
       "query": "What happens when a team has used most of its error budget?",
-      "evidence": [
+      "facts": [
         "more than 75% of its monthly error budget",
         "pause feature releases"
       ],
@@ -131,7 +131,7 @@
     {
       "id": "q013",
       "query": "Can a booking be amended once it is in transit?",
-      "evidence": [
+      "facts": [
         "`IN_TRANSIT`",
         "exception request"
       ],
@@ -142,7 +142,7 @@
     {
       "id": "q014",
       "query": "What is the fee for cancelling a booking 10 hours before pickup?",
-      "evidence": [
+      "facts": [
         "15% of the quoted freight amount",
         "minimum of 40 USD"
       ],
@@ -194,7 +194,7 @@
     {
       "id": "q019",
       "query": "Can explosives be booked online?",
-      "evidence": [
+      "facts": [
         "Class 1 (explosives)",
         "specialist cargo desk"
       ],
@@ -215,7 +215,7 @@
     {
       "id": "q021",
       "query": "What does the milestone code OFD mean?",
-      "evidence": [
+      "facts": [
         "`OFD`",
         "Out for delivery"
       ],
@@ -226,7 +226,7 @@
     {
       "id": "q022",
       "query": "How does the Tracking Ingestor detect duplicate carrier events?",
-      "evidence": [
+      "facts": [
         "deduplication window of 15 minutes",
         "`location_code`"
       ],
@@ -237,7 +237,7 @@
     {
       "id": "q023",
       "query": "What happens to a tracking event that arrives 4 days late?",
-      "evidence": [
+      "facts": [
         "more than 72 hours",
         "`tracking.late.v1`"
       ],
@@ -258,7 +258,7 @@
     {
       "id": "q025",
       "query": "What must a new carrier integration pass before going live?",
-      "evidence": [
+      "facts": [
         "at least 500 test events",
         "below 0.5%"
       ],
@@ -269,7 +269,7 @@
     {
       "id": "q026",
       "query": "How many times are failed webhooks retried?",
-      "evidence": [
+      "facts": [
         "maximum of 8 attempts",
         "30 seconds"
       ],
@@ -280,7 +280,7 @@
     {
       "id": "q027",
       "query": "Are SMS notifications sent at night?",
-      "evidence": [
+      "facts": [
         "between 07:00 and 22:00",
         "sent immediately"
       ],
@@ -291,7 +291,7 @@
     {
       "id": "q028",
       "query": "What is the first response time for a Sev1 incident?",
-      "evidence": [
+      "facts": [
         "Sev1",
         "15 minutes"
       ],
@@ -302,7 +302,7 @@
     {
       "id": "q029",
       "query": "What happens if the primary on-call engineer does not acknowledge a page?",
-      "evidence": [
+      "facts": [
         "within 10 minutes",
         "secondary on-call engineer"
       ],
@@ -323,7 +323,7 @@
     {
       "id": "q031",
       "query": "Describe the canary rollout steps for production releases.",
-      "evidence": [
+      "facts": [
         "5% of traffic for 20 minutes",
         "25% of traffic for 30 minutes"
       ],
@@ -334,7 +334,7 @@
     {
       "id": "q032",
       "query": "When is a canary rolled back automatically?",
-      "evidence": [
+      "facts": [
         "1.5 times the error rate",
         "more than 20%"
       ],
@@ -345,7 +345,7 @@
     {
       "id": "q033",
       "query": "Can I deploy a new feature on 20 December?",
-      "evidence": [
+      "facts": [
         "15 December to 5 January",
         "Sev1 and Sev2 fixes"
       ],
@@ -366,7 +366,7 @@
     {
       "id": "q035",
       "query": "What is the API rate limit per key?",
-      "evidence": [
+      "facts": [
         "600 requests per minute",
         "burst allowance of 100"
       ],
@@ -387,7 +387,7 @@
     {
       "id": "q037",
       "query": "How is PII encrypted and how often are keys rotated?",
-      "evidence": [
+      "facts": [
         "AES-256-GCM",
         "every 90 days"
       ],
@@ -398,7 +398,7 @@
     {
       "id": "q038",
       "query": "How long are audit logs kept compared to application logs?",
-      "evidence": [
+      "facts": [
         "Audit logs",
         "7 years",
         "Application logs",
@@ -421,7 +421,7 @@
     {
       "id": "q040",
       "query": "What changed in Kestrel version 3.1?",
-      "evidence": [
+      "facts": [
         "600 seconds to 300 seconds",
         "from 5 to 8"
       ],
@@ -432,7 +432,7 @@
     {
       "id": "q041",
       "query": "What is the temperature range and capacity of Chamber A?",
-      "evidence": [
+      "facts": [
         "-18 C to -22 C",
         "4,200 pallet positions"
       ],
@@ -443,7 +443,7 @@
     {
       "id": "q042",
       "query": "Which chamber stores vaccines?",
-      "evidence": [
+      "facts": [
         "Chamber B (Chilled)",
         "Vaccines"
       ],
@@ -484,7 +484,7 @@
     {
       "id": "q046",
       "query": "What are the shift timings at Site PNQ-2?",
-      "evidence": [
+      "facts": [
         "06:00 to 14:00",
         "14:00 to 22:00",
         "22:00 to 06:00"
@@ -516,7 +516,7 @@
     {
       "id": "q049",
       "query": "What happens if a truck waits too long for a dock door?",
-      "evidence": [
+      "facts": [
         "more than 45 minutes",
         "shift lead"
       ],
@@ -537,7 +537,7 @@
     {
       "id": "q051",
       "query": "A chilled load reads 1.5 degrees above its range. What happens?",
-      "evidence": [
+      "facts": [
         "accepted on hold",
         "within 4 hours"
       ],
@@ -568,7 +568,7 @@
     {
       "id": "q054",
       "query": "Which stock rotation rule applies to dairy products?",
-      "evidence": [
+      "facts": [
         "FEFO",
         "all dairy products"
       ],
@@ -599,7 +599,7 @@
     {
       "id": "q057",
       "query": "What is the same-day dispatch cutoff?",
-      "evidence": [
+      "facts": [
         "before 18:30",
         "20:00"
       ],
@@ -620,7 +620,7 @@
     {
       "id": "q059",
       "query": "How many temperature sensors are in Chamber B and how often do they record?",
-      "evidence": [
+      "facts": [
         "Chamber B has 36 sensors",
         "every 60 seconds"
       ],
@@ -641,7 +641,7 @@
     {
       "id": "q061",
       "query": "What triggers a black alarm?",
-      "evidence": [
+      "facts": [
         "Two or more chambers in red",
         "total power failure"
       ],
@@ -672,7 +672,7 @@
     {
       "id": "q064",
       "query": "When is the backup generator tested and how long can it run?",
-      "evidence": [
+      "facts": [
         "every Monday at 07:00",
         "36 hours"
       ],
@@ -683,7 +683,7 @@
     {
       "id": "q065",
       "query": "What is the maximum continuous working time in the freezer chamber?",
-      "evidence": [
+      "facts": [
         "limited to 45 minutes",
         "at least 15 minutes"
       ],
@@ -694,7 +694,7 @@
     {
       "id": "q066",
       "query": "What should staff do if ammonia levels go above 25 ppm?",
-      "evidence": [
+      "facts": [
         "above 25 ppm",
         "Assembly Point B"
       ],
@@ -715,7 +715,7 @@
     {
       "id": "q068",
       "query": "What happens if the site misses the same KPI two months in a row?",
-      "evidence": [
+      "facts": [
         "two months in a row",
         "10 working days"
       ],
@@ -726,7 +726,7 @@
     {
       "id": "q069",
       "query": "What are the time limits for handling a product recall?",
-      "evidence": [
+      "facts": [
         "within 1 hour",
         "within 2 hours",
         "within 4 hours"
@@ -748,7 +748,7 @@
     {
       "id": "q071",
       "query": "Compare the shift handover or on-call escalation rules in Kestrel and Orion.",
-      "evidence": [
+      "facts": [
         "Shift handover takes 20 minutes",
         "secondary on-call engineer"
       ],
@@ -759,7 +759,7 @@
     {
       "id": "q072",
       "query": "How long are audit or temperature records kept in each document?",
-      "evidence": [
+      "facts": [
         "7 years",
         "5 years"
       ],
@@ -818,7 +818,7 @@
     {
       "id": "v001",
       "query": "what happens if I hit the API too hard?",
-      "evidence": [
+      "facts": [
         "HTTP 429",
         "600 requests per minute"
       ],
@@ -879,7 +879,7 @@
     {
       "id": "v007",
       "query": "where do delivery photos get stored and for how long?",
-      "evidence": [
+      "facts": [
         "proof-of-delivery images and invoice PDFs",
         "Proof-of-delivery images are kept for 3 years"
       ],
@@ -920,7 +920,7 @@
     {
       "id": "v011",
       "query": "anything special about shipping dangerous stuff?",
-      "evidence": [
+      "facts": [
         "85 USD per shipment",
         "specialist cargo desk"
       ],
@@ -971,7 +971,7 @@
     {
       "id": "v016",
       "query": "what should I wear in the cold rooms?",
-      "evidence": [
+      "facts": [
         "full freezer suit",
         "thermal jacket"
       ],
@@ -992,7 +992,7 @@
     {
       "id": "v018",
       "query": "how often do we check that stock levels are right?",
-      "evidence": [
+      "facts": [
         "cycle counts every day",
         "at least once every 90 days"
       ],
@@ -1103,7 +1103,7 @@
     {
       "id": "v029",
       "query": "what happens every Monday?",
-      "evidence": [
+      "facts": [
         "tested under load every Monday",
         "published every Monday"
       ],

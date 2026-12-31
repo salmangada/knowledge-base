@@ -101,9 +101,10 @@ func (r *fakeJobRepo) Delete(_ context.Context, id, userID string) (bool, error)
 
 // evalRecorder captures every KB id an eval run could search.
 type evalRecorder struct {
-	mu  sync.Mutex
-	ids []string
-	ran chan struct{}
+	mu   sync.Mutex
+	ids  []string
+	ran  chan struct{}
+	chat chatScorer
 }
 
 func (e *evalRecorder) run(_ context.Context, d evaldata.Dataset, fallback []string) (*service.EvalReport, error) {
@@ -127,7 +128,7 @@ func (e *evalRecorder) seen() []string {
 }
 
 func newEvalRouter(kbs *ownKBRepo, jobs *fakeJobRepo, rec *evalRecorder, caller string) *gin.Engine {
-	h := NewEvalHandler(nil, kbs, nil, jobs, &fakeKeys{ready: service.Readiness{Embedding: true, Model: true}})
+	h := NewEvalHandler(nil, kbs, nil, jobs, &fakeKeys{ready: service.Readiness{Embedding: true, Model: true}}, rec.chat)
 	h.runEval = rec.run
 	r := asUser(caller)
 	r.GET("/eval", h.Run)

@@ -3,10 +3,13 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/salman/knowledge-base/internal/event"
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/vectorstore"
@@ -193,5 +196,63 @@ func TestWithTodayDate(t *testing.T) {
 	got := withTodayDate("You are helpful.\n", time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC))
 	if !strings.HasPrefix(got, "You are helpful.") || !strings.Contains(got, "Today's date is 19 December 2026.") || !strings.Contains(got, "\"Present\"") {
 		t.Fatalf("unexpected prompt: %q", got)
+	}
+}
+
+func TestLastAnswerChunkIDs_TheSourcesItCites(t *testing.T) {
+	refs := `[{"chunk_id":"c1"},{"chunk_id":"c2"},{"chunk_id":"c3"},{"chunk_id":"c4"},{"chunk_id":"c2"}]`
+	for content, want := range map[string]string{
+		"Site X runs on slot-sync [1]. Team Heron owns it [4].": "c1,c4",
+		"It is so [3][1], see [3].":                             "c3,c1",
+		"All of them [2-4].":                                    "c2,c3,c4",
+		"Both [2, 4].":                                          "c2,c4",
+		"The same passage twice [2][5].":                        "c2",
+		"No citations here.":                                    "c1,c2,c3,c4",
+		"Only code: `a[2]`, and a number too high [9].":         "c1,c2,c3,c4",
+		"A link [2](https://example.com).":                      "c1,c2,c3,c4",
+		"Fine [3].\n:::followups\n- What about [1]?":            "c3",
+	} {
+		msgs := []*models.Message{
+			{Role: models.RoleAssistant, Content: "Older [1].", References: `[{"chunk_id":"old"}]`},
+			{Role: models.RoleAssistant, Content: content, References: refs},
+			{Role: models.RoleUser, Content: "and now?"},
+		}
+		if got := strings.Join(lastAnswerChunkIDs(msgs), ","); got != want {
+			t.Errorf("%q: %s, want %s", content, got, want)
+		}
+	}
+}
+
+// A follow-up gets the passages the last answer used, also when the search
+// alone would fill the context.
+func TestLookup_CarriedSourcesKeepTheirPlace(t *testing.T) {
+	fresh, old := longChunks("new"), longChunks("old")
+	repo := &partsRepo{corpus: corpus{windowRepo: windowRepo{chunks: slices.Concat(fresh, old)}}, hits: map[string][]string{"q": chunkIDs(fresh)}}
+	for _, c := range repo.chunks {
+		c.KnowledgeBaseID = "kb"
+	}
+	size := len(fresh[0].Content)
+	for name, c := range map[string]struct{ topK, budget int }{
+		"passages": {6, 0},
+		"budget":   {16, 6*size + size/2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			search := searchOver(t, &fakeIndex{}, repo, http.StatusOK)
+			search.config.Conversation.RerankTopK, search.config.Conversation.ContextBudgetChars = c.topK, c.budget
+			svc := &ChatService{searchSvc: search, chunkRepo: repo, config: search.config}
+			pCtx := &chatPipelineContext{
+				eventBus: event.NewEventBus(), rewrittenQuery: "q",
+				request: &ChatRequest{Query: "q", KnowledgeBaseIDs: []string{"kb"}},
+				plan:    &QueryPlan{Op: PlanLookup},
+				rawMessages: []*models.Message{{Role: models.RoleAssistant, Content: "It is [2], by them [3].",
+					References: `[{"chunk_id":"old-0"},{"chunk_id":"old-1"},{"chunk_id":"old-2"}]`}},
+			}
+			if err := svc.runLookup(context.Background(), pCtx); err != nil {
+				t.Fatal(err)
+			}
+			if got := ids(pCtx.rerankResults); len(got) != 6 || got[0] != "new-0" || !slices.Equal(got[4:], []string{"old-1", "old-2"}) {
+				t.Fatalf("context = %v, want 4 new passages, then the two the last answer cited", got)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,9 +38,11 @@ type PlannerEvalResult struct {
 	Followups []string `json:"followups,omitempty"`
 	// GotSearches are the parts the planner split the question into.
 	GotSearches []string `json:"got_searches,omitempty"`
+	GotQuery    string   `json:"got_query,omitempty"`
 	OpOK        bool     `json:"op_ok"`
 	DocsOK      bool     `json:"docs_ok"`
 	PartsOK     bool     `json:"parts_ok"` // split exactly when it should be
+	QueryOK     bool     `json:"query_ok"` // nothing of an earlier question in it
 }
 
 type PlannerEvalReport struct {
@@ -50,6 +53,7 @@ type PlannerEvalReport struct {
 	// PartsAccuracy is the share of questions split into searches exactly
 	// when they ask separate things.
 	PartsAccuracy float64             `json:"parts_accuracy"`
+	QueryAccuracy float64             `json:"query_accuracy"`
 	ModelCalls    int                 `json:"model_calls"`
 	Fallbacks     int                 `json:"fallbacks"`
 	Results       []PlannerEvalResult `json:"results"`
@@ -74,7 +78,7 @@ func RunPlannerEval(ctx context.Context, base *config.Config, data evaldata.Plan
 	cfg.Conversation.EnableRewrite = false // a lookup's rewrite is not what is measured
 
 	var report PlannerEvalReport
-	var opOK, docsOK, both, partsOK int
+	var opOK, docsOK, both, partsOK, queryOK int
 	for _, tc := range data.Cases {
 		ids, titles := map[string]string{}, map[string]string{} // title → id, id → title
 		var docs []*models.Document
@@ -113,13 +117,15 @@ func RunPlannerEval(ctx context.Context, base *config.Config, data evaldata.Plan
 		plan := s.planQuestion(ctx, pCtx)
 		res := PlannerEvalResult{
 			Name: tc.Name, Question: tc.Question, WantOp: tc.WantOp, WantDocs: tc.WantDocs,
-			GotOp: string(plan.Op), Source: plan.Source, Followups: plan.Followups, GotSearches: plan.Searches,
+			GotOp: string(plan.Op), Source: plan.Source, Followups: plan.Followups, GotSearches: plan.Searches, GotQuery: plan.Query,
 		}
 		for _, id := range plan.DocumentIDs {
 			res.GotDocs = append(res.GotDocs, titles[id])
 		}
 		res.OpOK = containsString(tc.WantOp, res.GotOp)
 		res.PartsOK = (len(plan.Searches) > 0) == tc.WantParts
+		planned := strings.ToLower(strings.Join(append([]string{plan.Query}, plan.Searches...), "\n"))
+		res.QueryOK = !slices.ContainsFunc(tc.QueryWithout, func(w string) bool { return strings.Contains(planned, w) })
 		res.DocsOK = true
 		if len(tc.WantDocs) > 0 {
 			res.DocsOK = sameSet(res.GotDocs, tc.WantDocs)
@@ -151,12 +157,15 @@ func RunPlannerEval(ctx context.Context, base *config.Config, data evaldata.Plan
 		if res.PartsOK {
 			partsOK++
 		}
+		if res.QueryOK {
+			queryOK++
+		}
 		report.Results = append(report.Results, res)
 	}
 	report.Cases = len(data.Cases)
 	if n := float64(report.Cases); n > 0 {
 		report.OpAccuracy, report.DocsAccuracy, report.BothAccuracy = float64(opOK)/n, float64(docsOK)/n, float64(both)/n
-		report.PartsAccuracy = float64(partsOK) / n
+		report.PartsAccuracy, report.QueryAccuracy = float64(partsOK)/n, float64(queryOK)/n
 	}
 	return report
 }

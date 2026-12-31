@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -129,5 +131,22 @@ func TestFuseRRF_TiesKeepSourceOrder(t *testing.T) {
 		if strings.Join(got, " ") != "v1 k1 v2 k2 v3 k3" {
 			t.Fatalf("run %d: order = %v; equal ranks must keep the source order", i, got)
 		}
+	}
+}
+
+func TestHybridSearch_PutsTheNamedThingBeforeItsLookalikes(t *testing.T) {
+	repo := &corpus{windowRepo: windowRepo{chunks: docChunks("a", 6)}, named: []string{"a-5", "a-2"}}
+	// Vector search likes the lookalikes a-0 and a-1 best, and a-5 not at all.
+	search := searchOver(t, &fakeIndex{hits: []string{"a-0", "a-1", "a-2", "a-3"}}, repo, http.StatusOK)
+	got, err := search.HybridSearch(context.Background(), "port of tracking-api", []string{"kb"}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, r := range got {
+		ids = append(ids, r.ChunkID)
+	}
+	if want := []string{"a-2", "a-0", "a-5"}; len(ids) < 3 || !slices.Equal(ids[:3], want) {
+		t.Fatalf("order = %v, want it to start %v (in both lists first, then by rank)", ids, want)
 	}
 }

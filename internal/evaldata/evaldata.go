@@ -1,20 +1,85 @@
-// Package evaldata embeds the golden retrieval dataset used by the evaluation
-// harness. Evidence strings mark a chunk as relevant when any of them appear
-// in the retrieved content.
+// Package evaldata embeds the golden datasets used by the evaluation harness
+// and defines their format.
 package evaldata
 
 import (
 	_ "embed"
 	"encoding/json"
+	"strings"
 )
 
 //go:embed golden.json
 var goldenJSON []byte
 
+// EvalQuery is one golden question. Evidence lists the accepted wordings of
+// the one fact that answers it. A question that needs several facts lists
+// them in Facts instead, each with its own accepted wordings.
 type EvalQuery struct {
-	Query            string     `json:"query"`
-	KnowledgeBaseIDs []string   `json:"knowledge_base_ids,omitempty"`
-	Evidence         StringList `json:"evidence"`
+	Query            string       `json:"query"`
+	KnowledgeBaseIDs []string     `json:"knowledge_base_ids,omitempty"`
+	Evidence         StringList   `json:"evidence"`
+	Facts            []StringList `json:"facts,omitempty"`
+	ExpectedAnswer   Text         `json:"expected_answer,omitempty"`
+	QuestionType     string       `json:"question_type,omitempty"`
+	// Unanswerable means the documents do not have the answer, so the chat
+	// should say so. question_type "unanswerable" means the same.
+	Unanswerable bool `json:"unanswerable,omitempty"`
+}
+
+// NoAnswer reports whether the documents are known not to answer q.
+func (q EvalQuery) NoAnswer() bool {
+	return q.Unanswerable || q.QuestionType == "unanswerable"
+}
+
+// RequiredFacts are the facts a passage list must contain to answer q, each
+// as its accepted wordings; none for a question search can't be scored on.
+func (q EvalQuery) RequiredFacts() []StringList {
+	if q.NoAnswer() {
+		return nil
+	}
+	facts := q.Facts
+	if len(facts) == 0 {
+		facts = []StringList{q.Evidence}
+	}
+	var out []StringList
+	for _, wordings := range facts {
+		var kept StringList
+		for _, w := range wordings {
+			if strings.TrimSpace(w) != "" {
+				kept = append(kept, w)
+			}
+		}
+		if len(kept) > 0 {
+			out = append(out, kept)
+		}
+	}
+	return out
+}
+
+// Reference is the right answer to grade against: the expected answer, else
+// the required facts.
+func (q EvalQuery) Reference() string {
+	if q.ExpectedAnswer != "" {
+		return string(q.ExpectedAnswer)
+	}
+	var facts []string
+	for _, wordings := range q.RequiredFacts() {
+		facts = append(facts, wordings[0])
+	}
+	return strings.Join(facts, "; ")
+}
+
+// Text accepts any JSON value as text, so an answer written as a number loads.
+type Text string
+
+func (t *Text) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil { // null leaves it empty
+		*t = Text(strings.TrimSpace(s))
+		return nil
+	}
+	*t = Text(data)
+	return nil
 }
 
 // StringList accepts either a JSON string or an array of strings, so the
@@ -85,7 +150,8 @@ type PlannerTurn struct {
 // PlannerCase is one question with the plans that count as right. WantOp
 // lists the acceptable operations; WantDocs, when set, is the exact set of
 // documents (by title); DocsWithin, when set, bounds them. WantParts means the
-// question asks separate things that need a search each.
+// question asks separate things that need a search each. QueryWithout are
+// words of the conversation that must not get into the planned query.
 type PlannerCase struct {
 	Name       string        `json:"name"`
 	Catalog    []string      `json:"catalog,omitempty"` // titles; default: the whole catalog
@@ -96,6 +162,8 @@ type PlannerCase struct {
 	WantDocs   []string      `json:"want_docs,omitempty"`
 	DocsWithin []string      `json:"docs_within,omitempty"`
 	WantParts  bool          `json:"want_parts,omitempty"`
+
+	QueryWithout []string `json:"query_without,omitempty"`
 }
 
 type PlannerDataset struct {

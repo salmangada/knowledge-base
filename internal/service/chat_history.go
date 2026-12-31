@@ -2,6 +2,7 @@ package service
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/salman/knowledge-base/internal/models"
@@ -60,6 +61,31 @@ var citationOrCode = func() *regexp.Regexp {
 	const cite = `\[\d{1,3}(?:\s*[,–-]\s*\d{1,3})*\]`
 	return regexp.MustCompile("```[\\s\\S]*?(?:```|$)|~~~[\\s\\S]*?(?:~~~|$)|`[^`\n]+`|([ \t]*" + cite + "(?:[ \t]*,?[ \t]*" + cite + ")*)")
 }()
+
+var numberOrRange = regexp.MustCompile(`(\d{1,3})(?:\s*[–-]\s*(\d{1,3}))?`)
+
+// citedNumbers returns the source numbers an answer cites, in order, with
+// repeats.
+func citedNumbers(text string) []int {
+	var out []int
+	for _, m := range citationOrCode.FindAllStringSubmatchIndex(text, -1) {
+		isLink := m[1] < len(text) && text[m[1]] == '('
+		if m[2] < 0 || isLink {
+			continue
+		}
+		for _, r := range numberOrRange.FindAllStringSubmatch(text[m[2]:m[3]], -1) {
+			from, _ := strconv.Atoi(r[1])
+			to, err := strconv.Atoi(r[2])
+			if err != nil {
+				to = from
+			}
+			for n := from; n <= to; n++ {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
 
 // stripCitations removes [n] source numbers from an answer, but not Markdown
 // links or code.

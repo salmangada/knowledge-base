@@ -148,7 +148,7 @@ func main() {
 	searchHandler := handler.NewSearchHandler(searchSvc, kbRepo, settingsSvc)
 	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo, resumeProfileRepo, docSvc)
 	settingsHandler := handler.NewSettingsHandler(settingsSvc)
-	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo, rerankSvc, evalJobRepo, settingsSvc)
+	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo, rerankSvc, evalJobRepo, settingsSvc, chatSvc)
 
 	// 10. Initialize research feature (routes are always on; web search is optional)
 	researchSvc := service.NewResearchService(llmClients, cfg)

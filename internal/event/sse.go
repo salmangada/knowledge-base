@@ -29,6 +29,7 @@ var sseEvents = map[EventType]string{
 	EventThinking:   "thinking",
 	EventWebSources: "web_sources",
 	EventTurn:       "turn",
+	EventToolCall:   "tool_call",
 }
 
 // StreamToSSE runs pipeline and sends the events it emits on eventBus to the

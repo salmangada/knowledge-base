@@ -46,6 +46,16 @@ func TestStreamToSSE_SuccessEndsWithOneComplete(t *testing.T) {
 	}
 }
 
+func TestStreamToSSE_SendsToolCalls(t *testing.T) {
+	got := stream(context.Background(), func(bus *EventBus) error {
+		bus.Emit(context.Background(), Event{Type: EventToolCall, Data: map[string]string{"input": "owner"}})
+		return nil
+	})
+	if !strings.Contains(got, `{"type":"tool_call","data":{"input":"owner"}}`) {
+		t.Fatalf("got:\n%s", got)
+	}
+}
+
 func TestStreamToSSE_ErrorMidStreamEndsWithOneError(t *testing.T) {
 	got := stream(context.Background(), func(bus *EventBus) error {
 		text(bus, "partial")

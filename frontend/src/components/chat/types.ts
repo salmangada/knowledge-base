@@ -1,5 +1,6 @@
 // Shared view-model for every chat-like surface (knowledge base chat, web research).
 import type { CitedPassage } from '../citation'
+import type { ToolCall } from '../../types'
 
 export interface ChatSource {
   /** 1-based number the model cites as [n]. */
@@ -31,6 +32,8 @@ export interface UIMessage {
   content: string
   sources?: ChatSource[]
   steps?: ChatStep[]
+  /** Tools the model used for this answer; unknown for older answers. */
+  toolCalls?: ToolCall[]
   error?: string
   /** The user stopped the answer, or left before it finished. */
   stopped?: boolean
@@ -60,6 +63,13 @@ export function pushStep(msg: UIMessage, label: string) {
 
 export function finishSteps(msg: UIMessage) {
   msg.steps?.forEach((s) => (s.status = 'done'))
+}
+
+/** Whether an answer used tools, and how often. */
+export function toolUseLabel(calls: ToolCall[]): string {
+  const name = calls.every((c) => c.tool === 'search_knowledge_base') ? 'Search tool' : 'Tools'
+  if (calls.length === 0) return `${name} not used`
+  return `${name} used ${calls.length === 1 ? 'once' : `${calls.length} times`}`
 }
 
 export function hostname(url: string): string {

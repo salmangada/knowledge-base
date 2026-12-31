@@ -14,9 +14,9 @@ func NewDeepSeekClient(apiKey, baseURL, model string) *DeepSeekClient {
 	if model == "" {
 		model = "deepseek-chat"
 	}
-	return &DeepSeekClient{
-		OpenAIClient: NewOpenAIClientWithModel(apiKey, baseURL, model),
-	}
+	client := NewOpenAIClientWithModel(apiKey, baseURL, model)
+	client.sendReasoning = true
+	return &DeepSeekClient{OpenAIClient: client}
 }
 
 func (c *DeepSeekClient) Provider() Provider {

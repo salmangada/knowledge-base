@@ -2,6 +2,10 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jmoiron/sqlx"
@@ -51,5 +55,32 @@ func TestMessage_NotSavedIntoADeletedSession(t *testing.T) {
 	var n int
 	if err := db.Get(&n, `SELECT COUNT(*) FROM messages`); err != nil || n != 0 {
 		t.Fatalf("%d messages left in a deleted chat, err %v", n, err)
+	}
+}
+
+func TestMessage_ToolCallsRoundTrip(t *testing.T) {
+	db := newMigratedTestDB(t)
+	repo := NewMessageRepository(db)
+	ctx := context.Background()
+	addSession(t, db, "s1")
+	calls := models.ToolCalls{{Tool: "search_knowledge_base", Input: `Who owns "slot-sync"?`}}
+	for i, c := range []models.ToolCalls{nil, {}, calls} {
+		msg := &models.Message{ID: fmt.Sprint("m", i), SessionID: "s1", Role: models.RoleAssistant, Content: "x", References: "[]", Status: models.MessageComplete, ToolCalls: c}
+		if err := repo.Create(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := repo.GetRecentBySession(ctx, "s1", 10)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("%d messages, err %v", len(got), err)
+	}
+	if got[0].ToolCalls != nil || got[1].ToolCalls == nil || len(got[1].ToolCalls) != 0 || !slices.Equal(got[2].ToolCalls, calls) {
+		t.Fatalf("calls = %#v, %#v, %#v", got[0].ToolCalls, got[1].ToolCalls, got[2].ToolCalls)
+	}
+	// The client tells "none made" from "not known" by [] and null.
+	for i, want := range []string{`"tool_calls":null`, `"tool_calls":[]`} {
+		if data, _ := json.Marshal(got[i]); !strings.Contains(string(data), want) {
+			t.Errorf("%s lacks %s", data, want)
+		}
 	}
 }

@@ -3,6 +3,7 @@ import { computed, nextTick, ref } from 'vue'
 import MarkdownContent from './MarkdownContent.vue'
 import ThinkingSteps from './ThinkingSteps.vue'
 import SourceList from './SourceList.vue'
+import ToolUse from './ToolUse.vue'
 import CitationPopover from './CitationPopover.vue'
 import AnswerActions from './AnswerActions.vue'
 import BaseButton from '../ui/BaseButton.vue'
@@ -34,6 +35,12 @@ const sourceList = ref<InstanceType<typeof SourceList> | null>(null)
 const showSkeleton = computed(
   () => props.streaming && !props.message.content && !(props.message.steps?.length)
 )
+
+// "Not used" is only certain once the answer is finished.
+const showToolUse = computed(() => {
+  const calls = props.message.toolCalls
+  return !!calls && !!props.message.content && (calls.length > 0 || !props.streaming)
+})
 
 // Citation hover preview
 const popover = ref<InstanceType<typeof CitationPopover> | null>(null)
@@ -179,6 +186,8 @@ function onEditorKey(e: KeyboardEvent) {
       <p v-if="message.stopped && !streaming" class="mt-2 text-xs text-gray-400">Stopped before it finished.</p>
 
       <SourceList v-if="sources.length && (message.content || !streaming)" ref="sourceList" :sources="sources" @open="emit('openSource', $event)" />
+
+      <ToolUse v-if="showToolUse" :calls="message.toolCalls!" />
 
       <!-- Follow-up suggestions -->
       <TransitionGroup

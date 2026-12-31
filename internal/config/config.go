@@ -122,6 +122,10 @@ type ConversationConfig struct {
 	// a summary, a comparison or a clarifying question (planner.go). It
 	// replaces the rewrite call for follow-ups. Off: lookups only, as before.
 	EnablePlanner bool `mapstructure:"enable_planner"`
+	// EnableSecondSearch lets the model search again for a fact the first
+	// search lacks: by tool (chat_tool_search.go) or, without tool support, by
+	// a check line (chat_second_search.go).
+	EnableSecondSearch bool `mapstructure:"enable_second_search"`
 	// AnswerTemperature is the sampling temperature of the chat answer. Low
 	// keeps answers close to the sources' wording and numbers.
 	AnswerTemperature float64 `mapstructure:"answer_temperature"`

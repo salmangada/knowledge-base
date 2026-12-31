@@ -1,12 +1,33 @@
 import api from './client'
 
+/** The chat's answer to one question, graded against the reference answer. */
+export interface AnswerGrade {
+  answer: string
+  verdict?: 'correct' | 'missing' | 'incorrect'
+  reason?: string
+  faithfulness?: number
+  unsupported?: string[]
+  context_recall?: number
+  not_retrieved?: string[]
+  failed_at?: 'search' | 'answer'
+  /** What the chat looked up in a second search before answering. */
+  second_search?: string
+  error?: string
+}
+
 export interface EvalQueryResult {
   query: string
+  type?: string
+  /** No evidence to look for, so it is left out of the search metrics. */
+  unscored?: boolean
   retrieved: number
   first_relevant_rank: number
   reranked_first_relevant_rank?: number
   relevant: boolean
+  missing?: string[]
+  context_hit?: boolean
   preview?: string[]
+  answer?: AnswerGrade
   error?: string
 }
 
@@ -19,13 +40,56 @@ export interface EvalMetrics {
   precision_at_5: number
   ndcg_at_5: number
   map: number
+  recall_at_5?: number
+}
+
+/** Whether the facts reach the text the chat model reads. */
+export interface ContextMetrics {
+  evaluated: number
+  hits: number
+  recall: number
+  avg_chars: number
+}
+
+export interface AnswerMetrics {
+  graded: number
+  failed?: number
+  correct: number
+  missing: number
+  incorrect: number
+  score: number
+  faithfulness: number
+  context_recall: number
+  search_failures: number
+  answer_failures: number
+  second_searches?: number
+  unanswerable?: number
+  unanswerable_correct?: number
+  error?: string
+}
+
+export interface TypeScore {
+  type: string
+  questions: number
+  scored: number
+  hit_at_5: number
+  mrr: number
+  context_hits?: number
+  graded?: number
+  correct?: number
+  not_found?: number
+  incorrect?: number
 }
 
 export interface EvalReport {
   total_queries: number
   skipped: number
+  unscored?: number
   retrieval: EvalMetrics
   reranked?: EvalMetrics
+  context?: ContextMetrics
+  answers?: AnswerMetrics
+  by_type?: TypeScore[]
   results: EvalQueryResult[]
 }
 
@@ -37,7 +101,17 @@ export const getEvalReport = (kbIds: string[] = []) =>
 
 export interface EvalDataset {
   default_kb_ids?: string[]
-  queries: { query: string; knowledge_base_ids?: string[]; evidence: string[] }[]
+  queries: {
+    query: string
+    knowledge_base_ids?: string[]
+    /** Wordings of the one fact a passage must have; any of them counts. */
+    evidence?: string[]
+    /** Every fact the answer needs, each as one wording or several. */
+    facts?: (string | string[])[]
+    expected_answer?: string
+    question_type?: string
+    unanswerable?: boolean
+  }[]
 }
 
 export const runUploadedEval = (dataset: EvalDataset, kbIds: string[] = []) =>
@@ -65,8 +139,8 @@ export interface EvalJob {
   updated_at: string
 }
 
-export const createEvalJob = (kbIds: string[] = [], dataset?: EvalDataset, datasetName?: string) =>
-  api.post<EvalJob>('/eval/jobs', { kb_ids: kbIds, dataset, dataset_name: datasetName })
+export const createEvalJob = (kbIds: string[] = [], dataset?: EvalDataset, datasetName?: string, gradeAnswers = false) =>
+  api.post<EvalJob>('/eval/jobs', { kb_ids: kbIds, dataset, dataset_name: datasetName, grade_answers: gradeAnswers })
 
 export const listEvalJobs = () => api.get<{ jobs: EvalJob[] }>('/eval/jobs')
 

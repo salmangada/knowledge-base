@@ -8,7 +8,7 @@ import (
 
 func TestBuildChatRequest_ReasoningModels(t *testing.T) {
 	opts := Options{Temperature: 0.2, MaxTokens: 1024}
-	for _, model := range []string{"gpt-5.4-pro-2026-03-05", "gpt-5-mini", "o3-mini", "o4-mini", "o1"} {
+	for _, model := range []string{"gpt-5.4-pro-2026-03-05", "gpt-5-mini", "gpt-6-luna", "o3-mini", "o4-mini", "o1"} {
 		req := buildChatRequest(model, nil, opts, false)
 		if err := openai.NewReasoningValidator().Validate(req); err != nil {
 			t.Fatalf("%s: library rejects the request: %v", model, err)

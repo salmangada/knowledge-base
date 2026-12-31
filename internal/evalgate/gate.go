@@ -64,7 +64,7 @@ func NewBaseline(report service.EvalReport, dataset, model string, tol Tolerance
 		Context:        report.Context,
 	}
 	for _, r := range report.Results {
-		if r.Error == "" {
+		if r.Error == "" && !r.Unscored {
 			b.Ranks[r.Query] = r.FirstRelevantRank
 			if report.Context != nil && !r.ContextHit {
 				b.ContextMissed = append(b.ContextMissed, r.Query)
@@ -176,16 +176,16 @@ func Compare(b Baseline, report service.EvalReport, model string) Verdict {
 	score("MAP", base.MAP, cur.MAP, tol.MAP)
 	hits("Hit@1", base.HitAt1, cur.HitAt1, tol.HitAt1)
 	hits("Hit@5", base.HitAt5, cur.HitAt5, tol.HitAt5)
-	v.Rows = append(v.Rows, MetricRow{
-		Name: "Precision@5", Baseline: fmt.Sprintf("%.3f", base.PrecisionAt5),
-		Current: fmt.Sprintf("%.3f", cur.PrecisionAt5), Change: signed(cur.PrecisionAt5 - base.PrecisionAt5),
-		Pass: true,
-	})
+	info := func(name string, before, after float64) {
+		v.Rows = append(v.Rows, MetricRow{Name: name, Baseline: fmt.Sprintf("%.3f", before), Current: fmt.Sprintf("%.3f", after), Change: signed(after - before), Pass: true})
+	}
+	info("Precision@5", base.PrecisionAt5, cur.PrecisionAt5)
+	info("Recall@5", base.RecallAt5, cur.RecallAt5)
 	v.compareContext(b, report)
 
 	for _, r := range report.Results {
 		before, known := b.Ranks[r.Query]
-		if !known || r.Error != "" || before == r.FirstRelevantRank {
+		if !known || r.Error != "" || r.Unscored || before == r.FirstRelevantRank {
 			continue
 		}
 		c := QueryChange{Query: r.Query, Before: before, After: r.FirstRelevantRank}
@@ -243,7 +243,7 @@ func (v *Verdict) compareContext(b Baseline, report service.EvalReport) {
 		missed[q] = true
 	}
 	for _, r := range report.Results {
-		if _, known := b.Ranks[r.Query]; known && r.Error == "" && !r.ContextHit && !missed[r.Query] {
+		if _, known := b.Ranks[r.Query]; known && r.Error == "" && !r.Unscored && !r.ContextHit && !missed[r.Query] {
 			v.ContextLost = append(v.ContextLost, r.Query)
 		}
 	}
