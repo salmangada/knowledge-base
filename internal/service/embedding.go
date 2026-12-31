@@ -396,17 +396,42 @@ func (e *EmbeddingService) BatchEmbedWithPool(ctx context.Context, texts []strin
 	var wg sync.WaitGroup
 	var firstErr error
 
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
+	hasFailed := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return firstErr != nil
+	}
+
 	batchSize := e.batchSize
 	if batchSize <= 0 {
 		batchSize = 5
 	}
 
 	for i := 0; i < len(texts); i += batchSize {
+		// Check before every submission: a worker may have failed while the
+		// caller was waiting for the pool to accept the previous batch.
+		if err := ctx.Err(); err != nil {
+			recordErr(err)
+			break
+		}
+		if hasFailed() {
+			break
+		}
+
 		end := i + batchSize
 		if end > len(texts) {
 			end = len(texts)
 		}
-
 		batchStart := i
 		batch := texts[i:end]
 		wg.Add(1)
@@ -414,13 +439,20 @@ func (e *EmbeddingService) BatchEmbedWithPool(ctx context.Context, texts []strin
 		err := e.pool.Submit(func() {
 			defer wg.Done()
 
+			// Work may have sat in the pool queue while another batch failed
+			// or the caller cancelled the operation. Do not make another
+			// provider request in either case.
+			if err := ctx.Err(); err != nil {
+				recordErr(err)
+				return
+			}
+			if hasFailed() {
+				return
+			}
+
 			embeddings, err := e.BatchEmbed(ctx, batch)
 			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
+				recordErr(err)
 				log.Printf("Batch embedding error (offset=%d): %v", batchStart, err)
 				return
 			}
@@ -433,14 +465,20 @@ func (e *EmbeddingService) BatchEmbedWithPool(ctx context.Context, texts []strin
 		})
 		if err != nil {
 			wg.Done()
-			return nil, fmt.Errorf("failed to submit embedding task: %w", err)
+			recordErr(fmt.Errorf("failed to submit embedding task: %w", err))
+			break
 		}
 	}
 
+	// Always drain tasks accepted by the pool before returning, including
+	// when submission itself fails or the context is cancelled.
 	wg.Wait()
 
-	if firstErr != nil {
-		return nil, firstErr
+	mu.Lock()
+	err := firstErr
+	mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 
 	return results, nil
