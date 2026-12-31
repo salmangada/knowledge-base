@@ -110,7 +110,15 @@ export interface Message {
   status?: 'complete' | 'stopped' | 'failed'
   /** What the user thought of the answer. */
   rating?: 'up' | 'down'
+  /** Tools the model used for the answer; null when not known. */
+  tool_calls?: ToolCall[] | null
   created_at: string
+}
+
+export interface ToolCall {
+  tool: string
+  /** What the tool was asked. */
+  input: string
 }
 
 export interface ChatRequest {
@@ -134,7 +142,7 @@ export interface Chunk {
 }
 
 export interface SSEEvent {
-  type: 'turn' | 'stream' | 'references' | 'thinking' | 'complete' | 'error' | 'web_sources'
+  type: 'turn' | 'stream' | 'references' | 'thinking' | 'complete' | 'error' | 'web_sources' | 'tool_call'
   data: any
 }
 

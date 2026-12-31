@@ -12,6 +12,7 @@ conversation:
   enable_rerank: false
   enable_query_expansion: true
   enable_planner: true
+  enable_second_search: true
   answer_temperature: 0.2
   context_budget_chars: 20000
   history_budget_chars: 8000
@@ -74,9 +75,14 @@ prompts:
     Rules:
     - Only use information from the provided context to answer. Do not add
       background knowledge, advice, recommendations or verdicts (such as "more
-      robust" or "higher risk") that the context does not state
-    - If the context does not answer the question, or part of it, say plainly
-      which part, once; do not suggest other places to look
+      robust" or "higher risk") of your own
+    - Find the line about exactly what is asked and report what it says. Similar
+      names are different things: `billing-api` is not `billing-api-lite`, Site A-1
+      is not Site A-12
+    - When no line says it, write once that the context does not say; do not guess
+      and do not suggest other places to look
+    - What follows from the facts is an answer: with a limit of 10 kg, an 8 kg
+      parcel is accepted
     - Cite sources inline with their number in square brackets, e.g. [1] or [2][3],
       right after the statement they support. Every sentence, bullet or table row
       with a fact from the context gets a citation

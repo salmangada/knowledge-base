@@ -81,6 +81,7 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 
 	var vectorResults []*vectorstore.SearchResult
 	var keywordResults []*vectorstore.SearchResult
+	var nameResults []*vectorstore.SearchResult
 	var fuzzyResults []*vectorstore.SearchResult
 	var graphResults []*vectorstore.SearchResult
 	var mu sync.Mutex
@@ -144,6 +145,11 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			nameResults = s.nameSearch(ctx, query, kbIDs, docIDs, topK)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			fuzzyResults = s.fuzzySearch(ctx, query, kbIDs, docIDs, topK)
 		}()
 	}
@@ -169,9 +175,9 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 		}
 	}
 
-	// Step 6: Reciprocal Rank Fusion across vector, keyword, fuzzy and graph
-	// sources.
-	allResults := fuseRRF(vectorResults, keywordResults, fuzzyResults, graphResults)
+	// Step 6: Reciprocal Rank Fusion across vector, keyword, name, fuzzy and
+	// graph sources.
+	allResults := fuseRRF(vectorResults, keywordResults, nameResults, fuzzyResults, graphResults)
 
 	// Step 7: Vector hits carry only IDs; fetch their text from Postgres. This
 	// runs before the topK cut so dropped hits do not leave the list short.
@@ -374,6 +380,24 @@ func (s *SearchService) fuzzySearch(ctx context.Context, query string, kbIDs, do
 		return nil
 	}
 	trace.Logf(ctx, "Fuzzy keyword search for unknown words %v returned %d results", terms, len(rows))
+	return rankedResults(rows, "fuzzy")
+}
+
+// nameSearch finds the chunks about exactly the things query names. As its
+// own list in the fusion it puts "billing-api" before "billing-api-v2".
+func (s *SearchService) nameSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) []*vectorstore.SearchResult {
+	rows, err := s.chunkRepo.NameSearch(ctx, query, kbIDs, docIDs, topK)
+	if err != nil {
+		trace.Logf(ctx, "Name search error: %v", err)
+		return nil
+	}
+	if len(rows) > 0 {
+		trace.Logf(ctx, "Name search returned %d results", len(rows))
+	}
+	return rankedResults(rows, "keyword")
+}
+
+func rankedResults(rows []repository.FullTextResult, matchType string) []*vectorstore.SearchResult {
 	results := make([]*vectorstore.SearchResult, 0, len(rows))
 	for _, r := range rows {
 		results = append(results, &vectorstore.SearchResult{
@@ -385,7 +409,7 @@ func (s *SearchService) fuzzySearch(ctx context.Context, query string, kbIDs, do
 			KnowledgeBaseID: r.KnowledgeBaseID,
 			ChunkID:         r.ID,
 			ChunkIndex:      r.ChunkIndex,
-			MatchType:       "fuzzy",
+			MatchType:       matchType,
 			Metadata:        r.Metadata,
 		})
 	}

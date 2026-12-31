@@ -72,7 +72,7 @@ func TestDeepResearch_GatesBySourcesMode(t *testing.T) {
 
 func TestEval_SyncAndJobRequireEmbeddingAndModel(t *testing.T) {
 	r := authed()
-	h := NewEvalHandler(nil, nil, nil, nil, &fakeKeys{ready: service.Readiness{Model: true}})
+	h := NewEvalHandler(nil, nil, nil, nil, &fakeKeys{ready: service.Readiness{Model: true}}, nil)
 	r.GET("/eval", h.Run)
 	r.POST("/eval", h.Upload)
 	r.POST("/eval/jobs", h.CreateJob)

@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/lib/pq"
@@ -48,6 +51,10 @@ type ChunkRepository interface {
 	// FullTextSearch ranks chunks of the given knowledge bases by keyword
 	// match. A non-empty docIDs limits it to those documents.
 	FullTextSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]FullTextResult, error)
+	// NameSearch finds the chunks that contain a name the query mentions
+	// ("billing-api", "Site A-12") exactly, so not "billing-api-v2", ranked by
+	// keyword match. Nothing when the query has no name the documents have.
+	NameSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]FullTextResult, error)
 	// FuzzySearch matches the query's words that no chunk of the knowledge
 	// bases contains (typos, partial words) by trigram similarity. It returns
 	// those words and the chunks containing a similar word, best first.
@@ -216,6 +223,26 @@ func (r *chunkRepository) FullTextSearch(ctx context.Context, query string, kbID
 	return results, err
 }
 
+func (r *chunkRepository) NameSearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]FullTextResult, error) {
+	candidates := nameCandidates(query)
+	if len(candidates) == 0 || len(kbIDs) == 0 {
+		return nil, nil
+	}
+	var names []string
+	if err := r.db.SelectContext(ctx, &names, ChunkRareNames, pq.Array(candidates), pq.Array(kbIDs), maxNameChunks); err != nil {
+		return nil, err
+	}
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if docIDs == nil {
+		docIDs = []string{}
+	}
+	var results []FullTextResult
+	err := r.db.SelectContext(ctx, &results, ChunkNameSearch, query, pq.Array(kbIDs), topK, pq.Array(docIDs), keywordCompounds(query), pq.Array(longestNames(names)))
+	return results, err
+}
+
 func (r *chunkRepository) FuzzySearch(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]string, []FullTextResult, error) {
 	terms := fuzzyTerms(query)
 	if len(terms) == 0 || len(kbIDs) == 0 {
@@ -319,4 +346,69 @@ func keywordCompounds(query string) string {
 		out = append(out, words[i]+words[i+1])
 	}
 	return strings.Join(out, " | ")
+}
+
+const (
+	// maxNameChunks: a "name" in more chunks than this is an ordinary word
+	// ("on-call", "same-day"), which says little about where the answer is.
+	maxNameChunks = 200
+	// maxNameCandidates caps the names looked up for one query.
+	maxNameCandidates = 24
+	// maxNameWords is the longest name recognised when typed with spaces.
+	maxNameWords = 4
+)
+
+var nameToken = regexp.MustCompile(`[\p{L}\p{N}]+(?:[-_.][\p{L}\p{N}]+)*`)
+
+// nameCandidates returns what could be a name in query: words joined by "-",
+// "_" or ".", as typed, and runs of 2 to 4 plain words joined by "-", so
+// "ora 9" also finds "ORA-9". Which of them are names is up to the documents.
+func nameCandidates(query string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(name string) {
+		first, _, _ := strings.Cut(name, "-")
+		if len(out) < maxNameCandidates && !seen[name] && !compoundSkip[first] && strings.ContainsFunc(name, unicode.IsLetter) {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	var runs [][]string
+	var run []string
+	end := func() { runs, run = append(runs, run), nil }
+	for _, w := range nameToken.FindAllString(strings.ToLower(query), -1) {
+		switch {
+		case strings.ContainsAny(w, "-_."):
+			add(w)
+			end()
+		case compoundSkip[w]:
+			end()
+		default:
+			run = append(run, w)
+		}
+	}
+	end()
+	for n := 2; n <= maxNameWords; n++ {
+		for _, words := range runs {
+			for i := 0; i+n <= len(words); i++ {
+				add(strings.Join(words[i:i+n], "-"))
+			}
+		}
+	}
+	return out
+}
+
+// longestNames drops the names that are part of a longer one: a question
+// about "cargo-archiver-ng" is not about "cargo-archiver".
+func longestNames(names []string) []string {
+	var out []string
+	for _, name := range names {
+		part := slices.ContainsFunc(names, func(longer string) bool {
+			return longer != name && strings.Contains("-"+longer+"-", "-"+name+"-")
+		})
+		if !part {
+			out = append(out, name)
+		}
+	}
+	return out
 }

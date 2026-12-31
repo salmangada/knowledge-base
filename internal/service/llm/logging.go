@@ -59,6 +59,8 @@ type tracedClient struct{ inner Client }
 
 func (t *tracedClient) Provider() Provider { return t.inner.Provider() }
 
+func (t *tracedClient) SupportsTools() bool { return SupportsTools(t.inner) }
+
 // callCounterKey carries the counter of WithCallCounter.
 type callCounterKey struct{}
 
@@ -106,6 +108,7 @@ type promptLog struct {
 	MaxTokens   int       `json:"max_tokens,omitempty"`
 	Messages    int       `json:"messages"`
 	Chars       int       `json:"chars"`
+	Tools       []string  `json:"tools,omitempty"` // names of the tools on offer
 	Query       []Message `json:"query,omitempty"` // full mode only
 }
 
@@ -126,10 +129,14 @@ func (t *tracedClient) logPrompt(ctx context.Context, kind string, messages []Me
 	for _, m := range messages {
 		entry.Chars += len(m.Content)
 	}
+	for _, tool := range opts.Tools {
+		entry.Tools = append(entry.Tools, tool.Name)
+	}
 	if mode == LogFull {
 		entry.Query = make([]Message, len(messages))
 		for i, m := range messages {
-			entry.Query[i] = Message{Role: m.Role, Content: clipLog(m.Content)}
+			m.Content = clipLog(m.Content)
+			entry.Query[i] = m
 		}
 	}
 	writeJSONLine(ctx, "LLM call", entry)

@@ -159,8 +159,11 @@ func run(ctx context.Context, dir string, update bool, summaryPath string, keep 
 		return 0, fmt.Errorf("eval: %w", err)
 	}
 	chatSvc := service.NewChatService(searchSvc, nil, noModels, nil, nil, chunkRepo, docRepo, kbRepo, profileRepo, cfg)
-	if err := chatSvc.ScoreContext(ctx, dataset, report); err != nil {
+	if err := chatSvc.ScoreContext(ctx, dataset, nil, report); err != nil {
 		return 0, fmt.Errorf("scoring the context: %w", err)
+	}
+	if err := chatSvc.ScoreDepth(ctx, dataset, nil, report); err != nil {
+		return 0, fmt.Errorf("scoring deeper searches: %w", err)
 	}
 	datasetName := fmt.Sprintf("golden.json (%d questions)", len(dataset.Queries))
 

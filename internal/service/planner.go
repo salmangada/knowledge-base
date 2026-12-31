@@ -7,6 +7,7 @@ import (
 	"log"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,10 @@ const (
 	PlanCompare PlanOp = "compare"
 	// PlanClarify asks the user which documents they mean, without retrieval.
 	PlanClarify PlanOp = "clarify"
+	// PlanConversation answers from the conversation, without retrieval.
+	PlanConversation PlanOp = "conversation"
+	// PlanUnclear asks the user to say it in other words.
+	PlanUnclear PlanOp = "unclear"
 )
 
 // QueryPlan is how one question is answered. resolvePlan builds it from the
@@ -109,14 +114,11 @@ Conversation so far:
 Question: {{.Question}}
 
 Choose one operation:
-- "lookup": the question asks for specific facts, explanations or details. They will be searched for.
-- "summarize": the question asks for a summary, an overview or the main points of one or more whole documents.
-- "compare": the question asks what several documents say together, how they differ, or to compare them.
-- "clarify": the question refers to a document ("the doc", "this file") and it is unclear which one is meant.
+{{.Kinds}}
 
 Fields:
 - "documents": ids of the documents the question is about. "this document" or "the doc" usually means one marked (selected); "it", "they" or "these" in a follow-up usually means the ones marked (cited), which the previous answer used. Leave it empty when the question is about the knowledge base in general.
-- "query": the question rewritten to stand alone, with pronouns and references resolved.
+- "query": the question rewritten to stand alone, with pronouns and references resolved. Copy a message you do not understand unchanged; never put an earlier question in its place.
 - "searches": only for "lookup", when the question asks 2 or 3 separate things that are likely answered in different places: one short search query for each, complete on its own. Leave it empty for a question about one thing.
 - "clarify": only for "clarify", one short question asking which document the user means.
 - "options": only for "clarify", 2 to 4 versions of the user's question, each naming one likely document by its exact title, for the user to pick from.
@@ -141,16 +143,29 @@ type plannerReply struct {
 // rewritten as before.
 func (s *ChatService) planQuestion(ctx context.Context, pCtx *chatPipelineContext) *QueryPlan {
 	req := pCtx.request
+	asIs := func(op PlanOp, source string) *QueryPlan {
+		return &QueryPlan{Op: op, Query: req.Query, DocumentIDs: req.DocumentIDs, Source: source}
+	}
 	lookup := func(source string) *QueryPlan {
 		if err := s.rewriteQuery(ctx, pCtx); err != nil {
 			trace.Logf(ctx, "Query rewrite failed (using original): %v", err)
 			pCtx.rewrittenQuery = req.Query
 		}
-		return &QueryPlan{Op: PlanLookup, Query: pCtx.rewrittenQuery, DocumentIDs: req.DocumentIDs, Source: source}
+		plan := asIs(PlanLookup, source)
+		if keepsMessage(req.Query, pCtx.rewrittenQuery) {
+			plan.Query = pCtx.rewrittenQuery
+		}
+		return plan
+	}
+	if isSmallTalk(req.Query) {
+		return asIs(PlanConversation, "rules")
 	}
 
 	if !s.config.Conversation.EnablePlanner || len(req.KnowledgeBaseIDs) == 0 || !needsPlanning(req.Query, len(pCtx.history) > 0) {
 		return lookup("rules")
+	}
+	if onlySigns(req.Query) {
+		return asIs(PlanUnclear, "rules")
 	}
 	catalog, err := s.buildCatalog(ctx, pCtx)
 	pCtx.catalog = catalog
@@ -168,6 +183,15 @@ func (s *ChatService) planQuestion(ctx context.Context, pCtx *chatPipelineContex
 	}
 	plan := resolvePlan(reply, catalog, req.Query)
 	plan.Source = "llm"
+	switch {
+	case plan.Op == PlanConversation && len(pCtx.history) == 0:
+		plan = asIs(PlanLookup, "llm")
+	case !kindOf(plan.Op).noDocuments && plan.Op != PlanClarify && !docLevelCue.MatchString(req.Query) && !keepsMessage(req.Query, plan.Query):
+		trace.Logf(ctx, "Planner asked something else (%q); searching for the message itself", plan.Query)
+		plan = asIs(PlanLookup, "llm")
+	case !slices.ContainsFunc(plan.Searches, func(q string) bool { return keepsMessage(req.Query, q) }):
+		plan.Searches = nil
+	}
 	trace.Logf(ctx, "Plan: op=%s docs=%v query=%q searches=%q (planner said %q, docs %v)",
 		plan.Op, plan.DocumentIDs, plan.Query, plan.Searches, reply.Operation, []string(reply.Documents))
 	return plan
@@ -236,6 +260,11 @@ func rankCatalog(docs []catalogDoc, query string, limit int) []catalogDoc {
 	return docs
 }
 
+// plannerPrompt is the built-in prompt with the kinds of questions filled in.
+func plannerPrompt() string {
+	return strings.ReplaceAll(defaultPlannerPrompt, "{{.Kinds}}", kindLines())
+}
+
 // callPlanner asks the model for a plan and decodes its JSON reply.
 func (s *ChatService) callPlanner(ctx context.Context, pCtx *chatPipelineContext, catalog []catalogDoc) (plannerReply, error) {
 	var reply plannerReply
@@ -245,7 +274,7 @@ func (s *ChatService) callPlanner(ctx context.Context, pCtx *chatPipelineContext
 	}
 	prompt := s.config.Prompts.Planner
 	if strings.TrimSpace(prompt) == "" {
-		prompt = defaultPlannerPrompt
+		prompt = plannerPrompt()
 	}
 	prompt = strings.NewReplacer(
 		"{{.Documents}}", catalogLines(catalog),
@@ -343,6 +372,10 @@ func resolvePlan(reply plannerReply, catalog []catalogDoc, userQuery string) *Qu
 		op = PlanCompare
 	case "summary", "overview":
 		op = PlanSummarize
+	}
+	if kindOf(op).noDocuments {
+		plan.Op = op
+		return plan
 	}
 
 	// Documents the question names by title: a clicked follow-up such as

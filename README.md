@@ -68,7 +68,7 @@ A self-hosted RAG app built with Go and Vue. Bring your own model, or run everyt
     </td>
     <td width="50%" valign="top">
       <a id="evaluation"></a><b>Evaluation</b><br>
-      Upload a golden set, or build one from chat answers you rated down, and track Hit@k, MRR, nDCG and MAP for every run, question by question.
+      Upload a golden set, or build one from chat answers you rated down, and track how well search finds the facts (Hit@k, MRR, nDCG) and how good the chat's answers are, question by question.
       <br><br>
       <img src=".github/assets/screenshots/eval.png" alt="Retrieval evaluation metrics">
     </td>

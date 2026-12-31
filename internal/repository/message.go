@@ -32,7 +32,7 @@ func (r *messageRepository) Create(ctx context.Context, msg *models.Message) err
 
 func insertMessage(ctx context.Context, db sqlx.ExecerContext, msg *models.Message) error {
 	msg.CreatedAt = time.Now()
-	_, err := db.ExecContext(ctx, MessageInsert, msg.ID, msg.SessionID, msg.Role, msg.Content, msg.References, msg.Status, msg.CreatedAt, msg.ReplyTo)
+	_, err := db.ExecContext(ctx, MessageInsert, msg.ID, msg.SessionID, msg.Role, msg.Content, msg.References, msg.Status, msg.CreatedAt, msg.ReplyTo, msg.ToolCalls)
 	return err
 }
 

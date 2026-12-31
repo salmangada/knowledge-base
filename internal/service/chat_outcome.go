@@ -89,6 +89,7 @@ func (s *ChatService) saveAnswer(ctx context.Context, pCtx *chatPipelineContext,
 		Content:    pCtx.response.String(),
 		References: refs,
 		Status:     status,
+		ToolCalls:  append(models.ToolCalls{}, pCtx.toolCalls...),
 	}); err != nil {
 		trace.Logf(ctx, "Failed to save the answer: %v", err)
 	}

@@ -124,6 +124,49 @@ describe('how an answer ended', () => {
   })
 })
 
+describe('an answer as it arrives', () => {
+  it('forgets a draft the model took back', () => {
+    const store = streamingStore()
+    const { onStream } = chatApi.streamChat.mock.lastCall![2]
+    onStream('The owner is ')
+    onStream('not stated.')
+    expect(store.messages[1].content).toBe('The owner is not stated.')
+    onStream('', true)
+    expect(store.messages[1].content).toBe('')
+    onStream('Team Heron [2].')
+    expect(store.messages[1].content).toBe('Team Heron [2].')
+  })
+})
+
+describe('the tools an answer used', () => {
+  const call = { tool: 'search_knowledge_base', input: 'Which team owns slot-sync?' }
+
+  it('counts the calls as they are made', () => {
+    const store = streamingStore()
+    expect(store.messages[1].toolCalls).toEqual([])
+    const { onToolCall } = chatApi.streamChat.mock.lastCall![2]
+    onToolCall(call)
+    onToolCall({ ...call, input: 'Team Heron' })
+    expect(store.messages[1].toolCalls).toEqual([call, { ...call, input: 'Team Heron' }])
+  })
+
+  it('knows them after a reload, and says nothing about older answers', async () => {
+    chatApi.getSessionMessages.mockResolvedValue({
+      data: {
+        messages: [
+          { id: 'q', role: 'user', content: 'q', tool_calls: null },
+          { id: 'old', role: 'assistant', content: 'a', tool_calls: null },
+          { id: 'none', role: 'assistant', content: 'a', tool_calls: [] },
+          { id: 'one', role: 'assistant', content: 'a', tool_calls: [call] },
+        ],
+      },
+    })
+    const store = useChatStore()
+    await store.selectSession(session)
+    expect(store.messages.map((m) => m.toolCalls)).toEqual([undefined, undefined, [], [call]])
+  })
+})
+
 describe('document sources', () => {
   const ref = { content: 'x', document_id: 'd1', document_title: 'Kafka.pdf', chunk_id: 'c1', chunk_index: 7, score: 0.03 }
   const label = (extra: object) => referencesToSources([{ ...ref, ...extra }])[0].subtitle

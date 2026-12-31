@@ -24,8 +24,15 @@ type EvalHandler struct {
 	rerankSvc *service.RerankService
 	jobRepo   repository.EvalJobRepository
 	keys      userKeys
-	// runEval runs a dataset; a seam so tests can see which KBs a run reaches.
+	// runEval scores the search; a seam so tests can see which KBs a run reaches.
 	runEval func(ctx context.Context, dataset evaldata.Dataset, fallbackKBIDs []string) (*service.EvalReport, error)
+	// chat scores what the chat makes of the search; nil leaves that out.
+	chat chatScorer
+}
+
+type chatScorer interface {
+	ScoreContext(ctx context.Context, dataset evaldata.Dataset, fallbackKBIDs []string, report *service.EvalReport) error
+	ScoreAnswers(ctx context.Context, userID string, dataset evaldata.Dataset, fallbackKBIDs []string, report *service.EvalReport)
 }
 
 func NewEvalHandler(
@@ -34,8 +41,9 @@ func NewEvalHandler(
 	rerankSvc *service.RerankService,
 	jobRepo repository.EvalJobRepository,
 	keys userKeys,
+	chat chatScorer,
 ) *EvalHandler {
-	h := &EvalHandler{searchSvc: searchSvc, kbRepo: kbRepo, rerankSvc: rerankSvc, jobRepo: jobRepo, keys: keys}
+	h := &EvalHandler{searchSvc: searchSvc, kbRepo: kbRepo, rerankSvc: rerankSvc, jobRepo: jobRepo, keys: keys, chat: chat}
 	h.runEval = func(ctx context.Context, dataset evaldata.Dataset, fallbackKBIDs []string) (*service.EvalReport, error) {
 		return service.RunEval(ctx, h.searchSvc, h.rerankSvc, dataset, 5, fallbackKBIDs)
 	}
@@ -122,6 +130,9 @@ type createEvalJobRequest struct {
 	Dataset *evaldata.Dataset `json:"dataset"`
 	// DatasetName is the uploaded golden file's name, shown with the run.
 	DatasetName string `json:"dataset_name"`
+	// GradeAnswers also asks the chat every question and grades its answers,
+	// at three model calls per question.
+	GradeAnswers bool `json:"grade_answers"`
 }
 
 // BuiltInDatasetName labels runs that used the server's embedded dataset.
@@ -233,7 +244,7 @@ func (h *EvalHandler) CreateJob(c *gin.Context) {
 		return
 	}
 
-	go h.runJob(userID, job.ID, fallbackKBIDs, dataset)
+	go h.runJob(userID, job.ID, fallbackKBIDs, dataset, req.GradeAnswers)
 	c.JSON(http.StatusCreated, evalJobResponseFromModel(job))
 }
 
@@ -292,7 +303,7 @@ func jobContext(keys userKeys, userID, jobID string) (context.Context, error) {
 }
 
 // runJob runs a dataset already scoped to the job owner's knowledge bases.
-func (h *EvalHandler) runJob(userID, jobID string, fallbackKBIDs []string, dataset evaldata.Dataset) {
+func (h *EvalHandler) runJob(userID, jobID string, fallbackKBIDs []string, dataset evaldata.Dataset, gradeAnswers bool) {
 	ctx, err := jobContext(h.keys, userID, jobID)
 	if err != nil {
 		log.Printf("eval job %s: load user keys: %v", jobID, err)
@@ -305,6 +316,14 @@ func (h *EvalHandler) runJob(userID, jobID string, fallbackKBIDs []string, datas
 	if err != nil {
 		h.updateJob(ctx, jobID, "failed", "", err.Error())
 		return
+	}
+	if h.chat != nil {
+		if err := h.chat.ScoreContext(ctx, dataset, fallbackKBIDs, report); err != nil {
+			log.Printf("eval job %s: some questions have no context score: %v", jobID, err)
+		}
+		if gradeAnswers {
+			h.chat.ScoreAnswers(ctx, userID, dataset, fallbackKBIDs, report)
+		}
 	}
 
 	reportJSON, err := json.Marshal(report)

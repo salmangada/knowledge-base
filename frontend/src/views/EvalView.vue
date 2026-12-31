@@ -8,16 +8,25 @@ import { relativeTime } from '../components/relativeTime'
 import KBSelector from '../components/KBSelector.vue'
 import BaseButton from '../components/ui/BaseButton.vue'
 import BaseSpinner from '../components/ui/BaseSpinner.vue'
+import BaseToggle from '../components/ui/BaseToggle.vue'
+import AnswerDetail from '../components/eval/AnswerDetail.vue'
+import ChatScores from '../components/eval/ChatScores.vue'
 import FeedbackReview from '../components/eval/FeedbackReview.vue'
+import TypeScores from '../components/eval/TypeScores.vue'
 import { goldenDataset, MY_GOLDEN_SET } from '../components/eval/golden'
 import {
-  METRICS,
+  answerOutcome,
   formatDelta,
   formatMetric,
+  matchesFilter,
   metricFraction,
-  outcomeCounts,
+  metricsOf,
+  questionFilters,
   queryOutcome,
+  typeLabel,
+  type AnswerOutcome,
   type QueryOutcome,
+  type QuestionFilter,
 } from '../components/eval/evalReport'
 
 const docStore = useDocumentStore()
@@ -37,13 +46,14 @@ const golden = ref<GoldenQuestion[]>([])
 const selectedKBs = ref<string[]>([])
 const dataset = ref<EvalDataset | null>(null)
 const datasetName = ref('')
+const gradeAnswers = ref(false)
 const dragOver = ref(false)
 const submitting = ref(false)
 const formError = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 
 // Results view
-const filter = ref<'all' | QueryOutcome>('all')
+const filter = ref<QuestionFilter>('all')
 const queryFilter = ref('')
 const expanded = ref<Set<number>>(new Set())
 
@@ -185,6 +195,7 @@ function newEvaluation(kbIds: string[] = []) {
   composing.value = true
   reviewing.value = false
   selectedKBs.value = kbIds
+  gradeAnswers.value = false
   formError.value = ''
   sidebarOpen.value = false
 }
@@ -251,12 +262,24 @@ function clearDataset() {
   datasetName.value = ''
 }
 
+// Grading asks the user's own model, so the form says how often.
+const gradingCost = computed(() => {
+  const n = dataset.value?.queries.length
+  const calls = n ? `about ${(n * 3).toLocaleString()} calls for these ${n.toLocaleString()} questions` : 'about 3 calls per question'
+  return `Asks the chat every question and compares its answers with yours. Uses your chat model: ${calls}.`
+})
+
 async function submit() {
   if (submitting.value) return
   submitting.value = true
   formError.value = ''
   try {
-    const { data } = await createEvalJob(selectedKBs.value, dataset.value ?? undefined, dataset.value ? datasetName.value : undefined)
+    const { data } = await createEvalJob(
+      selectedKBs.value,
+      dataset.value ?? undefined,
+      dataset.value ? datasetName.value : undefined,
+      gradeAnswers.value,
+    )
     jobs.value = [data, ...jobs.value.filter((j) => j.id !== data.id)]
     selectedJobId.value = data.id
     composing.value = false
@@ -270,30 +293,15 @@ async function submit() {
 
 // ---- Results -------------------------------------------------------------
 
-const counts = computed(() => (report.value ? outcomeCounts(report.value) : null))
-
-const filterTabs = computed(() => {
-  const c = counts.value
-  if (!c || !report.value) return []
-  const tabs: { key: 'all' | QueryOutcome; label: string; n: number }[] = [
-    { key: 'all', label: 'All', n: report.value.results.length },
-  ]
-  if (report.value.reranked) {
-    tabs.push({ key: 'better', label: 'Rerank helped', n: c.better })
-    tabs.push({ key: 'worse', label: 'Rerank hurt', n: c.worse })
-  }
-  tabs.push({ key: 'miss', label: 'Missed', n: c.miss })
-  if (c.skipped) tabs.push({ key: 'skipped', label: 'Skipped', n: c.skipped })
-  return tabs
-})
+const filterTabs = computed(() => (report.value ? questionFilters(report.value) : []))
 
 const visibleResults = computed(() => {
   const r = report.value
   if (!r) return []
   const needle = queryFilter.value.trim().toLowerCase()
   return r.results
-    .map((res, index) => ({ res, index, outcome: queryOutcome(res, !!r.reranked) }))
-    .filter((x) => filter.value === 'all' || x.outcome === filter.value)
+    .map((res, index) => ({ res, index, outcome: queryOutcome(res, !!r.reranked), answer: answerOutcome(res) }))
+    .filter((x) => matchesFilter(x.res, filter.value, !!r.reranked))
     .filter((x) => !needle || x.res.query.toLowerCase().includes(needle))
 })
 
@@ -313,7 +321,15 @@ const outcomeStyle: Record<QueryOutcome, { label: string; cls: string }> = {
   worse: { label: 'Dropped', cls: 'bg-red-100 text-red-700' },
   same: { label: 'Same', cls: 'bg-surface-tertiary text-gray-600' },
   miss: { label: 'Missed', cls: 'bg-amber-100 text-amber-800' },
+  unscored: { label: 'No evidence', cls: 'bg-surface-tertiary text-gray-500' },
   skipped: { label: 'Skipped', cls: 'bg-surface-tertiary text-gray-500' },
+}
+
+const answerStyle: Record<AnswerOutcome, { label: string; cls: string }> = {
+  correct: { label: 'Correct', cls: 'bg-primary-100 text-primary-800' },
+  missing: { label: 'Not found', cls: 'bg-amber-100 text-amber-800' },
+  incorrect: { label: 'Wrong', cls: 'bg-red-100 text-red-700' },
+  ungraded: { label: 'Not graded', cls: 'bg-surface-tertiary text-gray-500' },
 }
 
 function downloadReport(job: EvalJob) {
@@ -482,7 +498,7 @@ function elapsed(job: EvalJob) {
         <header>
           <h1 class="text-2xl font-semibold tracking-tight text-gray-900">New evaluation</h1>
           <p class="mt-1 text-sm text-gray-500">
-            Measure how well search ranks the passages that answer each question, before and after reranking. It runs in the background.
+            Measure how well search finds what each question needs and, if you like, how good the chat's answers are. It runs in the background.
           </p>
         </header>
 
@@ -496,7 +512,7 @@ function elapsed(job: EvalJob) {
           <div>
             <p class="text-sm font-medium text-gray-900">Golden dataset</p>
             <p class="mb-2 text-xs text-gray-500">
-              Questions with the text a correct passage must contain. Optional: without one, the server's built-in dataset is used.
+              Questions with the text that answers them. Optional: without one, the server's built-in dataset is used.
             </p>
             <div
               v-if="dataset"
@@ -546,11 +562,26 @@ function elapsed(job: EvalJob) {
   "default_kb_ids": [],
   "queries": [
     { "query": "What year was the refund policy last updated?",
-      "evidence": ["2024"] }
+      "evidence": ["2024"],
+      "expected_answer": "2024" },
+    { "query": "Which team owns billing, and who leads it?",
+      "facts": ["Team Heron", ["Ana Ruiz", "A. Ruiz"]],
+      "question_type": "two_part" },
+    { "query": "What is the CEO's phone number?",
+      "unanswerable": true }
   ]
 }</pre>
+              <ul class="mt-2 list-disc space-y-1 pl-4 text-xs text-gray-500">
+                <li><code>evidence</code>: wordings of one fact; finding any of them counts.</li>
+                <li><code>facts</code>: use instead when the answer needs several facts; all must be found.</li>
+                <li><code>expected_answer</code>: what the chat's answer is graded against. Without it, the evidence is used.</li>
+                <li><code>unanswerable</code>: the documents do not have the answer, and the chat should say so.</li>
+                <li><code>question_type</code>: any label, to compare the results by type.</li>
+              </ul>
             </details>
           </div>
+
+          <BaseToggle v-model="gradeAnswers" label="Also grade the chat's answers" :description="gradingCost" />
 
           <p v-if="formError" class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{{ formError }}</p>
 
@@ -634,7 +665,7 @@ function elapsed(job: EvalJob) {
             </span>
           </div>
           <div>
-            <p class="text-sm font-medium text-gray-900">Running the questions through search and reranking…</p>
+            <p class="text-sm font-medium text-gray-900">Running the questions…</p>
             <p class="mt-1 text-xs text-gray-500">Started {{ elapsed(selectedJob) }} ago · this page updates on its own</p>
           </div>
         </div>
@@ -649,17 +680,17 @@ function elapsed(job: EvalJob) {
         <template v-else-if="report">
           <section>
             <div class="mb-3 flex items-baseline justify-between gap-3">
-              <h2 class="text-sm font-semibold text-gray-900">Metrics</h2>
+              <h2 class="text-sm font-semibold text-gray-900">Search</h2>
               <p class="text-xs text-gray-500">
-                {{ report.retrieval.evaluated }} evaluated<template v-if="report.skipped"> · {{ report.skipped }} skipped</template>
+                {{ report.retrieval.evaluated }} evaluated<template v-if="report.unscored"> · {{ report.unscored }} without evidence</template><template v-if="report.skipped"> · {{ report.skipped }} skipped</template>
               </p>
             </div>
             <div v-if="report.skipped && skipReason" class="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
               {{ report.skipped }} question{{ report.skipped === 1 ? ' was' : 's were' }} skipped and left out of the metrics. Most common reason: {{ skipReason }}
             </div>
-            <div class="grid grid-cols-2 gap-3 md:grid-cols-3">
+            <div class="grid grid-cols-2 gap-3 md:grid-cols-4">
               <div
-                v-for="(def, i) in METRICS"
+                v-for="(def, i) in metricsOf(report)"
                 :key="def.key"
                 :style="{ animationDelay: `${i * 50}ms` }"
                 :title="def.help"
@@ -671,7 +702,7 @@ function elapsed(job: EvalJob) {
                     v-if="report.reranked && formatDelta(report.retrieval, report.reranked, def)"
                     :class="[
                       'rounded-full px-1.5 py-px text-[10px] font-semibold tabular-nums',
-                      report.reranked[def.key] > report.retrieval[def.key] ? 'bg-primary-100 text-primary-800' : 'bg-red-100 text-red-700',
+                      (report.reranked[def.key] ?? 0) > (report.retrieval[def.key] ?? 0) ? 'bg-primary-100 text-primary-800' : 'bg-red-100 text-red-700',
                     ]"
                   >
                     {{ formatDelta(report.retrieval, report.reranked, def) }}
@@ -703,6 +734,10 @@ function elapsed(job: EvalJob) {
             </p>
           </section>
 
+          <ChatScores :context="report.context" :answers="report.answers" />
+
+          <TypeScores v-if="report.by_type?.length" :types="report.by_type" :has-context="!!report.context" />
+
           <section>
             <div class="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center">
               <div class="inline-flex flex-wrap rounded-lg bg-surface-tertiary p-0.5 self-start">
@@ -733,7 +768,7 @@ function elapsed(job: EvalJob) {
 
             <div class="overflow-hidden rounded-2xl border border-border bg-white">
               <div v-if="visibleResults.length === 0" class="px-5 py-10 text-center text-sm text-gray-400">No questions match</div>
-              <div v-for="{ res, index, outcome } in visibleResults" :key="index" class="border-b border-border last:border-b-0">
+              <div v-for="{ res, index, outcome, answer } in visibleResults" :key="index" class="border-b border-border last:border-b-0">
                 <button
                   type="button"
                   @click="toggle(index)"
@@ -748,8 +783,9 @@ function elapsed(job: EvalJob) {
                   <span class="min-w-0 flex-1">
                     <span class="block truncate text-sm text-gray-800">{{ res.query }}</span>
                     <span v-if="res.error" class="block truncate text-xs text-gray-400">{{ res.error }}</span>
+                    <span v-else-if="res.type" class="block truncate text-xs text-gray-400">{{ typeLabel(res.type) }}</span>
                   </span>
-                  <span v-if="!res.error" class="hidden shrink-0 items-center gap-1 text-xs tabular-nums text-gray-500 sm:flex" title="Rank of the first relevant passage">
+                  <span v-if="!res.error && !res.unscored" class="hidden shrink-0 items-center gap-1 text-xs tabular-nums text-gray-500 sm:flex" title="Rank of the passage that completes the answer">
                     {{ rankText(res.relevant ? res.first_relevant_rank : 0) }}
                     <template v-if="report.reranked">
                       <svg class="w-3 h-3 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -761,11 +797,21 @@ function elapsed(job: EvalJob) {
                     </template>
                   </span>
                   <span :class="['shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', outcomeStyle[outcome].cls]">
-                    {{ outcomeStyle[outcome].label }}
+                    {{ outcome === 'same' && !report.reranked ? 'Found' : outcomeStyle[outcome].label }}
+                  </span>
+                  <span
+                    v-if="answer"
+                    title="The chat's answer"
+                    :class="['shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', answerStyle[answer].cls]"
+                  >
+                    {{ answerStyle[answer].label }}
                   </span>
                 </button>
                 <div v-if="expanded.has(index)" class="space-y-1.5 bg-surface-secondary/40 px-4 pb-4 pl-10 animate-msg-in">
-                  <p class="pt-1 text-xs text-gray-500">{{ res.retrieved }} passage{{ res.retrieved === 1 ? '' : 's' }} retrieved</p>
+                  <AnswerDetail v-if="res.answer" :grade="res.answer" />
+                  <p class="pt-1 text-xs text-gray-500">
+                    {{ res.retrieved }} passage{{ res.retrieved === 1 ? '' : 's' }} retrieved<template v-if="res.missing?.length"> · not in the top 5: {{ res.missing.join(', ') }}</template>
+                  </p>
                   <div
                     v-for="(p, pi) in res.preview || []"
                     :key="pi"

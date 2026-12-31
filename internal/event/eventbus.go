@@ -13,6 +13,7 @@ const (
 	EventThinking   EventType = "thinking"
 	EventWebSources EventType = "web_sources"
 	EventTurn       EventType = "turn"
+	EventToolCall   EventType = "tool_call" // data: models.ToolCall
 )
 
 type Event struct {
@@ -23,6 +24,7 @@ type Event struct {
 type StreamData struct {
 	Content string `json:"content"`
 	Done    bool   `json:"done"`
+	Reset   bool   `json:"reset,omitempty"` // forget the content so far
 }
 
 // TurnData names the messages a chat turn is saved as.

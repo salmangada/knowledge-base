@@ -101,7 +101,11 @@ func newOutcomeFixture(t *testing.T, embedStatus int) *outcomeFixture {
 func (f *outcomeFixture) ask(ctx context.Context, query string) error {
 	bus := event.NewEventBus()
 	bus.On(event.EventChatStream, func(_ context.Context, e event.Event) error {
-		f.reply.WriteString(e.Data.(event.StreamData).Content)
+		d := e.Data.(event.StreamData)
+		if d.Reset {
+			f.reply.Reset()
+		}
+		f.reply.WriteString(d.Content)
 		return nil
 	})
 	return f.svc.StreamChat(ctx, &ChatRequest{SessionID: "s1", Query: query, KnowledgeBaseIDs: []string{"kb1"}, Provider: "openai"}, "u1", bus)

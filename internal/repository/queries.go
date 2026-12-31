@@ -355,20 +355,49 @@ const (
 	// spellings of adjacent words ("big table" -> bigtable), as a to_tsquery
 	// OR list built by keywordCompounds.
 	ChunkFullTextSearch = `
-		WITH q AS (
-			SELECT CASE WHEN strpos(w::text, '!') > 0 THEN w
-			            ELSE replace(w::text, ' & ', ' | ')::tsquery END
-			       || to_tsquery('english', $5) AS tsq
-			FROM websearch_to_tsquery('english', $1) AS w
-		)
-		SELECT c.id, c.document_id, c.knowledge_base_id, c.content, c.chunk_index, c.token_count, c.metadata, c.created_at,
-			ts_rank('{0.1, 0.1, 0.1, 0.1}', c.search_vector, q.tsq) AS rank
+		WITH q AS (` + keywordQuery + `)
+		SELECT ` + rankedChunkColumns + `
 		FROM q, chunks c` + searchableDocJoin + `
 		WHERE c.search_vector @@ q.tsq
 			AND c.knowledge_base_id = ANY($2)
 			AND (cardinality($4::text[]) = 0 OR c.document_id = ANY($4))
 		ORDER BY rank DESC, c.chunk_index, c.document_id
 		LIMIT $3`
+
+	// ChunkRareNames keeps the names of $1 that 1 to $3 chunks of the
+	// knowledge bases $2 contain.
+	ChunkRareNames = `
+		SELECT t FROM unnest($1::text[]) AS t
+		WHERE numnode(phraseto_tsquery('english', t)) > 0
+			AND (SELECT count(*) FROM (
+				SELECT 1 FROM chunks c` + searchableDocJoin + `
+				WHERE c.knowledge_base_id = ANY($2)
+					AND c.search_vector @@ phraseto_tsquery('english', t)
+				LIMIT $3 + 1) AS found) BETWEEN 1 AND $3`
+
+	// ChunkNameSearch ranks the chunks containing any name of $6 the way
+	// ChunkFullTextSearch ranks its matches.
+	ChunkNameSearch = `
+		WITH q AS (` + keywordQuery + `),
+		n AS (SELECT string_agg('(' || phraseto_tsquery('english', t)::text || ')', ' | ')::tsquery AS tsq
+			FROM unnest($6::text[]) AS t)
+		SELECT ` + rankedChunkColumns + `
+		FROM q, n, chunks c` + searchableDocJoin + `
+		WHERE c.search_vector @@ n.tsq
+			AND c.knowledge_base_id = ANY($2)
+			AND (cardinality($4::text[]) = 0 OR c.document_id = ANY($4))
+		ORDER BY rank DESC, c.chunk_index, c.document_id
+		LIMIT $3`
+
+	// keywordQuery turns the question $1 and the compounds $5 into q.tsq.
+	keywordQuery = `
+			SELECT CASE WHEN strpos(w::text, '!') > 0 THEN w
+			            ELSE replace(w::text, ' & ', ' | ')::tsquery END
+			       || to_tsquery('english', $5) AS tsq
+			FROM websearch_to_tsquery('english', $1) AS w`
+
+	rankedChunkColumns = `c.id, c.document_id, c.knowledge_base_id, c.content, c.chunk_index, c.token_count, c.metadata, c.created_at,
+			ts_rank('{0.1, 0.1, 0.1, 0.1}', c.search_vector, q.tsq) AS rank`
 )
 
 // Session queries
@@ -397,13 +426,13 @@ const (
 	// MessageInsert saves nothing when the session, or the question the message
 	// replies to, was deleted meanwhile.
 	MessageInsert = `
-		INSERT INTO messages (id, session_id, role, content, "references", status, created_at, reply_to)
-		SELECT $1, $2::text, $3, $4, $5::jsonb, $6, $7::timestamptz, NULLIF($8::text, '')
+		INSERT INTO messages (id, session_id, role, content, "references", status, created_at, reply_to, tool_calls)
+		SELECT $1, $2::text, $3, $4, $5::jsonb, $6, $7::timestamptz, NULLIF($8::text, ''), $9::jsonb
 		WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $2::text AND deleted_at IS NULL)
 		  AND ($8::text = '' OR EXISTS (SELECT 1 FROM messages WHERE id = $8::text))`
 
 	MessageSelectBySession = `
-		SELECT m.id, m.session_id, m.role, m.content, m."references", m.status, m.created_at,
+		SELECT m.id, m.session_id, m.role, m.content, m."references", m.status, m.created_at, m.tool_calls,
 		       COALESCE(m.reply_to, '') AS reply_to, COALESCE(f.rating, '') AS rating
 		FROM messages m LEFT JOIN message_feedback f ON f.message_id = m.id
 		WHERE m.session_id = $1 ORDER BY m.created_at DESC LIMIT $2`

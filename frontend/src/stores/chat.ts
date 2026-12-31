@@ -121,6 +121,7 @@ export const useChatStore = defineStore('chat', () => {
           content: m.content,
           rating: m.rating || undefined,
           sources: refs && refs.length ? referencesToSources(refs) : undefined,
+          toolCalls: m.tool_calls ?? undefined,
           stopped: m.status === 'stopped' || undefined,
           error: m.status === 'failed' ? failedText(m.content) : undefined,
         }
@@ -181,7 +182,7 @@ export const useChatStore = defineStore('chat', () => {
 
     // Until the server confirms, the question to replace is still the old one.
     messages.value.push({ id: newId(), savedId: replace, role: 'user', content: query })
-    messages.value.push({ id: newId(), role: 'assistant', content: '', steps: [] })
+    messages.value.push({ id: newId(), role: 'assistant', content: '', steps: [], toolCalls: [] })
     // Keep the reactive proxies: if the user switches chats mid-answer, updates
     // land on these (now detached) messages instead of the other chat's thread.
     const question = messages.value[messages.value.length - 2]
@@ -217,8 +218,11 @@ export const useChatStore = defineStore('chat', () => {
           refreshTitle()
           if (label) pushStep(assistant, label)
         },
-        onStream: (content) => {
-          assistant.content += content
+        onStream: (content, reset) => {
+          assistant.content = (reset ? '' : assistant.content) + content
+        },
+        onToolCall: (call) => {
+          assistant.toolCalls?.push(call)
         },
         onReferences: (data) => {
           assistant.sources = referencesToSources(data.references)

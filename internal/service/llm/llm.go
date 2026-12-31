@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 )
 
 type clientsContextKey struct{}
@@ -58,8 +59,13 @@ const (
 
 // Message represents a single message in a conversation.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`   // calls an assistant message made
+	ToolCallID string     `json:"tool_call_id,omitempty"` // the call a "tool" message answers
+	// ProviderData is what came with ToolCalls and the provider needs back,
+	// such as its reasoning. Send it unchanged to the same provider.
+	ProviderData json.RawMessage `json:"-"`
 }
 
 // Options configures a chat completion request.
@@ -68,13 +74,20 @@ type Options struct {
 	Temperature float64 `json:"temperature,omitempty"`
 	MaxTokens   int     `json:"max_tokens,omitempty"`
 	NumCtx      int     `json:"num_ctx,omitempty"` // context window; honoured by Ollama only
+
+	Tools      []Tool     `json:"-"` // ChatStream only, for clients that SupportsTools
+	ToolChoice ToolChoice `json:"-"`
 }
 
 // StreamChunk represents a single chunk from a streaming response.
 type StreamChunk struct {
 	Content string
-	Done    bool
-	Error   error
+	// ToolCalls holds all calls of the reply, complete, in one chunk at its
+	// end; ProviderData goes back with them (Message.ProviderData).
+	ToolCalls    []ToolCall
+	ProviderData json.RawMessage
+	Done         bool
+	Error        error
 }
 
 // Client is the interface all LLM providers implement.

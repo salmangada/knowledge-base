@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/salman/knowledge-base/internal/trace"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,15 +15,14 @@ import (
 )
 
 const (
+	// matchHistory marks a source carried over from the previous answer.
+	matchHistory = "history"
 	// maxHistoryRefs caps how many sources of the previous answer are carried
 	// into a follow-up question. They are a hint for continuity, not results.
 	maxHistoryRefs = 2
 	// historyScoreFactor puts carried-over sources below every fresh result:
 	// their score is this fraction of the lowest fresh score.
 	historyScoreFactor = 0.9
-	// historyScoreNoFresh is the carried-over score when the search found
-	// nothing fresh.
-	historyScoreNoFresh = 0.3
 
 	// A document whose chunks add up to at most wholeDocMaxChunks chunks and
 	// wholeDocMaxChars characters is sent to the model whole, in order, instead
@@ -34,20 +34,10 @@ const (
 )
 
 // addHistoryReferences carries up to maxHistoryRefs sources of the previous
-// answer into this question's candidates, for follow-ups like "and where
-// does he work now?". The saved references hold only a clipped preview, so
-// the full chunk text is reloaded by chunk ID. A chunk the search already
-// found is skipped (the fresh copy wins), and only chunks of the knowledge
-// bases selected for this question are used.
+// answer that are about this question into its candidates, for follow-ups
+// like "and where does he work now?". A chunk the search already found is
+// skipped (the fresh copy wins).
 func (s *ChatService) addHistoryReferences(ctx context.Context, pCtx *chatPipelineContext) {
-	if len(pCtx.rawMessages) == 0 || s.chunkRepo == nil {
-		return
-	}
-	ids := lastAnswerChunkIDs(pCtx.rawMessages)
-	if len(ids) == 0 {
-		return
-	}
-
 	fresh := make(map[string]bool, len(pCtx.searchResults))
 	minFresh := 0.0
 	for i, r := range pCtx.searchResults {
@@ -56,64 +46,66 @@ func (s *ChatService) addHistoryReferences(ctx context.Context, pCtx *chatPipeli
 			minFresh = r.OriginalScore
 		}
 	}
-	var want []string
-	for _, id := range ids {
-		if !fresh[id] {
-			want = append(want, id)
-		}
-	}
-	if len(want) == 0 {
-		return
-	}
+	want := slices.DeleteFunc(lastAnswerChunkIDs(pCtx.rawMessages), func(id string) bool { return fresh[id] })
 
-	chunks, err := s.chunkRepo.ListByIDs(ctx, want)
-	if err != nil {
-		trace.Logf(ctx, "History references: could not load chunks: %v", err)
-		return
-	}
-	byID := make(map[string]*models.Chunk, len(chunks))
-	for _, c := range chunks {
-		byID[c.ID] = c
-	}
-	allowedKB := make(map[string]bool, len(pCtx.request.KnowledgeBaseIDs))
-	for _, id := range pCtx.request.KnowledgeBaseIDs {
-		allowedKB[id] = true
-	}
-
-	score := historyScoreNoFresh
-	if len(pCtx.searchResults) > 0 {
-		score = minFresh * historyScoreFactor
-	}
+	about := pCtx.subject()
 	added := 0
-	for _, id := range want { // keep the previous answer's order
-		c, ok := byID[id]
-		if !ok || strings.TrimSpace(c.Content) == "" || !allowedKB[c.KnowledgeBaseID] {
-			continue // deleted since, or from a knowledge base not selected now
-		}
-		pCtx.searchResults = append(pCtx.searchResults, &vectorstore.SearchResult{
-			ID:              c.ID,
-			Content:         c.Content,
-			Score:           score,
-			OriginalScore:   score,
-			DocumentID:      c.DocumentID,
-			KnowledgeBaseID: c.KnowledgeBaseID,
-			ChunkID:         c.ID,
-			ChunkIndex:      c.ChunkIndex,
-			MatchType:       "history",
-			Metadata:        c.Metadata,
-		})
-		added++
+	for _, r := range s.earlierSources(ctx, pCtx, want) {
 		if added == maxHistoryRefs {
 			break
 		}
+		if !about.in(sourceHeader(0, "", r) + r.Content) {
+			continue
+		}
+		r.Score = minFresh * historyScoreFactor
+		r.OriginalScore = r.Score
+		pCtx.searchResults = append(pCtx.searchResults, r)
+		added++
 	}
 	if added > 0 {
 		trace.Logf(ctx, "Added %d history references from previous turn", added)
 	}
 }
 
-// lastAnswerChunkIDs returns the distinct chunk IDs cited by the most recent
-// assistant message that has references, in their saved order.
+// earlierSources loads the chunks of an earlier answer, in the order of ids.
+// The saved references hold only a clipped preview, so the full text is read
+// again. Only chunks of the knowledge bases selected for this question count.
+func (s *ChatService) earlierSources(ctx context.Context, pCtx *chatPipelineContext, ids []string) []*vectorstore.SearchResult {
+	if len(ids) == 0 || s.chunkRepo == nil {
+		return nil
+	}
+	chunks, err := s.chunkRepo.ListByIDs(ctx, ids)
+	if err != nil {
+		trace.Logf(ctx, "History references: could not load chunks: %v", err)
+		return nil
+	}
+	byID := make(map[string]*models.Chunk, len(chunks))
+	for _, c := range chunks {
+		byID[c.ID] = c
+	}
+	var out []*vectorstore.SearchResult
+	for _, id := range ids {
+		c, ok := byID[id]
+		if !ok || strings.TrimSpace(c.Content) == "" || !slices.Contains(pCtx.request.KnowledgeBaseIDs, c.KnowledgeBaseID) {
+			continue // deleted since, or from a knowledge base not selected now
+		}
+		out = append(out, &vectorstore.SearchResult{
+			ID:              c.ID,
+			Content:         c.Content,
+			DocumentID:      c.DocumentID,
+			KnowledgeBaseID: c.KnowledgeBaseID,
+			ChunkID:         c.ID,
+			ChunkIndex:      c.ChunkIndex,
+			MatchType:       matchHistory,
+			Metadata:        c.Metadata,
+		})
+	}
+	return out
+}
+
+// lastAnswerChunkIDs returns the distinct chunks the most recent answer with
+// references cites, in the order it cites them; all its references when it
+// cites none.
 func lastAnswerChunkIDs(msgs []*models.Message) []string {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		msg := msgs[i]
@@ -126,6 +118,15 @@ func lastAnswerChunkIDs(msgs []*models.Message) []string {
 		if err := json.Unmarshal([]byte(msg.References), &refs); err != nil {
 			log.Printf("Failed to parse history references: %v", err)
 			return nil
+		}
+		cited := refs[:0:0]
+		for _, n := range citedNumbers(StripFollowups(msg.Content)) {
+			if n >= 1 && n <= len(refs) {
+				cited = append(cited, refs[n-1])
+			}
+		}
+		if len(cited) > 0 {
+			refs = cited
 		}
 		seen := map[string]bool{}
 		var ids []string

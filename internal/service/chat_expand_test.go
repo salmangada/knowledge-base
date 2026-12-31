@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/salman/knowledge-base/internal/config"
@@ -21,11 +22,14 @@ type windowRepo struct {
 	repository.ChunkRepository
 	chunks []*models.Chunk
 	err    error
+	mu     sync.Mutex
 	calls  int
 	gotIDs []string
 }
 
 func (w *windowRepo) ListWindows(_ context.Context, ids []string, radius int) ([]*models.Chunk, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.calls++
 	w.gotIDs = append([]string(nil), ids...)
 	if w.err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/salman/knowledge-base/internal/evaldata"
 	"github.com/salman/knowledge-base/internal/vectorstore"
@@ -12,10 +13,12 @@ import (
 // ContextMetrics scores the passages a lookup sends to the answer model.
 type ContextMetrics struct {
 	Evaluated int `json:"evaluated"`
-	// Hits is the number of questions whose evidence is in the final context.
+	// Hits is the number of questions with all their facts in the final context.
 	Hits int `json:"hits"`
-	// HitAt20 and HitAt50 count the questions whose evidence the search
-	// finds that deep: what a reranker could still bring up.
+	// Recall is the average share of a question's facts in the final context.
+	Recall float64 `json:"recall"`
+	// HitAt20 and HitAt50 count the questions whose facts the search finds
+	// that deep: what a reranker could still bring up. Set by ScoreDepth.
 	HitAt20 int `json:"hit_at_20"`
 	HitAt50 int `json:"hit_at_50"`
 	// AvgChars is the average context size.
@@ -30,56 +33,112 @@ type ContextMetrics struct {
 	TwoPartMissed    []string `json:"two_part_missed,omitempty"`
 }
 
-// ScoreContext runs every question through the chat's own lookup steps
-// (search, passage assembly, top-K, budget) and adds to report whether the
-// evidence is in what the answer model would get. It calls no chat model and
-// no reranker.
-func (s *ChatService) ScoreContext(ctx context.Context, dataset evaldata.Dataset, report *EvalReport) error {
-	const deep = 50
+// ScoreContext runs every question that has evidence through the chat's own
+// lookup steps (search, passage assembly, top-K, budget) and adds to report
+// how much of it is in what the answer model would get. It calls no chat
+// model and no reranker. A question that fails is left out; the first error is
+// returned with the others scored.
+func (s *ChatService) ScoreContext(ctx context.Context, dataset evaldata.Dataset, fallbackKBIDs []string, report *EvalReport) error {
+	type score struct {
+		rankScore
+		chars    int
+		repeated float64
+	}
+	scores, err := forEachScored(dataset, report, func(q evaldata.EvalQuery, facts []evaldata.StringList) (*score, error) {
+		passages, err := s.evalContext(ctx, q.Query, nil, evalKBIDs(q, dataset, fallbackKBIDs))
+		if err != nil {
+			return nil, err
+		}
+		o := &score{rankScore: evaluateResults(passages, facts), repeated: repeatedShare(passages)}
+		for _, r := range passages {
+			o.chars += len(r.Content)
+		}
+		return o, nil
+	})
+
 	var m ContextMetrics
 	var chars int
-	for i, q := range dataset.Queries {
-		kbIDs := evalKBIDs(q, dataset, nil)
-		passages, err := s.evalContext(ctx, q.Query, nil, kbIDs)
-		if err != nil {
-			return err
-		}
-		hit := anyRelevant(passages, q.Evidence)
-		for _, r := range passages {
-			chars += len(r.Content)
-		}
-		if hit {
-			m.Hits++
-		}
-		if i < len(report.Results) {
-			report.Results[i].ContextHit = hit
-		}
-		m.RepeatedShare += repeatedShare(passages)
-
-		candidates, err := s.searchSvc.HybridSearch(ctx, q.Query, kbIDs, deep)
-		if err != nil {
-			return fmt.Errorf("%q: %w", q.Query, err)
-		}
-		for rank, r := range candidates {
-			if isRelevant(r.Content, q.Evidence) {
-				m.HitAt50++
-				if rank < 20 {
-					m.HitAt20++
-				}
-				break
-			}
+	for i, o := range scores {
+		if o == nil {
+			continue
 		}
 		m.Evaluated++
+		m.Recall += o.recall
+		m.RepeatedShare += o.repeated
+		chars += o.chars
+		if o.rank > 0 {
+			m.Hits++
+			if i < len(report.Results) {
+				report.Results[i].ContextHit = true
+			}
+		}
 	}
 	if m.Evaluated > 0 {
 		m.AvgChars = chars / m.Evaluated
 		m.RepeatedShare /= float64(m.Evaluated)
+		m.Recall /= float64(m.Evaluated)
 	}
-	if err := s.scoreTwoPart(ctx, dataset, &m); err != nil {
-		return err
+	if partErr := s.scoreTwoPart(ctx, dataset, &m); err == nil {
+		err = partErr
 	}
 	report.Context = &m
-	return nil
+	report.scoreTypes()
+	return err
+}
+
+// ScoreDepth adds to the context score how many questions a deeper search
+// finds: what a reranker could work with.
+func (s *ChatService) ScoreDepth(ctx context.Context, dataset evaldata.Dataset, fallbackKBIDs []string, report *EvalReport) error {
+	const deep = 50
+	scores, err := forEachScored(dataset, report, func(q evaldata.EvalQuery, facts []evaldata.StringList) (*rankScore, error) {
+		results, err := s.searchSvc.HybridSearch(ctx, q.Query, evalKBIDs(q, dataset, fallbackKBIDs), deep)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", q.Query, err)
+		}
+		score := evaluateResults(results, facts)
+		return &score, nil
+	})
+	if report.Context == nil {
+		report.Context = &ContextMetrics{}
+	}
+	for _, o := range scores {
+		if o == nil || o.rank == 0 {
+			continue
+		}
+		report.Context.HitAt50++
+		if o.rank <= 20 {
+			report.Context.HitAt20++
+		}
+	}
+	return err
+}
+
+// forEachScored runs score for every question that has evidence and was
+// searched, a few at once. A failed one stays nil; the first error is returned.
+func forEachScored[T any](dataset evaldata.Dataset, report *EvalReport, score func(evaldata.EvalQuery, []evaldata.StringList) (*T, error)) ([]*T, error) {
+	const maxConcurrent = 4
+	scores := make([]*T, len(dataset.Queries))
+	errs := make([]error, len(dataset.Queries))
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+	for i, q := range dataset.Queries {
+		facts := q.RequiredFacts()
+		if len(facts) == 0 || i < len(report.Results) && report.Results[i].Error != "" {
+			continue
+		}
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			scores[i], errs[i] = score(q, facts)
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return scores, err
+		}
+	}
+	return scores, nil
 }
 
 // scoreTwoPart counts the two-part questions whose context has the evidence

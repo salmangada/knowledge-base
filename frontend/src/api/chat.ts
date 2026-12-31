@@ -5,6 +5,7 @@ import type {
   ChatRequest,
   SSEEvent,
   ReferenceItem,
+  ToolCall,
 } from "../types";
 
 // Sessions
@@ -36,9 +37,11 @@ export const streamChat = (
   request: ChatRequest,
   cb: {
     onTurn?: (saved: { question_id: string; answer_id: string }) => void;
-    onStream: (content: string) => void;
+    // With reset, content replaces the answer so far.
+    onStream: (content: string, reset?: boolean) => void;
     onReferences: (refs: { references?: ReferenceItem[] }) => void;
     onThinking?: (label: string) => void;
+    onToolCall?: (call: ToolCall) => void;
     onComplete: () => void;
     onError: (error: string) => void;
   },
@@ -105,13 +108,19 @@ export const streamChat = (
                   callbacks.onTurn?.(event.data);
                   break;
                 case "stream":
-                  callbacks.onStream(event.data.content || "");
+                  callbacks.onStream(
+                    event.data.content || "",
+                    event.data.reset,
+                  );
                   break;
                 case "references":
                   callbacks.onReferences(event.data);
                   break;
                 case "thinking":
                   callbacks.onThinking?.(event.data.content || "");
+                  break;
+                case "tool_call":
+                  callbacks.onToolCall?.(event.data);
                   break;
                 case "complete":
                   callbacks.onComplete();

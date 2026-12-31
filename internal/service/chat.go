@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/salman/knowledge-base/internal/trace"
+	"slices"
 	"strings"
 	"time"
 
@@ -89,8 +90,11 @@ type chatPipelineContext struct {
 	taskNote       string       // what the context is, for summaries and comparisons
 	searchResults  []*vectorstore.SearchResult
 	bestOfParts    []*vectorstore.SearchResult // each part's best hits, when the question has parts
+	secondSearch   string                      // the search the check line asked for
+	toolCalls      models.ToolCalls            // what was looked up after the first search
 	rerankResults  []*vectorstore.SearchResult
 	finalContext   string
+	evidence       evidence // what the sources have on the question
 	references     []event.ReferenceItem
 	docTitles      map[string]string
 	response       strings.Builder
@@ -152,16 +156,8 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	pCtx := &chatPipelineContext{
 		request:  req,
 		userID:   userID,
-		kbType:   "general",
+		kbType:   s.kbType(ctx, req.KnowledgeBaseIDs),
 		eventBus: eventBus,
-	}
-
-	// Resolve KB type
-	if len(req.KnowledgeBaseIDs) > 0 && s.kbRepo != nil {
-		if kb, err := s.kbRepo.GetByID(ctx, req.KnowledgeBaseIDs[0]); err == nil && kb.Type != "" {
-			pCtx.kbType = kb.Type
-			trace.Logf(ctx, "Chat using KB type: %s", pCtx.kbType)
-		}
 	}
 
 	// Stage 1: Load conversation history
@@ -186,61 +182,66 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	return err
 }
 
+// kbType is the type of the chat's first knowledge base, "general" by default.
+func (s *ChatService) kbType(ctx context.Context, kbIDs []string) string {
+	if len(kbIDs) > 0 && s.kbRepo != nil {
+		if kb, err := s.kbRepo.GetByID(ctx, kbIDs[0]); err == nil && kb.Type != "" {
+			trace.Logf(ctx, "Chat using KB type: %s", kb.Type)
+			return kb.Type
+		}
+	}
+	return "general"
+}
+
 // answer plans, gathers context for and streams the answer to one question.
 func (s *ChatService) answer(ctx context.Context, pCtx *chatPipelineContext) error {
 	eventBus := pCtx.eventBus
 
-	// Stage 2: Plan the answer: a lookup, a summary, a comparison or a
-	// clarifying question, and over which documents. For follow-ups this also
-	// makes the question self-contained (it replaces the rewrite call).
+	// Stage 2: Plan the answer: which kind of question it is (questionKinds)
+	// and over which documents. For follow-ups this also makes the question
+	// self-contained (it replaces the rewrite call).
 	if len(pCtx.history) > 0 && (s.config.Conversation.EnableRewrite || s.config.Conversation.EnablePlanner) {
 		emitThinking(ctx, eventBus, "Understanding your question")
 	}
 	pCtx.plan = s.planQuestion(ctx, pCtx)
 	pCtx.rewrittenQuery = pCtx.plan.Query
 
-	switch pCtx.plan.Op {
-	case PlanClarify:
-		return s.replyDirectly(ctx, pCtx, pCtx.plan.Clarify, pCtx.plan.Followups)
-
-	case PlanSummarize, PlanCompare:
-		emitThinking(ctx, eventBus, planThinking(pCtx.plan, pCtx.catalog))
-		s.gatherDocuments(ctx, pCtx, pCtx.plan)
-		if len(pCtx.rerankResults) == 0 {
-			// None of the documents could be read: search instead of
-			// answering without context.
-			trace.Logf(ctx, "No document context gathered; falling back to lookup")
-			pCtx.taskNote = ""
-			if err := s.runLookup(ctx, pCtx); err != nil {
-				return err
-			}
-		}
-
-	default:
-		if err := s.runLookup(ctx, pCtx); err != nil {
-			return err
-		}
+	replied, err := kindOf(pCtx.plan.Op).gather(s, ctx, pCtx)
+	if replied || err != nil {
+		return err
 	}
 
-	if len(pCtx.rerankResults) == 0 && len(pCtx.request.KnowledgeBaseIDs) > 0 && !isSmallTalk(pCtx.request.Query) {
-		return s.replyNothingFound(ctx, pCtx)
+	if err := s.writeAnswer(ctx, pCtx); err != nil || pCtx.secondSearch == "" {
+		return err
 	}
+	s.searchAgain(ctx, pCtx)
+	return s.writeAnswer(ctx, pCtx)
+}
 
-	// Emit references (with document titles so the UI can label sources)
+// writeAnswer sends the sources to the client and streams the answer. When
+// it needs a second search first, nothing is shown and pCtx.secondSearch is
+// set.
+func (s *ChatService) writeAnswer(ctx context.Context, pCtx *chatPipelineContext) error {
+	s.sendReferences(ctx, pCtx)
+
+	// Stage 6: Format context
+	s.formatContext(pCtx)
+	emitThinking(ctx, pCtx.eventBus, "Writing the answer")
+
+	// Stage 7: Stream LLM response
+	return s.streamGenerate(ctx, pCtx)
+}
+
+// sendReferences sends the sources to the client, with document titles so the
+// UI can label them.
+func (s *ChatService) sendReferences(ctx context.Context, pCtx *chatPipelineContext) {
 	s.buildReferences(ctx, pCtx)
 	if len(pCtx.references) > 0 {
-		eventBus.Emit(ctx, event.Event{
+		pCtx.eventBus.Emit(ctx, event.Event{
 			Type: event.EventReferences,
 			Data: event.ReferenceData{References: pCtx.references},
 		})
 	}
-
-	// Stage 6: Format context
-	s.formatContext(pCtx)
-	emitThinking(ctx, eventBus, "Writing the answer")
-
-	// Stage 7: Stream LLM response
-	return s.streamGenerate(ctx, pCtx)
 }
 
 // runLookup is the search path: hybrid search over the plan's scope, earlier
@@ -259,6 +260,10 @@ func (s *ChatService) runLookup(ctx context.Context, pCtx *chatPipelineContext) 
 		if err := s.search(ctx, pCtx); err != nil {
 			return searchError(ctx, err)
 		}
+	}
+
+	if len(pCtx.searchResults) == 0 {
+		return nil
 	}
 
 	// Stage 3.5: Add history references for continuity
@@ -312,6 +317,7 @@ func (s *ChatService) loadHistory(ctx context.Context, pCtx *chatPipelineContext
 	}
 
 	// Store raw messages for history reference extraction
+	messages = withoutUnclear(messages)
 	pCtx.rawMessages = messages
 
 	pCtx.history = modelHistory(messages, s.config.Conversation.HistoryBudgetChars)
@@ -401,10 +407,24 @@ func (s *ChatService) filterTopK(pCtx *chatPipelineContext) {
 	if topK <= 0 {
 		topK = 5
 	}
-	if len(pCtx.rerankResults) > topK {
-		pCtx.rerankResults = pCtx.rerankResults[:topK]
+	budget := s.config.Conversation.ContextBudgetChars
+
+	// Sources carried over from the last answer keep a place, at the end.
+	var fresh, carried []*vectorstore.SearchResult
+	size := 0
+	for _, r := range pCtx.rerankResults {
+		if r.MatchType == matchHistory {
+			carried = append(carried, r)
+			size += len(r.Content)
+		} else {
+			fresh = append(fresh, r)
+		}
 	}
-	pCtx.rerankResults = withinBudget(pCtx.rerankResults, s.config.Conversation.ContextBudgetChars)
+	fresh = fresh[:min(len(fresh), max(topK-len(carried), 1))]
+	if budget > 0 {
+		budget = max(budget-size, 1)
+	}
+	pCtx.rerankResults = append(slices.Clip(withinBudget(fresh, budget)), carried...)
 }
 
 // withinBudget keeps the results whose text fits in budget characters, best
@@ -437,18 +457,32 @@ func (s *ChatService) answerTemperature() float64 {
 	return defaultAnswerTemperature
 }
 
+// sourcesText is the numbered passages as the answer model reads them,
+// without the first skip ones.
+func (p *chatPipelineContext) sourcesText(skip int) string {
+	return strings.Join(p.sources()[skip:], "")
+}
+
+// sources are the numbered passages, one by one.
+func (p *chatPipelineContext) sources() []string {
+	texts := make([]string, len(p.rerankResults))
+	for i, r := range p.rerankResults {
+		texts[i] = sourceHeader(i+1, p.docTitles[r.DocumentID], r) + r.Content + "\n\n"
+	}
+	return texts
+}
+
 func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
+	pCtx.evidence = pCtx.evidenceIn(pCtx.sources())
 	if len(pCtx.rerankResults) == 0 {
 		pCtx.finalContext = ""
+		if pCtx.taskNote != "" {
+			pCtx.finalContext = withTaskNote(pCtx.taskNote, pCtx.request.Query)
+		}
 		return
 	}
 
-	var contextBuilder strings.Builder
-	for i, r := range pCtx.rerankResults {
-		contextBuilder.WriteString(sourceHeader(i+1, pCtx.docTitles[r.DocumentID], r))
-		contextBuilder.WriteString(r.Content)
-		contextBuilder.WriteString("\n\n")
-	}
+	sources := pCtx.sourcesText(0)
 
 	// Use resume-specific template when applicable
 	if pCtx.kbType == "resume" && s.config.Prompts.ResumeContextTemplate != "" {
@@ -456,14 +490,14 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 		// Build profile summary from search results' document IDs
 		profileSummary := s.buildResumeProfileSummary(context.Background(), pCtx)
 		template = strings.Replace(template, "{{.Profile}}", profileSummary, 1)
-		template = strings.Replace(template, "{{.Context}}", contextBuilder.String(), 1)
+		template = strings.Replace(template, "{{.Context}}", sources, 1)
 		template = strings.Replace(template, "{{.Question}}", pCtx.rewrittenQuery, 1)
 		pCtx.finalContext = withTaskNote(pCtx.taskNote, template)
 		return
 	}
 
 	template := s.config.Prompts.ContextTemplate
-	template = strings.Replace(template, "{{.Context}}", contextBuilder.String(), 1)
+	template = strings.Replace(template, "{{.Context}}", sources, 1)
 	template = strings.Replace(template, "{{.Question}}", pCtx.rewrittenQuery, 1)
 
 	pCtx.finalContext = withTaskNote(pCtx.taskNote, template)
@@ -548,31 +582,77 @@ func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineCont
 		MaxTokens:   4096,
 	}
 
-	stream, err := llmClient.ChatStream(ctx, messages, opts)
-	if err != nil {
-		return err
+	if tools := s.toolsFor(pCtx); len(tools) > 0 && llm.SupportsTools(llmClient) {
+		err := s.answerWithTools(ctx, pCtx, llmClient, messages, opts, tools)
+		if !llm.Refused(err) {
+			return err
+		}
+		trace.Logf(ctx, "The model takes no tools; answering without them: %v", err)
 	}
+	if s.offerSecondSearch(pCtx) {
+		return s.answerWithCheck(ctx, pCtx, llmClient, messages, opts)
+	}
+	_, err := s.streamReply(ctx, pCtx, llmClient, pCtx.endQuestion(messages), opts)
+	return err
+}
 
+// endQuestion adds the rules of this answer and the evidence note to the
+// question.
+func (p *chatPipelineContext) endQuestion(messages []llm.Message, rules ...string) []llm.Message {
+	messages = slices.Clone(messages)
+	last := &messages[len(messages)-1]
+	for _, text := range append(rules, p.evidence.note()) {
+		if text != "" {
+			last.Content += "\n\n" + text
+		}
+	}
+	return messages
+}
+
+// streamReply shows the model's reply as it is written and returns it with
+// the tools it calls.
+func (s *ChatService) streamReply(ctx context.Context, pCtx *chatPipelineContext, client llm.Client, messages []llm.Message, opts llm.Options) (llm.Message, error) {
+	reply := llm.Message{Role: "assistant"}
+	stream, err := client.ChatStream(ctx, messages, opts)
+	if err != nil {
+		return reply, err
+	}
 	done := false
+	var text strings.Builder
 	for chunk := range stream {
 		if chunk.Error != nil {
-			return chunk.Error
+			return reply, chunk.Error
 		}
 		done = done || chunk.Done
-
-		if chunk.Content != "" {
-			pCtx.response.WriteString(chunk.Content)
-			pCtx.eventBus.Emit(ctx, event.Event{
-				Type: event.EventChatStream,
-				Data: event.StreamData{Content: chunk.Content, Done: false},
-			})
+		text.WriteString(chunk.Content)
+		if len(chunk.ToolCalls) > 0 {
+			reply.ToolCalls, reply.ProviderData = chunk.ToolCalls, chunk.ProviderData
 		}
+		pCtx.show(ctx, chunk.Content)
 	}
-
 	if !done && ctx.Err() != nil {
-		return ctx.Err() // some providers end a cancelled stream without an error
+		return reply, ctx.Err() // some providers end a cancelled stream without an error
 	}
-	return nil
+	reply.Content = text.String()
+	return reply, nil
+}
+
+// show adds text to the answer and sends it to the client.
+func (p *chatPipelineContext) show(ctx context.Context, text string) {
+	if text == "" {
+		return
+	}
+	p.response.WriteString(text)
+	p.eventBus.Emit(ctx, event.Event{Type: event.EventChatStream, Data: event.StreamData{Content: text}})
+}
+
+// takeBack removes what was shown of the answer so far.
+func (p *chatPipelineContext) takeBack(ctx context.Context) {
+	if p.response.Len() == 0 {
+		return
+	}
+	p.response.Reset()
+	p.eventBus.Emit(ctx, event.Event{Type: event.EventChatStream, Data: event.StreamData{Reset: true}})
 }
 
 // buildReferences converts the final ranked results into reference items and
