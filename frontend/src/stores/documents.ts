@@ -15,10 +15,19 @@ export interface UploadItem {
 
 /** Must match detectFileType in internal/service/document.go. */
 export const ACCEPTED_EXTENSIONS = [
-  '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.txt', '.md', '.markdown', '.csv',
+  '.pdf', '.docx', '.xlsx', '.xls', '.txt', '.md', '.markdown', '.csv',
   '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp',
 ]
 export const MAX_FILE_MB = 50
+
+/** Why a file can't be uploaded, or null when it can. */
+export function uploadProblem(name: string, size: number): string | null {
+  const ext = name.slice(name.lastIndexOf('.')).toLowerCase()
+  if (ext === '.doc') return "old Word files can't be read; save it as .docx and upload that"
+  if (!ACCEPTED_EXTENSIONS.includes(ext)) return 'unsupported file type'
+  if (size > MAX_FILE_MB * 1024 * 1024) return `larger than ${MAX_FILE_MB} MB`
+  return size === 0 ? 'file is empty' : null
+}
 
 let uploadSeq = 0
 

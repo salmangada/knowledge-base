@@ -137,8 +137,13 @@ func TestWithinBudget(t *testing.T) {
 		return &vectorstore.SearchResult{Content: strings.Repeat("x", n)}
 	}
 	in := []*vectorstore.SearchResult{r(5000), r(5000), r(3000), r(100)}
-	if got := withinBudget(in, 12000); len(got) != 2 {
-		t.Errorf("kept %d results, want the 2 that fit 12000 chars", len(got))
+	// The third does not fit; the shorter one after it does.
+	if got := withinBudget(in, 12000); len(got) != 3 || got[2] != in[3] {
+		t.Errorf("kept %d results, want the first two and the last", len(got))
+	}
+	huge := []*vectorstore.SearchResult{r(100), r(300000), r(200)}
+	if got := withinBudget(huge, 12000); len(got) != 2 || got[1] != huge[2] {
+		t.Errorf("one passage over the budget must not push out the ones after it, kept %d", len(got))
 	}
 	if got := withinBudget([]*vectorstore.SearchResult{r(20000), r(10)}, 12000); len(got) != 1 {
 		t.Errorf("kept %d; the best result is always kept, alone when it is over budget", len(got))

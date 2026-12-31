@@ -70,6 +70,8 @@ type ChatRequest struct {
 	DocumentIDs []string `json:"document_ids,omitempty"`
 	Model       string   `json:"model,omitempty"`
 	Provider    string   `json:"provider,omitempty"`
+	// Replace is the chat's last question when this one is asked in its place.
+	Replace string `json:"replace,omitempty"`
 }
 
 type chatPipelineContext struct {
@@ -78,11 +80,15 @@ type chatPipelineContext struct {
 	kbType         string // "general", "resume", etc.
 	history        []llm.Message
 	rawMessages    []*models.Message // Raw messages for history reference extraction
+	replaced       *models.Message   // the question asked again (request.Replace)
+	questionID     string            // "" when the question could not be saved
+	answerID       string
 	rewrittenQuery string
 	plan           *QueryPlan
 	catalog        []catalogDoc // documents the planner chose from
 	taskNote       string       // what the context is, for summaries and comparisons
 	searchResults  []*vectorstore.SearchResult
+	bestOfParts    []*vectorstore.SearchResult // each part's best hits, when the question has parts
 	rerankResults  []*vectorstore.SearchResult
 	finalContext   string
 	references     []event.ReferenceItem
@@ -165,7 +171,16 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 
 	// The question is saved first and the answer however it ends, so a stop,
 	// a closed tab or an error loses neither.
-	s.saveQuestion(ctx, pCtx)
+	if err := s.saveQuestion(ctx, pCtx); err != nil {
+		return err
+	}
+	pCtx.answerID = uuid.New().String()
+	if pCtx.questionID != "" {
+		eventBus.Emit(ctx, event.Event{
+			Type: event.EventTurn,
+			Data: event.TurnData{QuestionID: pCtx.questionID, AnswerID: pCtx.answerID},
+		})
+	}
 	err := s.answer(ctx, pCtx)
 	s.saveAnswer(ctx, pCtx, answerStatus(ctx, err))
 	return err
@@ -236,7 +251,11 @@ func (s *ChatService) runLookup(ctx context.Context, pCtx *chatPipelineContext) 
 
 	// Stage 3: Hybrid search (vector + keyword + graph)
 	if len(pCtx.request.KnowledgeBaseIDs) > 0 {
-		emitThinking(ctx, eventBus, "Searching your knowledge base")
+		label := "Searching your knowledge base"
+		if pCtx.plan != nil && len(pCtx.plan.Searches) > 0 {
+			label = "Searching for each part of your question"
+		}
+		emitThinking(ctx, eventBus, label)
 		if err := s.search(ctx, pCtx); err != nil {
 			return searchError(ctx, err)
 		}
@@ -255,6 +274,7 @@ func (s *ChatService) runLookup(ctx context.Context, pCtx *chatPipelineContext) 
 	} else {
 		pCtx.rerankResults = pCtx.searchResults
 	}
+	pCtx.rerankResults = keepFirst(pCtx.rerankResults, pCtx.bestOfParts)
 
 	s.assembleContext(ctx, pCtx)
 	return nil
@@ -275,9 +295,20 @@ func (s *ChatService) loadHistory(ctx context.Context, pCtx *chatPipelineContext
 		maxRounds = 5
 	}
 
-	messages, err := s.messageRepo.GetRecentBySession(ctx, pCtx.request.SessionID, maxRounds*2)
+	limit := maxRounds * 2
+	replace := pCtx.request.Replace
+	if replace != "" {
+		limit += 2 // the turn being replaced
+	}
+	messages, err := s.messageRepo.GetRecentBySession(ctx, pCtx.request.SessionID, limit)
 	if err != nil {
 		return err
+	}
+	for i, m := range messages {
+		if replace != "" && m.ID == replace && m.Role == models.RoleUser {
+			pCtx.replaced, messages = m, messages[:i]
+			break
+		}
 	}
 
 	// Store raw messages for history reference extraction
@@ -338,6 +369,12 @@ func (s *ChatService) search(ctx context.Context, pCtx *chatPipelineContext) err
 	if pCtx.plan != nil {
 		scope = pCtx.plan.DocumentIDs
 	}
+	if pCtx.plan != nil && len(pCtx.plan.Searches) > 0 {
+		var err error
+		pCtx.searchResults, pCtx.bestOfParts, err = s.searchParts(ctx, pCtx.plan.Searches, pCtx.request.KnowledgeBaseIDs, scope, topK)
+		trace.Logf(ctx, "Search returned %d results for the parts %q", len(pCtx.searchResults), pCtx.plan.Searches)
+		return err
+	}
 	results, err := s.searchSvc.HybridSearchInDocs(ctx, query, pCtx.request.KnowledgeBaseIDs, scope, topK)
 	if err != nil {
 		return err
@@ -370,20 +407,23 @@ func (s *ChatService) filterTopK(pCtx *chatPipelineContext) {
 	pCtx.rerankResults = withinBudget(pCtx.rerankResults, s.config.Conversation.ContextBudgetChars)
 }
 
-// withinBudget keeps the best results, in order, while their text fits in
-// budget characters. The first result is always kept; budget <= 0 keeps all.
+// withinBudget keeps the results whose text fits in budget characters, best
+// first; one that does not fit is left out and the next ones are tried. The
+// first result is always kept; budget <= 0 keeps all.
 func withinBudget(results []*vectorstore.SearchResult, budget int) []*vectorstore.SearchResult {
 	if budget <= 0 {
 		return results
 	}
 	used := 0
+	var kept []*vectorstore.SearchResult
 	for i, r := range results {
-		used += len(r.Content)
-		if i > 0 && used > budget {
-			return results[:i]
+		if i > 0 && used+len(r.Content) > budget {
+			continue
 		}
+		used += len(r.Content)
+		kept = append(kept, r)
 	}
-	return results
+	return kept
 }
 
 // defaultAnswerTemperature applies when answer_temperature is not set.
@@ -405,11 +445,7 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 
 	var contextBuilder strings.Builder
 	for i, r := range pCtx.rerankResults {
-		if title := pCtx.docTitles[r.DocumentID]; title != "" {
-			contextBuilder.WriteString(fmt.Sprintf("--- Source [%d] · %s (score: %.2f) ---\n", i+1, title, r.Score))
-		} else {
-			contextBuilder.WriteString(fmt.Sprintf("--- Source [%d] (score: %.2f) ---\n", i+1, r.Score))
-		}
+		contextBuilder.WriteString(sourceHeader(i+1, pCtx.docTitles[r.DocumentID], r))
 		contextBuilder.WriteString(r.Content)
 		contextBuilder.WriteString("\n\n")
 	}
@@ -555,13 +591,16 @@ func (s *ChatService) buildReferences(ctx context.Context, pCtx *chatPipelineCon
 			}
 			pCtx.docTitles[r.DocumentID] = title
 		}
+		section, page := sourcePlace(r)
 		refs = append(refs, event.ReferenceItem{
-			Content:         truncate(r.Content, 400),
+			Content:         truncate(firstNonEmpty(r.Hit, r.Content), 400),
 			DocumentID:      r.DocumentID,
 			DocumentTitle:   title,
 			KnowledgeBaseID: r.KnowledgeBaseID,
 			ChunkID:         r.ChunkID,
 			ChunkIndex:      r.ChunkIndex,
+			Page:            page,
+			Section:         section,
 			MatchType:       r.MatchType,
 			Score:           r.Score,
 		})

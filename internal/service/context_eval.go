@@ -22,6 +22,12 @@ type ContextMetrics struct {
 	AvgChars int `json:"avg_chars"`
 	// RepeatedShare is the average fraction of the context sent twice.
 	RepeatedShare float64 `json:"repeated_share"`
+	// TwoPart questions need evidence for both halves. TwoPartHits have it
+	// with a search per half, TwoPartOneSearch with a single search.
+	TwoPart          int      `json:"two_part,omitempty"`
+	TwoPartHits      int      `json:"two_part_hits,omitempty"`
+	TwoPartOneSearch int      `json:"two_part_one_search,omitempty"`
+	TwoPartMissed    []string `json:"two_part_missed,omitempty"`
 }
 
 // ScoreContext runs every question through the chat's own lookup steps
@@ -33,19 +39,13 @@ func (s *ChatService) ScoreContext(ctx context.Context, dataset evaldata.Dataset
 	var m ContextMetrics
 	var chars int
 	for i, q := range dataset.Queries {
-		pCtx := &chatPipelineContext{
-			request:        &ChatRequest{Query: q.Query, KnowledgeBaseIDs: evalKBIDs(q, dataset, nil)},
-			rewrittenQuery: q.Query,
+		kbIDs := evalKBIDs(q, dataset, nil)
+		passages, err := s.evalContext(ctx, q.Query, nil, kbIDs)
+		if err != nil {
+			return err
 		}
-		if err := s.search(ctx, pCtx); err != nil {
-			return fmt.Errorf("%q: %w", q.Query, err)
-		}
-		pCtx.rerankResults = pCtx.searchResults
-		s.assembleContext(ctx, pCtx)
-
-		hit := false
-		for _, r := range pCtx.rerankResults {
-			hit = hit || isRelevant(r.Content, q.Evidence)
+		hit := anyRelevant(passages, q.Evidence)
+		for _, r := range passages {
 			chars += len(r.Content)
 		}
 		if hit {
@@ -54,9 +54,9 @@ func (s *ChatService) ScoreContext(ctx context.Context, dataset evaldata.Dataset
 		if i < len(report.Results) {
 			report.Results[i].ContextHit = hit
 		}
-		m.RepeatedShare += repeatedShare(pCtx.rerankResults)
+		m.RepeatedShare += repeatedShare(passages)
 
-		candidates, err := s.searchSvc.HybridSearch(ctx, q.Query, pCtx.request.KnowledgeBaseIDs, deep)
+		candidates, err := s.searchSvc.HybridSearch(ctx, q.Query, kbIDs, deep)
 		if err != nil {
 			return fmt.Errorf("%q: %w", q.Query, err)
 		}
@@ -75,8 +75,74 @@ func (s *ChatService) ScoreContext(ctx context.Context, dataset evaldata.Dataset
 		m.AvgChars = chars / m.Evaluated
 		m.RepeatedShare /= float64(m.Evaluated)
 	}
+	if err := s.scoreTwoPart(ctx, dataset, &m); err != nil {
+		return err
+	}
 	report.Context = &m
 	return nil
+}
+
+// scoreTwoPart counts the two-part questions whose context has the evidence
+// of every part, with a search per part and with one search for all.
+func (s *ChatService) scoreTwoPart(ctx context.Context, dataset evaldata.Dataset, m *ContextMetrics) error {
+	for _, q := range dataset.TwoPart {
+		var searches []string
+		for _, p := range q.Parts {
+			searches = append(searches, p.Search)
+		}
+		complete := func(searches []string) (bool, error) {
+			passages, err := s.evalContext(ctx, q.Query, searches, dataset.DefaultKBIDs)
+			for _, p := range q.Parts {
+				if !anyRelevant(passages, p.Evidence) {
+					return false, err
+				}
+			}
+			return true, err
+		}
+		each, err := complete(searches)
+		if err != nil {
+			return err
+		}
+		one, err := complete(nil)
+		if err != nil {
+			return err
+		}
+		m.TwoPart++
+		if each {
+			m.TwoPartHits++
+		} else {
+			m.TwoPartMissed = append(m.TwoPartMissed, q.Query)
+		}
+		if one {
+			m.TwoPartOneSearch++
+		}
+	}
+	return nil
+}
+
+// evalContext returns the passages a lookup for query (split into searches,
+// if any) would send to the answer model, without a reranker.
+func (s *ChatService) evalContext(ctx context.Context, query string, searches, kbIDs []string) ([]*vectorstore.SearchResult, error) {
+	pCtx := &chatPipelineContext{
+		request:        &ChatRequest{Query: query, KnowledgeBaseIDs: kbIDs},
+		plan:           &QueryPlan{Op: PlanLookup, Query: query, Searches: searches},
+		rewrittenQuery: query,
+	}
+	if err := s.search(ctx, pCtx); err != nil {
+		return nil, fmt.Errorf("%q: %w", query, err)
+	}
+	pCtx.rerankResults = pCtx.searchResults
+	s.assembleContext(ctx, pCtx)
+	return pCtx.rerankResults, nil
+}
+
+func anyRelevant(passages []*vectorstore.SearchResult, evidence []string) bool {
+	for _, r := range passages {
+		if isRelevant(r.Content, evidence) {
+			return true
+		}
+	}
+	return false
 }
 
 // repeatedShare is the fraction of the results' runs of 8 words that already

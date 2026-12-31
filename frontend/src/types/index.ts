@@ -108,6 +108,8 @@ export interface Message {
   references?: string
   /** How an answer ended; stopped and failed ones keep the text written so far. */
   status?: 'complete' | 'stopped' | 'failed'
+  /** What the user thought of the answer. */
+  rating?: 'up' | 'down'
   created_at: string
 }
 
@@ -116,6 +118,8 @@ export interface ChatRequest {
   knowledge_base_ids: string[]
   model?: string
   provider?: string
+  /** Id of the chat's last question, to ask this one in its place. */
+  replace?: string
 }
 
 export interface Chunk {
@@ -130,7 +134,7 @@ export interface Chunk {
 }
 
 export interface SSEEvent {
-  type: 'stream' | 'references' | 'thinking' | 'complete' | 'error' | 'web_sources'
+  type: 'turn' | 'stream' | 'references' | 'thinking' | 'complete' | 'error' | 'web_sources'
   data: any
 }
 
@@ -141,6 +145,8 @@ export interface ReferenceItem {
   knowledge_base_id?: string
   chunk_id: string
   chunk_index?: number
+  page?: number
+  section?: string
   match_type?: string
   score: number
 }

@@ -10,6 +10,10 @@ import (
 
 type MessageRepository interface {
 	Create(ctx context.Context, msg *models.Message) error
+	// ReplaceTurn deletes the chat's last question and its answer and saves msg
+	// in their place. It returns ErrNotFound when questionID is not the last
+	// question of msg's session.
+	ReplaceTurn(ctx context.Context, questionID string, msg *models.Message) error
 	GetRecentBySession(ctx context.Context, sessionID string, limit int) ([]*models.Message, error)
 	DeleteBySessionID(ctx context.Context, sessionID string) error
 }
@@ -23,9 +27,30 @@ func NewMessageRepository(db *sqlx.DB) MessageRepository {
 }
 
 func (r *messageRepository) Create(ctx context.Context, msg *models.Message) error {
+	return insertMessage(ctx, r.db, msg)
+}
+
+func insertMessage(ctx context.Context, db sqlx.ExecerContext, msg *models.Message) error {
 	msg.CreatedAt = time.Now()
-	_, err := r.db.ExecContext(ctx, MessageInsert, msg.ID, msg.SessionID, msg.Role, msg.Content, msg.References, msg.Status, msg.CreatedAt)
+	_, err := db.ExecContext(ctx, MessageInsert, msg.ID, msg.SessionID, msg.Role, msg.Content, msg.References, msg.Status, msg.CreatedAt, msg.ReplyTo)
 	return err
+}
+
+func (r *messageRepository) ReplaceTurn(ctx context.Context, questionID string, msg *models.Message) error {
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, MessageDeleteLastQuestion, questionID, msg.SessionID)
+	if err := oneRow(res, err); err != nil {
+		return err
+	}
+	if err := insertMessage(ctx, tx, msg); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *messageRepository) GetRecentBySession(ctx context.Context, sessionID string, limit int) ([]*models.Message, error) {

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"os"
 	"path/filepath"
@@ -52,6 +53,17 @@ func TestUpload_StoresSHA256OfFile(t *testing.T) {
 	saved, err := os.ReadFile(filepath.Join(f.dir, filepath.Base(doc.FilePath)))
 	if err != nil || string(saved) != "kafka notes" {
 		t.Errorf("saved file = %q, %v", saved, err)
+	}
+}
+
+func TestUpload_OldWordFilesAreRefusedWithAHint(t *testing.T) {
+	f := newDocFixture(t, true)
+	_, err := uploadBytes(t, f.svc, "A", "kbA", "Contract.DOC", "x")
+	if !errors.Is(err, ErrInvalidUpload) || !strings.Contains(err.Error(), "save it as .docx") {
+		t.Errorf("err = %v, want a refusal that says what to do", err)
+	}
+	if files := storedFiles(t, f.dir); len(files) != 0 {
+		t.Errorf("stored %v", files)
 	}
 }
 
@@ -173,5 +185,31 @@ func TestCloneChunksRemapsIDsAndLinks(t *testing.T) {
 		got[1].PrevChunkID != got[0].ID || got[1].NextChunkID != got[2].ID ||
 		got[2].PrevChunkID != got[1].ID || got[2].NextChunkID != "" {
 		t.Error("prev/next links not remapped to the new IDs")
+	}
+}
+
+func TestOnlyChunksOfTheCurrentSplitterAreCopied(t *testing.T) {
+	now := &models.Chunk{Metadata: fmt.Sprintf(`{"start":0,"end":3,"splitter":%d}`, splitterVersion)}
+	if !fromCurrentSplitter([]*models.Chunk{now}) {
+		t.Error("current chunks are refused")
+	}
+	for _, metadata := range []string{`{"start":0,"end":3}`, `{"splitter":1}`, ``} {
+		if fromCurrentSplitter([]*models.Chunk{{Metadata: metadata}}) {
+			t.Errorf("chunks with metadata %q are copied", metadata)
+		}
+	}
+	if fromCurrentSplitter(nil) {
+		t.Error("no chunks are copied")
+	}
+}
+
+// DocReader writes the version that copying checks.
+func TestSplitterVersionMatchesDocReader(t *testing.T) {
+	source, err := os.ReadFile("../../docreader/splitter.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("\nSPLITTER_VERSION = %d\n", splitterVersion); !strings.Contains(string(source), want) {
+		t.Errorf("docreader/splitter.py does not have %q", strings.TrimSpace(want))
 	}
 }

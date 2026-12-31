@@ -1,30 +1,39 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { getDocumentChunks, getDocumentOverview } from '../api/documents'
 import { useDocumentStore } from '../stores/documents'
 import MarkdownContent from './chat/MarkdownContent.vue'
 import BaseSpinner from './ui/BaseSpinner.vue'
 import type { Chunk, Document, DocumentOverview } from '../types'
+import { isPdf, openingView, ownText, type CitedPassage, type DrawerView } from './citation'
 import { currentActivity, formatDuration, queueWait, stepFacts, stepLabel, traceSpan } from './documentTrace'
 
-const props = defineProps<{ document: Document | null }>()
+const props = defineProps<{
+  document: Document | null
+  /** The passage to open at and highlight. */
+  cited?: CitedPassage | null
+}>()
 const emit = defineEmits<{ close: [] }>()
+
+// pdf.js is large, so it loads with the first PDF opened.
+const PdfViewer = defineAsyncComponent(() => import('./PdfViewer.vue'))
 
 // Chunks are loaded a page at a time.
 const PAGE_SIZE = 50
 // While the document is still being processed, the overview refreshes this often.
 const POLL_MS = 3000
 
-type View = 'overview' | 'processing' | 'document' | 'chunks'
-const VIEWS: { key: View; label: string }[] = [
+const VIEWS: { key: DrawerView; label: string }[] = [
   { key: 'overview', label: 'Overview' },
   { key: 'processing', label: 'Processing' },
   { key: 'document', label: 'Reader' },
   { key: 'chunks', label: 'Chunks' },
+  { key: 'original', label: 'Original' },
 ]
+const views = computed(() => VIEWS.filter((v) => v.key !== 'original' || isPdf(props.document?.file_name ?? '')))
 
 const store = useDocumentStore()
-const view = ref<View>('overview')
+const view = ref<DrawerView>('overview')
 const copiedId = ref<string | null>(null)
 
 // ---- Overview ----
@@ -172,18 +181,46 @@ watch(filter, () => {
 })
 
 watch(view, (v, old) => {
-  if (v === 'overview' || v === 'processing') return
+  if (v !== 'document' && v !== 'chunks') return
   // The filter applies only to the Chunks view.
   const filterChanged = !!filter.value.trim() && (v === 'chunks' || old === 'chunks')
-  if (!chunksLoaded.value || filterChanged) {
+  if ((!chunksLoaded.value && !chunksLoading.value) || filterChanged) {
     if (filterChanged) offset.value = 0
     loadChunks()
   }
 })
 
+// ---- The cited passage ----
+const citedChunk = computed(() => chunks.value.find((c) => c.id === props.cited?.chunkId))
+const citedText = computed(() => (citedChunk.value ? ownText(citedChunk.value.content, citedChunk.value.metadata) : props.cited?.text))
+/** The document was processed again, so the cited chunk no longer exists. */
+const citedMoved = ref(false)
+let scrollToCited = false
+
+function openCited() {
+  citedMoved.value = false
+  const cited = props.cited
+  scrollToCited = !!cited && !cited.summary
+  if (!cited || cited.summary) return
+  offset.value = Math.floor(cited.chunkIndex / PAGE_SIZE) * PAGE_SIZE
+  loadChunks()
+}
+
+watch([view, chunks], async () => {
+  if (!scrollToCited || view.value !== 'chunks' || !chunks.value.length) return
+  scrollToCited = false
+  const target = citedChunk.value ?? chunks.value.find((c) => c.chunk_index === props.cited?.chunkIndex)
+  citedMoved.value = !citedChunk.value
+  await nextTick()
+  const el = bodyEl.value?.querySelector<HTMLElement>(`[data-chunk="${target?.id}"]`)
+  if (!el || !bodyEl.value) return
+  const top = el.getBoundingClientRect().top - bodyEl.value.getBoundingClientRect().top
+  bodyEl.value.scrollTo({ top: bodyEl.value.scrollTop + top - 64 })
+})
+
 watch(
-  () => props.document?.id,
-  (id) => {
+  [() => props.document?.id, () => props.cited],
+  ([id]) => {
     clearTimeout(pollTimer)
     clearTimeout(filterTimer)
     chunkRequest++
@@ -195,9 +232,12 @@ watch(
     filter.value = ''
     chunksLoaded.value = false
     chunksLoading.value = false
-    view.value = 'overview'
+    view.value = openingView(props.document?.file_name ?? '', props.cited)
     confirming.value = null
-    if (id) loadOverview(id)
+    if (id) {
+      loadOverview(id)
+      openCited()
+    }
   },
   { immediate: true }
 )
@@ -211,9 +251,10 @@ interface ChunkMeta {
 function meta(chunk: Chunk): ChunkMeta {
   try {
     const parsed = JSON.parse(chunk.metadata || '{}')
+    const section = parsed.section_path ?? parsed.section
     return {
       page: parsed.page,
-      section: typeof parsed.section === 'string' ? parsed.section : undefined,
+      section: typeof section === 'string' ? section : undefined,
       questions: Array.isArray(parsed.questions) ? parsed.questions : undefined,
     }
   } catch {
@@ -256,7 +297,8 @@ onBeforeUnmount(() => {
     <Transition name="drawer">
       <aside
         v-if="document"
-        class="fixed inset-y-0 right-0 z-[56] flex w-full flex-col bg-white shadow-elevated sm:w-[560px] lg:w-[640px] border-l border-border"
+        class="fixed inset-y-0 right-0 z-[56] flex w-full flex-col bg-white shadow-elevated sm:w-[560px] border-l border-border"
+        :class="view === 'original' ? 'lg:w-[820px]' : 'lg:w-[640px]'"
         role="dialog"
         aria-modal="true"
       >
@@ -286,7 +328,7 @@ onBeforeUnmount(() => {
           <div class="mt-3 flex items-center gap-2">
             <div class="inline-flex rounded-lg bg-surface-tertiary p-0.5">
               <button
-                v-for="v in VIEWS"
+                v-for="v in views"
                 :key="v.key"
                 type="button"
                 @click="view = v.key"
@@ -496,6 +538,15 @@ onBeforeUnmount(() => {
             </div>
           </template>
 
+          <!-- Original: opens once the cited text, if any, is known -->
+          <PdfViewer
+            v-else-if="view === 'original' && !(cited && chunksLoading)"
+            :key="document.id"
+            :document-id="document.id"
+            :page="cited?.page"
+            :passage="cited && !cited.summary ? citedText : undefined"
+          />
+
           <!-- Reader and Chunks -->
           <template v-else>
             <div v-if="chunksLoading && !chunks.length" class="flex flex-col items-center justify-center gap-3 py-24">
@@ -512,12 +563,19 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-else :class="['space-y-3 p-4', chunksLoading && 'opacity-60']">
+              <p v-if="citedMoved" class="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+                This document was processed again after the answer was written, so the cited passage may have moved.
+              </p>
               <p v-if="!total" class="py-12 text-center text-sm text-gray-500">No chunks contain “{{ filter }}”.</p>
               <article
                 v-for="(chunk, i) in chunks"
                 :key="chunk.id"
+                :data-chunk="chunk.id"
                 :style="{ animationDelay: `${Math.min(i, 10) * 30}ms` }"
-                class="animate-source-in group rounded-xl border border-border bg-white p-4 hover:border-primary-200"
+                :class="[
+                  'animate-source-in group rounded-xl border p-4',
+                  chunk.id === cited?.chunkId ? 'border-amber-300 bg-amber-50' : 'border-border bg-white hover:border-primary-200',
+                ]"
               >
                 <header class="mb-2 flex items-center gap-2">
                   <span class="rounded-md bg-primary-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary-700">#{{ chunk.chunk_index }}</span>

@@ -143,11 +143,21 @@ func TestJoinChunks_UsesOffsets(t *testing.T) {
 	at := func(content string, start int) *models.Chunk {
 		return &models.Chunk{Content: content, Metadata: fmt.Sprintf(`{"start":%d,"end":%d}`, start, start+utf8.RuneCountInString(content))}
 	}
+	// A later part of a long table: header repeated in front of its rows.
+	part := func(header, content string, start int) *models.Chunk {
+		return &models.Chunk{Content: header + content, Metadata: fmt.Sprintf(`{"start":%d,"end":%d,"header_chars":%d}`,
+			start, start+utf8.RuneCountInString(content), utf8.RuneCountInString(header))}
+	}
+	header := "| Café | Seats |\n| --- | --- |\n"
 	cases := []struct {
 		name   string
 		chunks []*models.Chunk
 		want   string
 	}{
+		{"a table's header appears once", []*models.Chunk{at(header+"| A | 1 |", 0), part(header, "| B | 2 |", 42), part(header, "| C | 3 |", 52)},
+			header + "| A | 1 |\n| B | 2 |\n| C | 3 |"},
+		{"rows shared by two parts appear once", []*models.Chunk{part(header, "| B | 2 |\n| C | 3 |", 42), part(header, "| C | 3 |\n| D | 4 |", 52)},
+			header + "| B | 2 |\n| C | 3 |\n| D | 4 |"},
 		{"shared text appears once", []*models.Chunk{at("Café opens. It closes late.", 0), at("It closes late. Ask staff.", 12)}, "Café opens. It closes late. Ask staff."},
 		{"a letter in common is not shared text", []*models.Chunk{at("Open the", 0), at("every door", 9)}, "Open the\nevery door"},
 		{"without offsets the longest overlap is dropped", []*models.Chunk{{Content: "alpha beta"}, {Content: "beta gamma"}}, "alpha beta gamma"},

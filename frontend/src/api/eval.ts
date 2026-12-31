@@ -74,3 +74,31 @@ export const getEvalJob = (id: string) => api.get<EvalJob>(`/eval/jobs/${id}`)
 
 // Only finished (completed or failed) evaluations can be deleted.
 export const deleteEvalJob = (id: string) => api.delete(`/eval/jobs/${id}`)
+
+// An answer rated thumbs down in chat, with a copy of its question.
+export interface AnswerFeedback {
+  message_id: string
+  reason: string
+  question: string
+  answer: string
+  knowledge_base_ids: string[]
+  updated_at: string
+}
+
+// One of the user's own evaluation questions.
+export interface GoldenQuestion {
+  id: string
+  query: string
+  knowledge_base_ids: string[]
+  evidence: string[]
+  created_at: string
+}
+
+export const listFeedback = () => api.get<{ feedback: AnswerFeedback[] }>('/eval/feedback')
+
+export const listGolden = () => api.get<{ queries: GoldenQuestion[] }>('/eval/golden')
+
+export const addGolden = (messageId: string, query: string, evidence: string[]) =>
+  api.post<GoldenQuestion>('/eval/golden', { message_id: messageId, query, evidence })
+
+export const deleteGolden = (id: string) => api.delete(`/eval/golden/${id}`)

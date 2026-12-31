@@ -28,11 +28,7 @@ class MarkItDownParser(BaseParser):
         logger.info(f"Parsing {file_name} via MarkItDown (ext={ext}, {len(file_content)} bytes)")
 
         md = MarkItDown()
-        result = md.convert(
-            io.BytesIO(file_content),
-            file_extension=ext,
-            keep_data_uris=True,
-        )
+        result = md.convert(io.BytesIO(file_content), file_extension=ext)
 
         text = result.text_content or ""
         logger.info(f"MarkItDown extracted {len(text)} chars from {file_name}")

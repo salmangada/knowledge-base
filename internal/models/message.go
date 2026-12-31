@@ -27,4 +27,7 @@ type Message struct {
 	References string        `db:"references" json:"references"`
 	Status     MessageStatus `db:"status" json:"status"`
 	CreatedAt  time.Time     `db:"created_at" json:"created_at"`
+	// ReplyTo is the question an answer belongs to; "" when not known.
+	ReplyTo string `db:"reply_to" json:"-"`
+	Rating  Rating `db:"rating" json:"rating,omitempty"`
 }

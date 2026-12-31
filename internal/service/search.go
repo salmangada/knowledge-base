@@ -355,6 +355,7 @@ func (s *SearchService) keywordSearch(ctx context.Context, query string, kbIDs, 
 			ChunkID:         r.ID,
 			ChunkIndex:      r.ChunkIndex,
 			MatchType:       "keyword",
+			Metadata:        r.Metadata,
 		})
 	}
 	return results, nil
@@ -385,6 +386,7 @@ func (s *SearchService) fuzzySearch(ctx context.Context, query string, kbIDs, do
 			ChunkID:         r.ID,
 			ChunkIndex:      r.ChunkIndex,
 			MatchType:       "fuzzy",
+			Metadata:        r.Metadata,
 		})
 	}
 	return results

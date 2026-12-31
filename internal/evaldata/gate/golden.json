@@ -1110,6 +1110,312 @@
       "expected_answer": "Orion tests the backup generator under load every Monday at 07:00; Kestrel's pricing team publishes the fuel index every Monday.",
       "question_type": "vague",
       "source_document": "both"
+    },
+    {
+      "id": "l001",
+      "query": "Which lab has asset LUM-4352?",
+      "evidence": [
+        "LUM-4352 | Fume hood | Veritone | Kraków"
+      ],
+      "expected_answer": "The lab in Kraków.",
+      "question_type": "table_lookup",
+      "source_document": "lumen_equipment_register.csv"
+    },
+    {
+      "id": "l002",
+      "query": "Who looks after the microscope LUM-4765?",
+      "evidence": [
+        "LUM-4765 | Microscope | Halden | Zürich | Noor Haddad"
+      ],
+      "expected_answer": "Noor Haddad.",
+      "question_type": "table_lookup",
+      "source_document": "lumen_equipment_register.csv"
+    },
+    {
+      "id": "l003",
+      "query": "When is the next service of LUM-4933 due?",
+      "evidence": [
+        "LUM-4933 | Fume hood | Ostrava Labs | Besançon | Léa Fournier | 2027-08-16"
+      ],
+      "expected_answer": "16 August 2027.",
+      "question_type": "table_lookup",
+      "source_document": "lumen_equipment_register.csv"
+    },
+    {
+      "id": "l004",
+      "query": "What did LUM-5136 cost?",
+      "evidence": [
+        "LUM-5136 | Microscope | Ostrava Labs | Zürich | Léa Fournier | 2027-11-07 | 10597,88"
+      ],
+      "expected_answer": "10,597.88 EUR.",
+      "question_type": "numeric",
+      "source_document": "lumen_equipment_register.csv"
+    },
+    {
+      "id": "l005",
+      "query": "What kind of device is LUM-5199?",
+      "evidence": [
+        "LUM-5199 | Shaker"
+      ],
+      "expected_answer": "A shaker made by Halden.",
+      "question_type": "table_lookup",
+      "source_document": "lumen_equipment_register.csv"
+    },
+    {
+      "id": "l006",
+      "query": "How long does the battery supply of the core switches last?",
+      "evidence": [
+        "lasts 45 minutes"
+      ],
+      "expected_answer": "45 minutes.",
+      "question_type": "factual",
+      "source_document": "lumen_network_guide.docx"
+    },
+    {
+      "id": "l007",
+      "query": "When are changes to a floor switch made?",
+      "evidence": [
+        "Tuesdays between 18:00 and 20:00"
+      ],
+      "expected_answer": "On Tuesdays between 18:00 and 20:00.",
+      "question_type": "factual",
+      "source_document": "lumen_network_guide.docx"
+    },
+    {
+      "id": "l008",
+      "query": "How many days does a visitor's wireless pass work?",
+      "evidence": [
+        "works for 5 days"
+      ],
+      "expected_answer": "5 days.",
+      "question_type": "factual",
+      "source_document": "lumen_network_guide.docx"
+    },
+    {
+      "id": "l009",
+      "query": "Which switch port is behind wall socket S-333?",
+      "evidence": [
+        "S-333 | B-416 | sw-b4/46"
+      ],
+      "expected_answer": "sw-b4/46.",
+      "question_type": "table_lookup",
+      "source_document": "lumen_network_guide.docx"
+    },
+    {
+      "id": "l010",
+      "query": "Who uses wall socket S-462?",
+      "evidence": [
+        "S-462 | A-418 | sw-a4/36 | 130 | Library"
+      ],
+      "expected_answer": "The library.",
+      "question_type": "table_lookup",
+      "source_document": "lumen_network_guide.docx"
+    }
+  ],
+  "two_part": [
+    {
+      "query": "How long is a freight quote valid, and what happens when a webhook delivery fails?",
+      "parts": [
+        {
+          "search": "how long a freight quote is valid",
+          "evidence": [
+            "valid for 30 minutes after it is issued"
+          ]
+        },
+        {
+          "search": "what happens when a webhook delivery fails",
+          "evidence": [
+            "maximum of 8 attempts"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "What is the pick accuracy target and how often is the backup generator tested?",
+      "parts": [
+        {
+          "search": "pick accuracy target",
+          "evidence": [
+            "pick accuracy target is 99.8%"
+          ]
+        },
+        {
+          "search": "how often the backup generator is tested",
+          "evidence": [
+            "tested under load every Monday"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "Who approves a higher API rate limit, and how often are encryption keys rotated?",
+      "parts": [
+        {
+          "search": "who approves a higher API rate limit",
+          "evidence": [
+            "approved by the account manager"
+          ]
+        },
+        {
+          "search": "how often encryption keys are rotated",
+          "evidence": [
+            "rotated every 90 days"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "When does same-day dispatch close and how long can someone work in Chamber A?",
+      "parts": [
+        {
+          "search": "same-day dispatch cutoff time",
+          "evidence": [
+            "before 18:30 are dispatched the same day"
+          ]
+        },
+        {
+          "search": "how long someone can work in Chamber A",
+          "evidence": [
+            "limited to 45 minutes"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "What does it cost to cancel late, and also which shipments can't be booked online?",
+      "parts": [
+        {
+          "search": "late cancellation fee",
+          "evidence": [
+            "cancellation fee of 15%"
+          ]
+        },
+        {
+          "search": "shipments that cannot be booked online",
+          "evidence": [
+            "cannot be booked online at all"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "How long are proof-of-delivery images kept? And how long are warehouse temperature records kept?",
+      "parts": [
+        {
+          "search": "how long proof-of-delivery images are kept",
+          "evidence": [
+            "Proof-of-delivery images are kept for 3 years"
+          ]
+        },
+        {
+          "search": "how long warehouse temperature records are kept",
+          "evidence": [
+            "Temperature records are kept for 5 years"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "What must happen within an hour of a product recall, and what does the gateway return when a client is over its limit?",
+      "parts": [
+        {
+          "search": "product recall actions within one hour",
+          "evidence": [
+            "on hold in the warehouse management system within 1 hour"
+          ]
+        },
+        {
+          "search": "API gateway response when the rate limit is exceeded",
+          "evidence": [
+            "returns HTTP 429"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "Which refrigerant cools the frozen chamber and what wakes the secondary on-call engineer?",
+      "parts": [
+        {
+          "search": "refrigerant used for the frozen chamber",
+          "evidence": [
+            "ammonia (R717)"
+          ]
+        },
+        {
+          "search": "when a page escalates to the secondary on-call engineer",
+          "evidence": [
+            "does not acknowledge a page within 10 minutes"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "How is the fuel surcharge worked out, and how are quantity differences on a delivery handled?",
+      "parts": [
+        {
+          "search": "how the fuel surcharge is calculated",
+          "evidence": [
+            "fuel_surcharge = base_rate"
+          ]
+        },
+        {
+          "search": "quantity differences on an inbound delivery",
+          "evidence": [
+            "must be photographed and reported"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "What does a new carrier have to pass before production, and what training does a new warehouse starter get?",
+      "parts": [
+        {
+          "search": "certification for a new carrier integration",
+          "evidence": [
+            "at least 500 test events"
+          ]
+        },
+        {
+          "search": "training for new warehouse staff",
+          "evidence": [
+            "3-day induction"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "When can't we deploy, and when are SMS messages held back?",
+      "parts": [
+        {
+          "search": "change freeze when deployments are not allowed",
+          "evidence": [
+            "15 December to 5 January"
+          ]
+        },
+        {
+          "search": "when SMS messages are held",
+          "evidence": [
+            "between 07:00 and 22:00"
+          ]
+        }
+      ]
+    },
+    {
+      "query": "How heavy can a pallet be, and how many shipment ids fit in one bulk tracking call?",
+      "parts": [
+        {
+          "search": "maximum pallet weight",
+          "evidence": [
+            "maximum pallet weight anywhere on site is 1,000 kg"
+          ]
+        },
+        {
+          "search": "shipment IDs per bulk tracking request",
+          "evidence": [
+            "accepts at most 1,000 shipment IDs"
+          ]
+        }
+      ]
     }
   ]
 }

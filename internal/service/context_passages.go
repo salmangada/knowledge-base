@@ -61,7 +61,7 @@ func (s *ChatService) buildPassages(ctx context.Context, pCtx *chatPipelineConte
 			joined := *p.best
 			joined.Score = p.score
 			if p.lo < p.hi {
-				joined.Content = doc.text(p.lo, p.hi)
+				joined.Content, joined.Hit = doc.text(p.lo, p.hi), p.best.Content
 			}
 			out[p.rank] = &joined
 		}
@@ -183,33 +183,36 @@ func joinChunks(chunks []*models.Chunk) string {
 	return text
 }
 
-// appendChunk adds next to text, which ends with prev. The splitter's offsets
-// say how much the two share; without them the longest overlap is dropped.
+// appendChunk adds next to text, which ends with prev, without the table
+// header repeated in front of it. The splitter's offsets say how much the two
+// share; without them the longest overlap is dropped.
 func appendChunk(text string, prev, next *models.Chunk) string {
 	if text == "" || prev == nil {
 		return next.Content
 	}
-	_, prevEnd, ok := chunkOffsets(prev)
-	start, _, ok2 := chunkOffsets(next)
+	before, ok := chunkOffsets(prev)
+	at, ok2 := chunkOffsets(next)
 	if !ok || !ok2 {
 		return concatNoOverlap(text, next.Content)
 	}
 	runes := []rune(next.Content)
-	if shared := prevEnd - start; shared > 0 && shared <= len(runes) && strings.HasSuffix(text, string(runes[:shared])) {
+	runes = runes[min(max(at.HeaderChars, 0), len(runes)):]
+	if shared := before.End - at.Start; shared > 0 && shared <= len(runes) && strings.HasSuffix(text, string(runes[:shared])) {
 		return text + string(runes[shared:])
 	}
-	return text + "\n" + next.Content
+	return text + "\n" + string(runes)
 }
 
-// chunkOffsets returns where a chunk starts and ends in its document's text,
-// in characters.
-func chunkOffsets(c *models.Chunk) (start, end int, ok bool) {
-	var m struct {
-		Start *int `json:"start"`
-		End   *int `json:"end"`
-	}
-	if json.Unmarshal([]byte(c.Metadata), &m) != nil || m.Start == nil || m.End == nil || *m.End <= *m.Start {
-		return 0, 0, false
-	}
-	return *m.Start, *m.End, true
+// offsets is where a chunk starts and ends in its document's text, and how
+// much of its content is a table header repeated in front, in characters.
+type offsets struct {
+	Start       int `json:"start"`
+	End         int `json:"end"`
+	HeaderChars int `json:"header_chars"`
+}
+
+// chunkOffsets reads a chunk's offsets; ok is false when it has none.
+func chunkOffsets(c *models.Chunk) (o offsets, ok bool) {
+	err := json.Unmarshal([]byte(c.Metadata), &o)
+	return o, err == nil && o.End > o.Start
 }

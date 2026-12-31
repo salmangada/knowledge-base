@@ -34,6 +34,7 @@ func NewRouter(
 	settingsHandler *handler.SettingsHandler,
 	evalHandler *handler.EvalHandler,
 	deepResearchHandler *handler.DeepResearchHandler,
+	feedbackHandler *handler.FeedbackHandler,
 ) *gin.Engine {
 	r := gin.New()
 	if err := r.SetTrustedProxies(privateProxies); err != nil {
@@ -80,6 +81,7 @@ func NewRouter(
 		api.GET("/documents/:id", docHandler.Get)
 		api.GET("/documents/:id/chunks", docHandler.GetChunks)
 		api.GET("/documents/:id/overview", docHandler.Overview)
+		api.GET("/documents/:id/file", docHandler.File)
 		api.GET("/documents/:id/profile", kbHandler.GetDocumentProfile)
 		api.DELETE("/documents/:id", docHandler.Delete)
 		api.POST("/documents/process-pending", docHandler.ProcessPending)
@@ -97,6 +99,8 @@ func NewRouter(
 
 		// Chat (SSE streaming)
 		api.POST("/chat/:session_id", chatHandler.Chat)
+		api.PUT("/messages/:id/feedback", feedbackHandler.Save)
+		api.DELETE("/messages/:id/feedback", feedbackHandler.Delete)
 
 		// Search
 		api.POST("/search", searchHandler.Search)
@@ -129,6 +133,10 @@ func NewRouter(
 		api.GET("/eval/jobs", evalHandler.ListJobs)
 		api.GET("/eval/jobs/:id", evalHandler.GetJob)
 		api.DELETE("/eval/jobs/:id", evalHandler.DeleteJob)
+		api.GET("/eval/feedback", feedbackHandler.ListToReview)
+		api.GET("/eval/golden", feedbackHandler.ListGolden)
+		api.POST("/eval/golden", feedbackHandler.AddGolden)
+		api.DELETE("/eval/golden/:id", feedbackHandler.DeleteGolden)
 	}
 
 	return r

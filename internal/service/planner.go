@@ -43,6 +43,9 @@ type QueryPlan struct {
 	// DocumentIDs is the scope. Empty means the whole knowledge bases, which
 	// only PlanLookup allows.
 	DocumentIDs []string
+	// Searches are the separate parts of a lookup, each searched on its own.
+	// Empty means one search for Query.
+	Searches []string
 	// Clarify is the question asked back (PlanClarify).
 	Clarify string
 	// Followups are ready-made questions offered with a clarifying question,
@@ -83,11 +86,16 @@ type catalogDoc struct {
 // is not needed.
 var docLevelCue = regexp.MustCompile(`(?i)\b(summar\w*|overview|tl;?dr|outline|gist|key (points|takeaways|ideas)|main (points|ideas|takeaways)|compar\w*|differen\w*|versus|vs|both|these|those|each (doc|document|file)s?|all (the )?(docs|documents|files)|(this|the|that|current|my) (doc|document|file|pdf|report|paper)s?|what is (it|this) about)\b`)
 
+// partsCue matches a question that asks more than one thing: "and also", a
+// second question word after a comma or "and", or two question marks.
+var partsCue = regexp.MustCompile(`(?i)\band also\b|(?:,|;|\b(?:and|or|plus))\s+(?:and\s+)?(?:what|how|why|when|where|which|who|whose)\b|\?\s*\w.*\?`)
+
 // needsPlanning reports whether a question needs the planner model. Follow-ups
 // always do (the planner also resolves "it" and "that", which the separate
-// rewrite call did before); first questions only with a document-level cue.
+// rewrite call did before); first questions only with a document-level cue or
+// several parts.
 func needsPlanning(query string, hasHistory bool) bool {
-	return hasHistory || docLevelCue.MatchString(query)
+	return hasHistory || docLevelCue.MatchString(query) || partsCue.MatchString(query)
 }
 
 const defaultPlannerPrompt = `You decide how to answer a question about the user's documents. Reply with JSON only.
@@ -109,11 +117,12 @@ Choose one operation:
 Fields:
 - "documents": ids of the documents the question is about. "this document" or "the doc" usually means one marked (selected); "it", "they" or "these" in a follow-up usually means the ones marked (cited), which the previous answer used. Leave it empty when the question is about the knowledge base in general.
 - "query": the question rewritten to stand alone, with pronouns and references resolved.
+- "searches": only for "lookup", when the question asks 2 or 3 separate things that are likely answered in different places: one short search query for each, complete on its own. Leave it empty for a question about one thing.
 - "clarify": only for "clarify", one short question asking which document the user means.
 - "options": only for "clarify", 2 to 4 versions of the user's question, each naming one likely document by its exact title, for the user to pick from.
 
 Reply format:
-{"operation": "lookup", "documents": [], "query": "...", "clarify": "", "options": []}`
+{"operation": "lookup", "documents": [], "query": "...", "searches": [], "clarify": "", "options": []}`
 
 // plannerReply is the planner model's JSON. Documents tolerates ids given as
 // numbers or objects.
@@ -121,6 +130,7 @@ type plannerReply struct {
 	Operation string      `json:"operation"`
 	Documents flexStrings `json:"documents"`
 	Query     string      `json:"query"`
+	Searches  flexStrings `json:"searches"`
 	Clarify   string      `json:"clarify"`
 	Options   flexStrings `json:"options"`
 }
@@ -158,8 +168,8 @@ func (s *ChatService) planQuestion(ctx context.Context, pCtx *chatPipelineContex
 	}
 	plan := resolvePlan(reply, catalog, req.Query)
 	plan.Source = "llm"
-	trace.Logf(ctx, "Plan: op=%s docs=%v query=%q (planner said %q, docs %v)",
-		plan.Op, plan.DocumentIDs, plan.Query, reply.Operation, []string(reply.Documents))
+	trace.Logf(ctx, "Plan: op=%s docs=%v query=%q searches=%q (planner said %q, docs %v)",
+		plan.Op, plan.DocumentIDs, plan.Query, plan.Searches, reply.Operation, []string(reply.Documents))
 	return plan
 }
 
@@ -399,6 +409,7 @@ func resolvePlan(reply plannerReply, catalog []catalogDoc, userQuery string) *Qu
 
 	default:
 		plan.Op = PlanLookup
+		plan.Searches = cleanSearches(reply.Searches)
 		if len(docs) == 0 {
 			// "In Kafka.pdf: what about retention?" searches that document.
 			// Only full titles narrow a lookup: a bare word like "notes"

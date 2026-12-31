@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/salman/knowledge-base/internal/models"
+	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/trace"
 )
 
@@ -18,36 +19,55 @@ import (
 const saveTimeout = 5 * time.Second
 
 // saveQuestion stores the user's message before it is answered, moves the
-// session to the top of the list and, on its first message, names it.
-func (s *ChatService) saveQuestion(ctx context.Context, pCtx *chatPipelineContext) {
+// session to the top of the list and, on its first message, names it. It fails
+// only when the question it should replace is no longer the last one.
+func (s *ChatService) saveQuestion(ctx context.Context, pCtx *chatPipelineContext) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
 
-	if err := s.messageRepo.Create(ctx, &models.Message{
+	question := &models.Message{
 		ID:         uuid.New().String(),
 		SessionID:  pCtx.request.SessionID,
 		Role:       models.RoleUser,
 		Content:    pCtx.request.Query,
 		References: "[]",
 		Status:     models.MessageComplete,
-	}); err != nil {
+	}
+	if old := pCtx.request.Replace; old != "" {
+		if err := s.messageRepo.ReplaceTurn(ctx, old, question); errors.Is(err, repository.ErrNotFound) {
+			return ErrNotLastQuestion
+		} else if err != nil {
+			return fmt.Errorf("replace question: %w", err)
+		}
+		pCtx.questionID = question.ID
+	} else if err := s.messageRepo.Create(ctx, question); err != nil {
 		trace.Logf(ctx, "Failed to save the question: %v", err)
+	} else {
+		pCtx.questionID = question.ID
 	}
 
 	session, err := s.sessionRepo.GetByID(ctx, pCtx.request.SessionID)
 	if err != nil {
-		return
+		return nil
 	}
-	if len(pCtx.rawMessages) == 0 {
-		title := []rune(pCtx.request.Query)
-		if len(title) > 60 {
-			title = append(title[:57], []rune("...")...)
-		}
-		session.Title = string(title)
+	// Asking the first question again keeps a title the user chose.
+	named := pCtx.replaced != nil && session.Title != chatTitle(pCtx.replaced.Content)
+	if len(pCtx.rawMessages) == 0 && !named {
+		session.Title = chatTitle(pCtx.request.Query)
 	}
 	if err := s.sessionRepo.Update(ctx, session); err != nil {
 		trace.Logf(ctx, "Failed to update session: %v", err)
 	}
+	return nil
+}
+
+// chatTitle names a chat after its first question.
+func chatTitle(question string) string {
+	title := []rune(question)
+	if len(title) > 60 {
+		title = append(title[:57], []rune("...")...)
+	}
+	return string(title)
 }
 
 // saveAnswer stores what was written of the answer, however it ended.
@@ -62,7 +82,8 @@ func (s *ChatService) saveAnswer(ctx context.Context, pCtx *chatPipelineContext,
 		}
 	}
 	if err := s.messageRepo.Create(ctx, &models.Message{
-		ID:         uuid.New().String(),
+		ID:         pCtx.answerID,
+		ReplyTo:    pCtx.questionID,
 		SessionID:  pCtx.request.SessionID,
 		Role:       models.RoleAssistant,
 		Content:    pCtx.response.String(),

@@ -1,15 +1,19 @@
 // Shared view-model for every chat-like surface (knowledge base chat, web research).
+import type { CitedPassage } from '../citation'
 
 export interface ChatSource {
   /** 1-based number the model cites as [n]. */
   n: number
   title: string
-  /** Secondary line: a hostname for web sources, chunk info for documents. */
+  /** Secondary line: a hostname for web sources, section and page for documents. */
   subtitle?: string
   snippet: string
   url?: string
   score?: number
   kind: 'document' | 'web'
+  /** The document to open for this source, and where in it. */
+  documentId?: string
+  cited?: CitedPassage
 }
 
 export interface ChatStep {
@@ -17,8 +21,12 @@ export interface ChatStep {
   status: 'active' | 'done'
 }
 
+export type Rating = 'up' | 'down'
+
 export interface UIMessage {
   id: string
+  /** The id the server saved it under; unknown until it says so. */
+  savedId?: string
   role: 'user' | 'assistant'
   content: string
   sources?: ChatSource[]
@@ -26,6 +34,7 @@ export interface UIMessage {
   error?: string
   /** The user stopped the answer, or left before it finished. */
   stopped?: boolean
+  rating?: Rating
 }
 
 export interface ChatSessionItem {

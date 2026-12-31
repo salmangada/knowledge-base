@@ -26,6 +26,8 @@ type chatRequest struct {
 	DocumentIDs []string `json:"document_ids"`
 	Model       string   `json:"model,omitempty"`
 	Provider    string   `json:"provider,omitempty"`
+	// Replace is the id of the chat's last question, to ask this in its place.
+	Replace string `json:"replace,omitempty"`
 }
 
 func (h *ChatHandler) Chat(c *gin.Context) {
@@ -60,6 +62,7 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 		DocumentIDs:      docIDs,
 		Model:            req.Model,
 		Provider:         req.Provider,
+		Replace:          req.Replace,
 	}
 
 	eventBus := event.NewEventBus()

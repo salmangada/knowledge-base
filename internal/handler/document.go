@@ -2,9 +2,14 @@ package handler
 
 import (
 	"errors"
+	"io"
 	"log"
+	"mime"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/salman/knowledge-base/internal/middleware"
@@ -24,7 +29,7 @@ func NewDocumentHandler(docSvc *service.DocumentService) *DocumentHandler {
 // by someone else (never 403, so IDs cannot be probed). It reports whether it
 // wrote the response.
 func writeNotFound(c *gin.Context, err error) bool {
-	for _, nf := range []error{service.ErrDocNotFound, service.ErrKBNotFound, service.ErrSessionNotFound} {
+	for _, nf := range []error{service.ErrDocNotFound, service.ErrFileGone, service.ErrKBNotFound, service.ErrSessionNotFound} {
 		if errors.Is(err, nf) {
 			c.JSON(http.StatusNotFound, gin.H{"error": nf.Error()})
 			return true
@@ -141,6 +146,34 @@ func (h *DocumentHandler) Overview(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, out)
+}
+
+// File streams the uploaded file. Only PDFs may be shown in the browser; any
+// other type (HTML, SVG) is a download, so it cannot run as part of the site.
+func (h *DocumentHandler) File(c *gin.Context) {
+	doc, file, err := h.docSvc.OpenFile(c.Request.Context(), c.GetString("userID"), c.Param("id"))
+	if err != nil {
+		writeDocError(c, err)
+		return
+	}
+	defer file.Close()
+
+	contentType, disposition := "application/octet-stream", "attachment"
+	if strings.EqualFold(filepath.Ext(doc.FileName), ".pdf") {
+		contentType, disposition = "application/pdf", "inline"
+	}
+	c.Header("Content-Type", contentType)
+	c.Header("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": doc.FileName}))
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Cache-Control", "private, no-store")
+	if seeker, ok := file.(io.ReadSeeker); ok {
+		http.ServeContent(c.Writer, c.Request, "", time.Time{}, seeker) // answers byte ranges
+		return
+	}
+	c.Status(http.StatusOK)
+	if _, err := io.Copy(c.Writer, file); err != nil {
+		log.Printf("sending the file of document %s failed: %v", doc.ID, err)
+	}
 }
 
 func (h *DocumentHandler) Delete(c *gin.Context) {

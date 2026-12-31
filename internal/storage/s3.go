@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -97,6 +98,9 @@ func (s *S3) Open(ctx context.Context, ref string) (io.ReadCloser, error) {
 	}
 	if _, err := obj.Stat(); err != nil {
 		obj.Close()
+		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			return nil, fmt.Errorf("read from object storage: %w", fs.ErrNotExist)
+		}
 		return nil, fmt.Errorf("read from object storage: %w", err)
 	}
 	return obj, nil

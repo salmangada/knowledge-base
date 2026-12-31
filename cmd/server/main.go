@@ -190,6 +190,7 @@ func main() {
 		settingsHandler,
 		evalHandler,
 		deepResearchHandler,
+		handler.NewFeedbackHandler(repository.NewFeedbackRepository(db)),
 	)
 
 	// 12. Create upload directory (also used to read files saved before a switch to MinIO)

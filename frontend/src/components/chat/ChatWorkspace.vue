@@ -4,7 +4,7 @@ import SessionSidebar from './SessionSidebar.vue'
 import ChatMessage from './ChatMessage.vue'
 import ChatComposer from './ChatComposer.vue'
 import BaseSpinner from '../ui/BaseSpinner.vue'
-import type { ChatSessionItem, UIMessage } from './types'
+import type { ChatSessionItem, ChatSource, Rating, UIMessage } from './types'
 
 /**
  * The common chat surface: session sidebar, message thread and composer.
@@ -23,6 +23,8 @@ const props = defineProps<{
   provider: string
   model: string
   personalOnly?: boolean
+  /** The last question can be edited and asked again. */
+  replaceable?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -32,6 +34,10 @@ const emit = defineEmits<{
   delete: [id: string]
   send: [text: string]
   stop: []
+  openSource: [source: ChatSource]
+  /** Ask text in place of the last question. */
+  askAgain: [text: string]
+  rate: [message: UIMessage, rating: Rating | undefined, reason?: string]
   'update:provider': [value: string]
   'update:model': [value: string]
 }>()
@@ -48,6 +54,15 @@ function send(text?: string) {
   if (text === undefined) draft.value = ''
   stickToBottom.value = true
   emit('send', q)
+}
+
+const lastQuestion = computed(() => props.messages.map((m) => m.role).lastIndexOf('user'))
+const canAskAgain = computed(() => !!props.replaceable && !props.streaming && !props.blockedReason && lastQuestion.value !== -1)
+
+function askAgain(text = props.messages[lastQuestion.value]?.content) {
+  if (!canAskAgain.value || !text) return
+  stickToBottom.value = true
+  emit('askAgain', text)
 }
 
 function onScroll() {
@@ -153,7 +168,11 @@ defineExpose({ focus: () => composer.value?.focus(), setDraft: (t: string) => (d
               :message="msg"
               :streaming="streaming && idx === messages.length - 1 && msg.role === 'assistant'"
               :is-last="idx === messages.length - 1"
+              :can-ask-again="canAskAgain && idx >= lastQuestion"
               @followup="send"
+              @ask-again="askAgain"
+              @rate="(rating, reason) => emit('rate', msg, rating, reason)"
+              @open-source="emit('openSource', $event)"
             />
           </template>
         </div>

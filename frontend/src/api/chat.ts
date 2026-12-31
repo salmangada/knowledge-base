@@ -23,11 +23,19 @@ export const getSessionMessages = (id: string, limit = 100) =>
     params: { limit },
   });
 
+// What the user thinks of an answer
+export const rateAnswer = (id: string, rating: "up" | "down", reason = "") =>
+  api.put(`/messages/${id}/feedback`, { rating, reason });
+
+export const clearRating = (id: string) =>
+  api.delete(`/messages/${id}/feedback`);
+
 // Chat with SSE streaming
 export const streamChat = (
   sessionId: string,
   request: ChatRequest,
   cb: {
+    onTurn?: (saved: { question_id: string; answer_id: string }) => void;
     onStream: (content: string) => void;
     onReferences: (refs: { references?: ReferenceItem[] }) => void;
     onThinking?: (label: string) => void;
@@ -93,6 +101,9 @@ export const streamChat = (
             try {
               const event: SSEEvent = JSON.parse(line.slice(6));
               switch (event.type) {
+                case "turn":
+                  callbacks.onTurn?.(event.data);
+                  break;
                 case "stream":
                   callbacks.onStream(event.data.content || "");
                   break;

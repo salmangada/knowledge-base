@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -121,6 +122,38 @@ func TestScoreContext(t *testing.T) {
 	}
 	if !report.Results[0].ContextHit || report.Results[1].ContextHit {
 		t.Errorf("per-question hits = %+v", report.Results)
+	}
+}
+
+func TestScoreContext_TwoPartQuestionsNeedBothHalves(t *testing.T) {
+	limits, price, shared := longChunks("limits"), longChunks("price"), longChunks("shared")
+	limits[0].Content += " limitfact"
+	price[0].Content += " pricefact"
+	repo := &partsRepo{corpus: corpus{windowRepo: windowRepo{chunks: slices.Concat(limits, price, shared)}}}
+	repo.hits = map[string][]string{
+		"limits and price?": append(chunkIDs(shared), "limits-0"), // one search misses the price
+		"limits":            {"limits-0"},
+		"price":             {"price-0"},
+		"nothing":           {"shared-0"},
+	}
+	search := searchOver(t, &fakeIndex{}, repo, http.StatusOK)
+	svc := &ChatService{searchSvc: search, chunkRepo: repo, config: search.config}
+	part := func(search, evidence string) evaldata.QuestionPart {
+		return evaldata.QuestionPart{Search: search, Evidence: []string{evidence}}
+	}
+	data := evaldata.Dataset{DefaultKBIDs: []string{"kb"}, TwoPart: []evaldata.TwoPartQuery{
+		{Query: "limits and price?", Parts: []evaldata.QuestionPart{part("limits", "limitfact"), part("price", "pricefact")}},
+		{Query: "limits and price?", Parts: []evaldata.QuestionPart{part("limits", "limitfact"), part("nothing", "pricefact")}},
+	}}
+	report := &EvalReport{}
+	if err := svc.ScoreContext(context.Background(), data, report); err != nil {
+		t.Fatal(err)
+	}
+	if m := report.Context; m.TwoPart != 2 || m.TwoPartHits != 1 || m.TwoPartOneSearch != 0 {
+		t.Fatalf("metrics = %+v, want both halves for 1 of 2, and for none with one search", m)
+	}
+	if !slices.Equal(report.Context.TwoPartMissed, []string{"limits and price?"}) {
+		t.Errorf("missed = %v", report.Context.TwoPartMissed)
 	}
 }
 

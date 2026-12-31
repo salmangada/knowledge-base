@@ -134,7 +134,7 @@ func (s *ChatService) gatherDocuments(ctx context.Context, pCtx *chatPipelineCon
 		if doc.ID == "" {
 			doc = catalogDoc{ID: id}
 		}
-		src := docSource{doc: doc, first: chunks[0], match: "document"}
+		src := docSource{doc: doc, first: chunks[0], match: matchDocument}
 		if whole := joinChunks(chunks); len(whole) <= share {
 			src.text, src.complete = whole, true
 		} else if text := s.storedSummaryText(ctx, doc, hitsByDoc[id], share); text != "" {

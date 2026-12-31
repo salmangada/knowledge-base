@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { createEvalJob, deleteEvalJob, listEvalJobs } from '../api/eval'
+import { createEvalJob, deleteEvalJob, listEvalJobs, listFeedback, listGolden } from '../api/eval'
 import { errorMessage, useToastStore } from '../stores/toast'
-import type { EvalDataset, EvalJob } from '../api/eval'
+import type { AnswerFeedback, EvalDataset, EvalJob, GoldenQuestion } from '../api/eval'
 import { useDocumentStore } from '../stores/documents'
 import { relativeTime } from '../components/relativeTime'
 import KBSelector from '../components/KBSelector.vue'
 import BaseButton from '../components/ui/BaseButton.vue'
 import BaseSpinner from '../components/ui/BaseSpinner.vue'
+import FeedbackReview from '../components/eval/FeedbackReview.vue'
+import { goldenDataset, MY_GOLDEN_SET } from '../components/eval/golden'
 import {
   METRICS,
   formatDelta,
@@ -25,7 +27,11 @@ const jobs = ref<EvalJob[]>([])
 const loaded = ref(false)
 const selectedJobId = ref<string | null>(null)
 const composing = ref(false) // the "New evaluation" form is open
+const reviewing = ref(false) // the answers rated down are open
 const sidebarOpen = ref(false)
+
+const feedback = ref<AnswerFeedback[]>([])
+const golden = ref<GoldenQuestion[]>([])
 
 // New-evaluation form
 const selectedKBs = ref<string[]>([])
@@ -53,7 +59,7 @@ const skipReason = computed(() => {
   for (const [err, n] of counts) if (n > most) [best, most] = [err, n]
   return best
 })
-const showForm = computed(() => composing.value || (loaded.value && jobs.value.length === 0))
+const showForm = computed(() => !reviewing.value && (composing.value || (loaded.value && jobs.value.length === 0)))
 
 const kbNames = computed(() => new Map(docStore.knowledgeBases.map((kb) => [kb.id, kb.name])))
 // The knowledge bases a run searched. Runs save their names when created;
@@ -128,10 +134,20 @@ function stopPolling() {
 }
 
 onMounted(async () => {
-  await Promise.all([docStore.fetchKnowledgeBases(), fetchJobs().catch(() => (loaded.value = true))])
+  await Promise.all([docStore.fetchKnowledgeBases(), fetchJobs().catch(() => (loaded.value = true)), fetchFeedback()])
   if (jobs.value.some(isActive)) startPolling()
 })
 onBeforeUnmount(stopPolling)
+
+async function fetchFeedback() {
+  try {
+    const [toReview, mine] = await Promise.all([listFeedback(), listGolden()])
+    feedback.value = toReview.data.feedback
+    golden.value = mine.data.queries
+  } catch (err) {
+    toast.error('Could not load your ratings', errorMessage(err))
+  }
+}
 
 // Delete asks twice: the first click arms the button for 3 seconds.
 const confirmDeleteId = ref<string | null>(null)
@@ -161,14 +177,28 @@ async function askDeleteJob(job: EvalJob) {
 function selectJob(id: string) {
   selectedJobId.value = id
   composing.value = false
+  reviewing.value = false
   sidebarOpen.value = false
 }
 
 function newEvaluation(kbIds: string[] = []) {
   composing.value = true
+  reviewing.value = false
   selectedKBs.value = kbIds
   formError.value = ''
   sidebarOpen.value = false
+}
+
+function review() {
+  reviewing.value = true
+  composing.value = false
+  sidebarOpen.value = false
+}
+
+function useGolden() {
+  dataset.value = goldenDataset(golden.value)
+  datasetName.value = MY_GOLDEN_SET
+  formError.value = ''
 }
 
 function runAgain(job: EvalJob) {
@@ -334,6 +364,17 @@ function elapsed(job: EvalJob) {
           </svg>
           New evaluation
         </button>
+        <button
+          type="button"
+          @click="review"
+          :class="[
+            'w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left text-sm transition-colors',
+            reviewing ? 'bg-primary-50 text-primary-800' : 'text-gray-700 hover:bg-surface-secondary',
+          ]"
+        >
+          <span class="flex-1 truncate">Answers to review</span>
+          <span v-if="feedback.length" class="rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700">{{ feedback.length }}</span>
+        </button>
       </div>
 
       <nav class="flex-1 overflow-y-auto scrollbar-thin px-2 pb-3">
@@ -347,7 +388,7 @@ function elapsed(job: EvalJob) {
             @keydown.enter="selectJob(job.id)"
             :class="[
               'group flex items-center gap-3 rounded-xl px-2.5 py-2 cursor-pointer transition-colors',
-              !showForm && selectedJobId === job.id ? 'bg-primary-50' : 'hover:bg-surface-secondary',
+              !showForm && !reviewing && selectedJobId === job.id ? 'bg-primary-50' : 'hover:bg-surface-secondary',
             ]"
           >
             <span
@@ -428,6 +469,14 @@ function elapsed(job: EvalJob) {
 
       <div v-if="!loaded" class="flex justify-center py-24"><BaseSpinner size="lg" /></div>
 
+      <FeedbackReview
+        v-else-if="reviewing"
+        v-model:feedback="feedback"
+        v-model:golden="golden"
+        :kb-names="kbNames"
+        @run="newEvaluation(); useGolden()"
+      />
+
       <!-- New evaluation -->
       <div v-else-if="showForm" key="form" class="mx-auto max-w-3xl px-4 sm:px-8 py-8 space-y-6 animate-msg-in">
         <header>
@@ -482,6 +531,14 @@ function elapsed(job: EvalJob) {
               <span><span class="font-medium">Drop golden.json</span> or click to choose</span>
             </button>
             <input ref="fileInput" type="file" accept=".json,application/json" class="hidden" @change="onFilePicked" />
+            <button
+              v-if="!dataset && golden.length"
+              type="button"
+              @click="useGolden"
+              class="mt-2 text-xs font-medium text-primary-700 hover:text-primary-900"
+            >
+              Use my golden set ({{ golden.length }} question{{ golden.length === 1 ? '' : 's' }})
+            </button>
 
             <details class="mt-3 group">
               <summary class="cursor-pointer select-none text-xs font-medium text-gray-500 hover:text-gray-800">Dataset format</summary>
