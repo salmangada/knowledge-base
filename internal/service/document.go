@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/salman/knowledge-base/internal/trace"
 	"io"
+	"io/fs"
 	"log"
 	"mime/multipart"
 	"path/filepath"
@@ -62,6 +63,8 @@ type userKeys interface {
 var (
 	// ErrDocNotFound means the document is missing or owned by someone else.
 	ErrDocNotFound = errors.New("document not found")
+	// ErrFileGone means the document's uploaded file is no longer stored.
+	ErrFileGone = errors.New("the original file is no longer stored")
 	// ErrKBNotFound means the knowledge base is missing or owned by someone else.
 	ErrKBNotFound = errors.New("knowledge base not found")
 	// ErrDocNotProcessable means the document is not in a state that can be (re)started.
@@ -151,6 +154,9 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 	readiness, err := s.keys.Readiness(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load settings: %w", err)
+	}
+	if strings.EqualFold(filepath.Ext(header.Filename), ".doc") {
+		return nil, fmt.Errorf("%w: old Word files (.doc) can't be read; save it as .docx and upload that", ErrInvalidUpload)
 	}
 	if detectFileType(header.Filename) == "unknown" {
 		return nil, fmt.Errorf("%w: unsupported file type %q", ErrInvalidUpload, filepath.Ext(header.Filename))
@@ -427,8 +433,9 @@ func (s *DocumentService) RecoverOnStartup(ctx context.Context) (int64, error) {
 // same file contents (another knowledge base), copying its chunks, generated
 // questions included, and their vectors. No parsing, embedding or question
 // generation runs. It reports false, leaving nothing behind, when there is no
-// usable copy (none ready, or its vectors are not in the current embedding
-// collection); the caller then processes the file normally.
+// usable copy (none ready, split by an older version, or its vectors are not
+// in the current embedding collection); the caller then processes the file
+// normally.
 func (s *DocumentService) copyFromReadyCopy(ctx context.Context, doc *models.Document) ([]*models.Chunk, bool) {
 	if doc.ContentHash == "" || s.qdrant == nil || s.embedding == nil {
 		return nil, false
@@ -444,6 +451,10 @@ func (s *DocumentService) copyFromReadyCopy(ctx context.Context, doc *models.Doc
 	srcChunks, err := s.chunkRepo.ListByDocumentID(ctx, src.ID)
 	if err != nil || len(srcChunks) == 0 {
 		trace.Logf(ctx, "Ready copy %s has no usable chunks (err=%v); processing %s normally", src.ID, err, doc.ID)
+		return nil, false
+	}
+	if !fromCurrentSplitter(srcChunks) {
+		trace.Logf(ctx, "Ready copy %s was split by an older version; processing %s normally", src.ID, doc.ID)
 		return nil, false
 	}
 	ids := make([]string, len(srcChunks))
@@ -515,6 +526,21 @@ func (s *DocumentService) purgeCopy(ctx context.Context, doc *models.Document) {
 	if err := s.chunkRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
 		trace.Logf(ctx, "Failed to remove copied chunks of %s: %v", doc.ID, err)
 	}
+}
+
+// splitterVersion is SPLITTER_VERSION in docreader/splitter.py.
+const splitterVersion = 2
+
+// fromCurrentSplitter reports whether a document's chunks were cut the way
+// DocReader cuts them now.
+func fromCurrentSplitter(chunks []*models.Chunk) bool {
+	if len(chunks) == 0 {
+		return false
+	}
+	var m struct {
+		Splitter int `json:"splitter"`
+	}
+	return json.Unmarshal([]byte(chunks[0].Metadata), &m) == nil && m.Splitter == splitterVersion
 }
 
 // cloneChunks copies src into doc with new IDs, keeping order, text, metadata
@@ -961,6 +987,22 @@ func (s *DocumentService) Get(ctx context.Context, userID, id string) (*models.D
 	return s.ownedDoc(ctx, userID, id)
 }
 
+// OpenFile opens a document's uploaded file. The caller closes it.
+func (s *DocumentService) OpenFile(ctx context.Context, userID, id string) (*models.Document, io.ReadCloser, error) {
+	doc, err := s.ownedDoc(ctx, userID, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	file, err := s.files.Open(ctx, doc.FilePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, ErrFileGone
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return doc, file, nil
+}
+
 // MaxChunkPage caps the chunks one ChunkPage call returns.
 const MaxChunkPage = 200
 
@@ -1154,7 +1196,7 @@ func detectFileType(filename string) string {
 	switch ext {
 	case ".pdf":
 		return "pdf"
-	case ".docx", ".doc":
+	case ".docx":
 		return "docx"
 	case ".xlsx", ".xls":
 		return "xlsx"
@@ -1178,7 +1220,7 @@ func buildEmbeddingText(title, content, metadata string) string {
 	b.WriteString("Document: ")
 	b.WriteString(title)
 	b.WriteString("\n")
-	if section := sectionFromMetadata(metadata); section != "" {
+	if section := sectionPathFromMetadata(metadata); section != "" {
 		b.WriteString("Section: ")
 		b.WriteString(section)
 		b.WriteString("\n")
@@ -1206,6 +1248,18 @@ func sectionFromMetadata(metadata string) string {
 	return ""
 }
 
+// sectionPathFromMetadata is the section with the headings above it
+// ("Enterprise plan > Limits"), or the section alone when no path is known.
+func sectionPathFromMetadata(metadata string) string {
+	var m struct {
+		Path string `json:"section_path"`
+	}
+	if json.Unmarshal([]byte(metadata), &m) == nil && m.Path != "" {
+		return m.Path
+	}
+	return sectionFromMetadata(metadata)
+}
+
 func questionsFromMetadata(metadata string) []string {
 	var parsed map[string]interface{}
 	if err := json.Unmarshal([]byte(metadata), &parsed); err != nil {
@@ -1230,6 +1284,10 @@ func questionsFromMetadata(metadata string) []string {
 
 // questionBatchSize is how many chunks one question-generation call covers.
 const questionBatchSize = 10
+
+// questionChunkChars is how much of each chunk the model reads for its
+// questions: all of it, except for a few long code blocks and table rows.
+const questionChunkChars = 700
 
 // defaultQuestionConcurrency is how many question-generation calls run at
 // once when knowledge_base.question_concurrency is not set.
@@ -1332,7 +1390,7 @@ func (s *DocumentService) questionBatch(ctx context.Context, model llm.Client, d
 	prompt.WriteString("For each chunk below, generate 1-3 short questions a user might ask that the chunk answers.\n")
 	prompt.WriteString("Return ONLY a JSON object with this exact shape: {\"chunks\":[{\"index\":0,\"questions\":[\"...\"]}]}.\n\n")
 	for i, c := range batch {
-		fmt.Fprintf(&prompt, "[%d] %s\n\n", i, truncate(c.Content, 400))
+		fmt.Fprintf(&prompt, "[%d] %s\n\n", i, truncate(c.Content, questionChunkChars))
 	}
 
 	resp, err := chatWithRetry(ctx, model, []llm.Message{

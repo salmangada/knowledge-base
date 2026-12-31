@@ -15,7 +15,7 @@ vi.mock('../api/documents', () => api)
 vi.mock('../api/settings', () => ({ getSettings: vi.fn(), updateSettings: vi.fn() }))
 vi.mock('../api/auth', () => ({ login: vi.fn(), register: vi.fn(), getMe: vi.fn() }))
 
-import { useDocumentStore } from './documents'
+import { uploadProblem, useDocumentStore } from './documents'
 import { useToastStore } from './toast'
 import { useAuthStore } from './auth'
 
@@ -30,6 +30,20 @@ function setup(docs: any[] = [doc('awaiting_key')]) {
   api.listKnowledgeBases.mockResolvedValue({ data: [kb] })
   return store
 }
+
+describe('uploadProblem', () => {
+  it('accepts supported files and says what is wrong with others', () => {
+    expect(uploadProblem('Report.DOCX', 10)).toBeNull()
+    expect(uploadProblem('setup.exe', 10)).toBe('unsupported file type')
+    expect(uploadProblem('noextension', 10)).toBe('unsupported file type')
+    expect(uploadProblem('a.pdf', 0)).toBe('file is empty')
+    expect(uploadProblem('a.pdf', 51 * 1024 * 1024)).toBe('larger than 50 MB')
+  })
+
+  it('says how to upload an old Word file', () => {
+    expect(uploadProblem('Contract.doc', 10)).toContain('save it as .docx')
+  })
+})
 
 describe('documents store', () => {
   beforeEach(() => {

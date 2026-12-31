@@ -12,6 +12,7 @@ const (
 	EventReferences EventType = "references"
 	EventThinking   EventType = "thinking"
 	EventWebSources EventType = "web_sources"
+	EventTurn       EventType = "turn"
 )
 
 type Event struct {
@@ -22,6 +23,12 @@ type Event struct {
 type StreamData struct {
 	Content string `json:"content"`
 	Done    bool   `json:"done"`
+}
+
+// TurnData names the messages a chat turn is saved as.
+type TurnData struct {
+	QuestionID string `json:"question_id"`
+	AnswerID   string `json:"answer_id"`
 }
 
 type ReferenceData struct {
@@ -35,6 +42,8 @@ type ReferenceItem struct {
 	KnowledgeBaseID string  `json:"knowledge_base_id,omitempty"`
 	ChunkID         string  `json:"chunk_id"`
 	ChunkIndex      int     `json:"chunk_index"`
+	Page            int     `json:"page,omitempty"`    // 0 when unknown
+	Section         string  `json:"section,omitempty"` // heading the passage is under
 	MatchType       string  `json:"match_type,omitempty"`
 	Score           float64 `json:"score"`
 }

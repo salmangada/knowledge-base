@@ -1,14 +1,15 @@
-"""Excel fallback (openpyxl) keeps every cell value, including 0 and False.
-
-openpyxl is replaced with a stand-in workbook, so no Excel library is needed.
-"""
+"""Real workbooks and CSV files. The workbook tests need pandas and openpyxl,
+which the DocReader image has."""
 import importlib
 import importlib.util
+import io
 import pathlib
 import sys
-import types
+
+import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 
 def _load_excel_parser():
@@ -23,44 +24,58 @@ def _load_excel_parser():
     return importlib.import_module(f"{name}.excel_parser")
 
 
-excel = _load_excel_parser()
+parse = _load_excel_parser().ExcelParser().parse
 
 
-class FakeSheet:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def iter_rows(self, values_only=True):
-        return iter(self.rows)
-
-
-class FakeWorkbook:
-    def __init__(self, sheets):
-        self.sheets = sheets
-        self.sheetnames = list(sheets)
-
-    def __getitem__(self, name):
-        return FakeSheet(self.sheets[name])
-
-    def close(self):
-        pass
+def workbook(**sheets):
+    pytest.importorskip("pandas")
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for name, rows in sheets.items():
+        ws = wb.create_sheet(name)
+        for row in rows:
+            ws.append(row)
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
 
 
-def _parse(monkeypatch, sheets):
-    fake = types.ModuleType("openpyxl")
-    fake.load_workbook = lambda *a, **k: FakeWorkbook(sheets)
-    monkeypatch.setitem(sys.modules, "openpyxl", fake)
-    return excel.ExcelParser.__new__(excel.ExcelParser)._parse_excel(b"")
+def test_csv_file_in_a_windows_encoding():
+    out = parse("Name;City\nJosé;Málaga\n".encode("cp1252"), "People.CSV")
+    assert out == "| Name | City |\n| --- | --- |\n| José | Málaga |"
 
 
-def test_zero_and_false_cells_are_kept(monkeypatch):
-    out = _parse(monkeypatch, {"Q1": [
-        ("item", "qty", "paid"),
-        ("bolts", 0, False),
-        (0, 0.0, None),
-        (None, None, None),
-    ]})
-    lines = out.splitlines()
-    assert "| bolts | 0 | False |" in lines
-    assert "| 0 | 0.0 |  |" in lines  # an all-zero row is not dropped
-    assert sum(line.startswith("| ") for line in lines) == 4  # header, separator, 2 rows; empty row dropped
+def test_csv_file_with_a_byte_order_mark():
+    assert parse("Name,City\nAsha,Oslo\n".encode("utf-8-sig"), "a.csv").startswith("| Name |")
+
+
+def test_each_sheet_gets_its_name_and_table():
+    import datetime
+    data = workbook(
+        Invoices=[["Q3 report"], [], ["Invoice", "Due", "Amount", "Paid"],
+                  ["INV-1", datetime.date(2026, 1, 2), 0, None], ["INV-2", None, 1.5, True]],
+        Empty=[],
+        Codes=[["Code", "Meaning"], ["NA", "Not applicable"], ["null", "Nothing"]],
+    )
+    assert parse(data, "book.xlsx") == """## Invoices
+
+Q3 report
+
+| Invoice | Due | Amount | Paid |
+| --- | --- | --- | --- |
+| INV-1 | 2026-01-02 | 0 |  |
+| INV-2 |  | 1.5 | True |
+
+## Codes
+
+| Code | Meaning |
+| --- | --- |
+| NA | Not applicable |
+| null | Nothing |"""
+
+
+def test_a_file_that_is_not_a_workbook_fails():
+    pytest.importorskip("pandas")
+    with pytest.raises(Exception):
+        parse(b"not a workbook", "book.xlsx")

@@ -116,6 +116,16 @@ func (s *savedChunks) save(batch []*models.Chunk) error {
 	return nil
 }
 
+func TestQuestions_TheModelSeesAllOfAJoinedChunk(t *testing.T) {
+	m := &questionLLM{failOn: "the last section"}
+	svc, ctx, _ := questionFixture(t, m, 1)
+	chunks := someChunks(1)
+	chunks[0].Content = strings.Repeat("word ", 125) + "the last section"
+	if err := svc.enrichChunksWithQuestions(ctx, mkDoc("d1", "A", "kbA", models.DocStatusProcessing), chunks, (&savedChunks{ids: map[string]bool{}}).save); err == nil {
+		t.Error("the end of a 640-character chunk is not in the prompt")
+	}
+}
+
 func TestQuestions_BatchesRunInParallelUpToTheLimit(t *testing.T) {
 	m := &questionLLM{delay: 30 * time.Millisecond}
 	svc, ctx, notes := questionFixture(t, m, 4)

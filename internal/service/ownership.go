@@ -11,6 +11,9 @@ import (
 // ErrSessionNotFound means the chat session is missing or owned by someone else.
 var ErrSessionNotFound = errors.New("session not found")
 
+// ErrNotLastQuestion refuses to replace a question that others followed.
+var ErrNotLastQuestion = errors.New("This chat has newer messages. Reload the page and try again.")
+
 // kbOwnedBy reports whether the knowledge base exists and belongs to userID.
 // Only repository failures other than not-found are returned as errors.
 func kbOwnedBy(ctx context.Context, kbs repository.KnowledgeBaseRepository, userID, kbID string) (bool, error) {

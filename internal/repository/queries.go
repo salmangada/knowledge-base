@@ -362,7 +362,7 @@ const (
 			FROM websearch_to_tsquery('english', $1) AS w
 		)
 		SELECT c.id, c.document_id, c.knowledge_base_id, c.content, c.chunk_index, c.token_count, c.metadata, c.created_at,
-			ts_rank(c.search_vector, q.tsq) AS rank
+			ts_rank('{0.1, 0.1, 0.1, 0.1}', c.search_vector, q.tsq) AS rank
 		FROM q, chunks c` + searchableDocJoin + `
 		WHERE c.search_vector @@ q.tsq
 			AND c.knowledge_base_id = ANY($2)
@@ -394,17 +394,76 @@ const (
 
 // Message queries
 const (
-	// MessageInsert saves nothing when the session was deleted meanwhile.
+	// MessageInsert saves nothing when the session, or the question the message
+	// replies to, was deleted meanwhile.
 	MessageInsert = `
-		INSERT INTO messages (id, session_id, role, content, "references", status, created_at)
-		SELECT $1, $2::text, $3, $4, $5::jsonb, $6, $7::timestamptz
-		WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $2::text AND deleted_at IS NULL)`
+		INSERT INTO messages (id, session_id, role, content, "references", status, created_at, reply_to)
+		SELECT $1, $2::text, $3, $4, $5::jsonb, $6, $7::timestamptz, NULLIF($8::text, '')
+		WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $2::text AND deleted_at IS NULL)
+		  AND ($8::text = '' OR EXISTS (SELECT 1 FROM messages WHERE id = $8::text))`
 
 	MessageSelectBySession = `
-		SELECT * FROM messages WHERE session_id = $1 ORDER BY created_at DESC LIMIT $2`
+		SELECT m.id, m.session_id, m.role, m.content, m."references", m.status, m.created_at,
+		       COALESCE(m.reply_to, '') AS reply_to, COALESCE(f.rating, '') AS rating
+		FROM messages m LEFT JOIN message_feedback f ON f.message_id = m.id
+		WHERE m.session_id = $1 ORDER BY m.created_at DESC LIMIT $2`
+
+	// MessageDeleteLastQuestion deletes question $1 of session $2, and with it
+	// its answer, unless a later question exists.
+	MessageDeleteLastQuestion = `
+		DELETE FROM messages q
+		WHERE q.id = $1 AND q.session_id = $2 AND q.role = 'user'
+		  AND NOT EXISTS (SELECT 1 FROM messages n
+		                  WHERE n.session_id = q.session_id AND n.role = 'user' AND n.created_at > q.created_at)`
 
 	MessageDeleteBySessionID = `
+		WITH feedback AS (DELETE FROM message_feedback WHERE session_id = $1)
 		DELETE FROM messages WHERE session_id = $1`
+)
+
+// Feedback and golden question queries
+const (
+	// FeedbackUpsert rates answer $2 for its owner $1; no row when it is not
+	// an answer in one of the user's chats.
+	FeedbackUpsert = `
+		INSERT INTO message_feedback (message_id, user_id, session_id, rating, reason, question, answer, knowledge_base_ids)
+		SELECT a.id, s.user_id, s.id, $3, $4, COALESCE(q.content, ''), a.content,
+		       ARRAY(SELECT DISTINCT d.knowledge_base_id
+		             FROM jsonb_array_elements(CASE jsonb_typeof(a."references") WHEN 'array' THEN a."references" ELSE '[]' END) r
+		             JOIN documents d ON d.id = r->>'document_id'
+		             WHERE d.user_id = s.user_id)
+		FROM messages a
+		JOIN sessions s ON s.id = a.session_id AND s.user_id = $1 AND s.deleted_at IS NULL
+		LEFT JOIN messages q ON q.id = a.reply_to
+		WHERE a.id = $2 AND a.role = 'assistant'
+		ON CONFLICT (message_id) DO UPDATE SET rating = EXCLUDED.rating, reason = EXCLUDED.reason, updated_at = NOW()`
+
+	FeedbackDelete = `
+		DELETE FROM message_feedback WHERE user_id = $1 AND message_id = $2`
+
+	FeedbackSelectToReview = `
+		SELECT message_id, rating, reason, question, answer, knowledge_base_ids, updated_at
+		FROM message_feedback
+		WHERE user_id = $1 AND rating = 'down' AND reviewed_at IS NULL
+		ORDER BY updated_at DESC LIMIT 100`
+
+	// GoldenInsertFromFeedback adds a question on the knowledge bases the rated
+	// answer used and marks the feedback reviewed.
+	GoldenInsertFromFeedback = `
+		WITH reviewed AS (
+			UPDATE message_feedback SET reviewed_at = NOW()
+			WHERE user_id = $2 AND message_id = $5
+			RETURNING knowledge_base_ids)
+		INSERT INTO golden_questions (id, user_id, query, evidence, knowledge_base_ids)
+		SELECT $1, $2, $3, $4, knowledge_base_ids FROM reviewed
+		RETURNING knowledge_base_ids, created_at`
+
+	GoldenSelectByUser = `
+		SELECT id, user_id, query, knowledge_base_ids, evidence, created_at
+		FROM golden_questions WHERE user_id = $1 ORDER BY created_at DESC`
+
+	GoldenDelete = `
+		DELETE FROM golden_questions WHERE user_id = $1 AND id = $2`
 )
 
 // ResumeProfile queries

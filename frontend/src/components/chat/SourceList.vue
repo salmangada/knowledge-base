@@ -8,6 +8,8 @@ const props = defineProps<{
   defaultOpen?: boolean
 }>()
 
+const emit = defineEmits<{ open: [source: ChatSource] }>()
+
 const open = ref(!!props.defaultOpen)
 const highlighted = ref<number | null>(null)
 const root = ref<HTMLElement | null>(null)
@@ -58,17 +60,20 @@ defineExpose({ focus })
     <Transition name="slide-fade">
       <div v-if="open" class="mt-2 grid gap-2 sm:grid-cols-2">
         <component
-          :is="s.url ? 'a' : 'div'"
+          :is="s.url ? 'a' : s.documentId ? 'button' : 'div'"
           v-for="(s, i) in sources"
           :key="s.n"
           :data-source="s.n"
           :href="s.url"
           :target="s.url ? '_blank' : undefined"
           :rel="s.url ? 'noopener noreferrer' : undefined"
+          :type="s.documentId ? 'button' : undefined"
+          :title="s.documentId ? 'Open in the document' : undefined"
+          @click="s.documentId && emit('open', s)"
           :style="{ animationDelay: `${i * 45}ms` }"
           :class="[
-            'animate-source-in group block rounded-xl border bg-white p-3 transition-all',
-            s.url ? 'hover:border-primary-300 hover:shadow-card-hover cursor-pointer' : '',
+            'animate-source-in group block rounded-xl border bg-white p-3 text-left transition-all',
+            s.url || s.documentId ? 'hover:border-primary-300 hover:shadow-card-hover cursor-pointer' : '',
             highlighted === s.n ? 'border-primary-400 flash-highlight' : 'border-border',
           ]"
         >

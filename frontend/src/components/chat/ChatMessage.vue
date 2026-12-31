@@ -1,25 +1,34 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import MarkdownContent from './MarkdownContent.vue'
 import ThinkingSteps from './ThinkingSteps.vue'
 import SourceList from './SourceList.vue'
 import CitationPopover from './CitationPopover.vue'
+import AnswerActions from './AnswerActions.vue'
+import BaseButton from '../ui/BaseButton.vue'
 import { splitFollowups } from './markdown'
-import type { UIMessage } from './types'
+import type { ChatSource, Rating, UIMessage } from './types'
 
 const props = defineProps<{
   message: UIMessage
   streaming?: boolean
   /** Only the latest answer offers follow-up suggestions. */
   isLast?: boolean
+  /** The last question can be edited, and its answer tried again. */
+  canAskAgain?: boolean
 }>()
 
-const emit = defineEmits<{ followup: [text: string] }>()
+const emit = defineEmits<{
+  followup: [text: string]
+  openSource: [source: ChatSource]
+  /** Ask the last question again: as edited, or unchanged without text. */
+  askAgain: [text?: string]
+  rate: [rating: Rating | undefined, reason?: string]
+}>()
 
 const isUser = computed(() => props.message.role === 'user')
 const split = computed(() => splitFollowups(props.message.content))
 const sources = computed(() => props.message.sources ?? [])
-const copied = ref(false)
 const sourceList = ref<InstanceType<typeof SourceList> | null>(null)
 
 const showSkeleton = computed(
@@ -39,23 +48,77 @@ function onCite(n: number) {
     window.open(source.url, '_blank', 'noopener,noreferrer')
     return
   }
+  if (source?.documentId) {
+    popover.value?.hide()
+    emit('openSource', source)
+    return
+  }
   sourceList.value?.focus(n)
 }
 
-async function copyAnswer() {
-  try {
-    await navigator.clipboard.writeText(split.value.body)
-    copied.value = true
-    setTimeout(() => (copied.value = false), 1500)
-  } catch {
-    // clipboard unavailable
+// Editing the question
+const editing = ref(false)
+const edited = ref('')
+const editor = ref<HTMLTextAreaElement | null>(null)
+
+async function edit() {
+  edited.value = props.message.content
+  editing.value = true
+  await nextTick()
+  editor.value?.focus()
+}
+
+function submitEdit() {
+  const text = edited.value.trim()
+  if (!text || !props.canAskAgain) return
+  editing.value = false
+  emit('askAgain', text)
+}
+
+function onEditorKey(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    e.stopPropagation()
+    editing.value = false
+  } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault()
+    submitEdit()
   }
 }
 </script>
 
 <template>
   <!-- User message -->
-  <div v-if="isUser" class="flex justify-end animate-msg-in">
+  <div v-if="isUser && editing" class="flex justify-end">
+    <div class="w-full sm:max-w-[75%] rounded-2xl border border-primary-300 bg-white p-3 shadow-card">
+      <textarea
+        ref="editor"
+        v-model="edited"
+        rows="3"
+        aria-label="Edit your question"
+        class="block w-full resize-y bg-transparent text-[0.9375rem] leading-relaxed text-gray-900 outline-none"
+        @keydown="onEditorKey"
+      />
+      <div class="mt-2 flex items-center justify-end gap-2">
+        <span class="mr-auto text-[11px] text-gray-400">Replaces this question and its answer</span>
+        <BaseButton variant="ghost" size="sm" @click="editing = false">Cancel</BaseButton>
+        <BaseButton size="sm" :disabled="!edited.trim() || !canAskAgain" @click="submitEdit">Ask</BaseButton>
+      </div>
+    </div>
+  </div>
+
+  <div v-else-if="isUser" class="flex items-end justify-end gap-1 animate-msg-in">
+    <button
+      v-if="canAskAgain"
+      type="button"
+      @click="edit"
+      class="mb-1 shrink-0 rounded-lg p-1.5 text-gray-400 hover:bg-surface-tertiary hover:text-gray-700"
+      title="Edit question"
+      aria-label="Edit question"
+    >
+      <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16.9 4.1a2.1 2.1 0 013 3L8 19l-4 1 1-4L16.9 4.1z" />
+      </svg>
+    </button>
     <div
       class="max-w-[85%] sm:max-w-[75%] rounded-2xl rounded-br-md bg-primary-600 text-white px-4 py-2.5 text-[0.9375rem] leading-relaxed whitespace-pre-wrap shadow-card"
     >
@@ -85,6 +148,7 @@ async function copyAnswer() {
         v-if="sources.length && !message.content && streaming"
         :sources="sources"
         class="!mt-0 mb-3"
+        @open="emit('openSource', $event)"
       />
 
       <div v-if="showSkeleton" class="space-y-2.5 py-1.5">
@@ -114,7 +178,7 @@ async function copyAnswer() {
 
       <p v-if="message.stopped && !streaming" class="mt-2 text-xs text-gray-400">Stopped before it finished.</p>
 
-      <SourceList v-if="sources.length && (message.content || !streaming)" ref="sourceList" :sources="sources" />
+      <SourceList v-if="sources.length && (message.content || !streaming)" ref="sourceList" :sources="sources" @open="emit('openSource', $event)" />
 
       <!-- Follow-up suggestions -->
       <TransitionGroup
@@ -139,24 +203,15 @@ async function copyAnswer() {
         </button>
       </TransitionGroup>
 
-      <!-- Actions -->
-      <div v-if="!streaming && split.body" class="mt-2 flex items-center gap-1 text-gray-400">
-        <button
-          type="button"
-          @click="copyAnswer"
-          class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs hover:bg-surface-tertiary hover:text-gray-700"
-          :title="copied ? 'Copied' : 'Copy answer'"
-        >
-          <svg v-if="!copied" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <rect x="9" y="9" width="11" height="11" rx="2" stroke-width="2" />
-            <path stroke-width="2" d="M5 15V5a2 2 0 012-2h10" />
-          </svg>
-          <svg v-else class="w-3.5 h-3.5 text-primary-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7" />
-          </svg>
-          {{ copied ? 'Copied' : 'Copy' }}
-        </button>
-      </div>
+      <AnswerActions
+        v-if="!streaming && (split.body || canAskAgain)"
+        :text="split.body"
+        :rating="message.rating"
+        :can-rate="!!message.savedId"
+        :can-retry="canAskAgain"
+        @retry="emit('askAgain')"
+        @rate="(rating, reason) => emit('rate', rating, reason)"
+      />
     </div>
 
     <CitationPopover ref="popover" :sources="sources" />

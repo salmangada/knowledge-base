@@ -24,6 +24,8 @@ type Tolerance struct {
 	HitAt5  int     `json:"hit_at_5"`
 	// ContextHits is for questions whose evidence reaches the answer model.
 	ContextHits int `json:"context_hits"`
+	// TwoPart is for two-part questions with evidence for both parts.
+	TwoPart int `json:"two_part"`
 }
 
 // DefaultTolerance absorbs tiny run-to-run noise. On 100 questions, one
@@ -225,6 +227,9 @@ func (v *Verdict) compareContext(b Baseline, report service.EvalReport) {
 		gated.Pass = cur.Hits >= old.Hits-b.Tolerance.ContextHits
 		v.Pass = v.Pass && gated.Pass
 	}
+	if cur.TwoPart > 0 {
+		v.compareTwoPart(old, *cur, b.Tolerance.TwoPart)
+	}
 	hits("Hit@20", old.HitAt20, cur.HitAt20)
 	hits("Hit@50", old.HitAt50, cur.HitAt50)
 	row("Context size (chars)", fmt.Sprint(old.AvgChars), fmt.Sprint(cur.AvgChars), fmt.Sprintf("%+d", cur.AvgChars-old.AvgChars))
@@ -242,6 +247,28 @@ func (v *Verdict) compareContext(b Baseline, report service.EvalReport) {
 			v.ContextLost = append(v.ContextLost, r.Query)
 		}
 	}
+}
+
+// compareTwoPart adds the questions that need evidence for two things. They
+// are gated once the baseline has them.
+func (v *Verdict) compareTwoPart(old, cur service.ContextMetrics, allowed int) {
+	row := func(name string, before, after int) MetricRow {
+		r := MetricRow{Name: name, Baseline: "—", Current: fmt.Sprintf("%d/%d", after, cur.TwoPart), Pass: true}
+		if old.TwoPart > 0 {
+			r.Baseline, r.Change = fmt.Sprintf("%d/%d", before, old.TwoPart), fmt.Sprintf("%+d", after-before)
+		}
+		return r
+	}
+	gated := row("Two-part questions", old.TwoPartHits, cur.TwoPartHits)
+	if old.TwoPart > 0 {
+		gated.Gated = true
+		gated.Pass = cur.TwoPartHits >= old.TwoPartHits-allowed
+		v.Pass = v.Pass && gated.Pass
+		if !gated.Pass {
+			v.ContextLost = append(v.ContextLost, cur.TwoPartMissed...)
+		}
+	}
+	v.Rows = append(v.Rows, gated, row("Two-part, one search", old.TwoPartOneSearch, cur.TwoPartOneSearch))
 }
 
 // worse reports whether a question ranked worse after than before (0 means

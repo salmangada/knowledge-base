@@ -150,6 +150,7 @@ func TestOwnership_OtherUser404(t *testing.T) {
 	r.POST("/documents/:id/start-over", dh.StartOver)
 	r.POST("/documents/:id/resummarize", dh.Resummarize)
 	r.GET("/documents/:id/overview", dh.Overview)
+	r.GET("/documents/:id/file", dh.File)
 
 	var mp bytes.Buffer
 	mw := multipart.NewWriter(&mp)
@@ -173,6 +174,7 @@ func TestOwnership_OtherUser404(t *testing.T) {
 		{"start over", "POST", "/documents/dA/start-over", nil, ""},
 		{"resummarize", "POST", "/documents/dA/resummarize", nil, ""},
 		{"overview", "GET", "/documents/dA/overview", nil, ""},
+		{"file", "GET", "/documents/dA/file", nil, ""},
 		{"get kb", "GET", "/knowledge-bases/kbA", nil, ""},
 		{"update kb", "PUT", "/knowledge-bases/kbA", []byte(`{"name":"x"}`), "application/json"},
 		{"delete kb", "DELETE", "/knowledge-bases/kbA", nil, ""},

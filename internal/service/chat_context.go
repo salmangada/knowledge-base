@@ -100,6 +100,7 @@ func (s *ChatService) addHistoryReferences(ctx context.Context, pCtx *chatPipeli
 			ChunkID:         c.ID,
 			ChunkIndex:      c.ChunkIndex,
 			MatchType:       "history",
+			Metadata:        c.Metadata,
 		})
 		added++
 		if added == maxHistoryRefs {
@@ -180,9 +181,9 @@ func (s *ChatService) expandSmallDocuments(ctx context.Context, pCtx *chatPipeli
 			if text, ok := s.wholeDocumentText(ctx, doc, budget); ok {
 				budget -= len(text)
 				w := *r
-				w.Content = text
+				w.Content, w.Hit = text, ""
 				w.Score = best[doc]
-				w.MatchType = "document"
+				w.MatchType = matchDocument
 				whole[doc] = &w
 				out = append(out, &w)
 				trace.Logf(ctx, "Using whole document %s (%d chars) as context", doc, len(text))

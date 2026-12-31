@@ -13,7 +13,8 @@ from parsers.docx_parser import DocxParser
 from parsers.excel_parser import ExcelParser
 from parsers.image_parser import ImageParser
 from parsers.text_parser import TextParser
-from splitter import TextSplitter
+from cleanup import drop_embedded_images
+from splitter import TableHeaders, TextSplitter
 from provenance import ProvenanceIndex
 import parse_stats
 
@@ -34,6 +35,8 @@ PARSERS = {
 }
 
 BATCH_SIZE = 100
+# A longer table header is not repeated in every part of the table.
+MAX_REPEATED_HEADER = 1000
 
 
 class ParseFailure(Exception):
@@ -63,9 +66,9 @@ def parse_to_chunks(content: bytes, file_name: str, file_type: str,
                            f"Unsupported file type: {file_type}")
 
     started = time.monotonic()
-    raw_text = parser.parse(content, file_name)
+    raw_text = drop_embedded_images(parser.parse(content, file_name) or "")
     parse_stats.record(extract_ms=_ms_since(started))
-    if not raw_text or not raw_text.strip():
+    if not raw_text.strip():
         raise ParseFailure(grpc.StatusCode.FAILED_PRECONDITION,
                            "No text content extracted from document")
 
@@ -77,16 +80,22 @@ def parse_to_chunks(content: bytes, file_name: str, file_type: str,
     # which is what the chunks were cut from.
     text, pieces = splitter.split_with_offsets(raw_text)
     provenance = ProvenanceIndex(text)
+    headers = TableHeaders(text)
 
     chunks = []
     for i, (content, start, end) in enumerate(pieces):
+        # A later part of a long table repeats its header; start and end
+        # still describe the part itself.
+        header = headers.above(start)
+        if len(header) > MAX_REPEATED_HEADER or len(header) + len(content) > splitter.max_chars:
+            header = ""
         chunks.append(
             docreader_pb2.DocChunk(
-                content=content,
+                content=header + content,
                 seq=i,
                 start=start,
                 end=end,
-                metadata=provenance.metadata_for(start, end),
+                metadata=provenance.metadata_for(start, end, header_chars=len(header)),
             )
         )
 

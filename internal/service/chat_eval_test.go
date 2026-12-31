@@ -100,6 +100,25 @@ func TestRunPlannerEval_Scores(t *testing.T) {
 	}
 }
 
+func TestRunPlannerEval_ScoresThePartsOfAQuestion(t *testing.T) {
+	const q = "what are the limits and what is the price?"
+	data := evaldata.PlannerDataset{
+		Catalog: []evaldata.PlannerDoc{{Title: "A.pdf"}, {Title: "B.md"}},
+		Cases: []evaldata.PlannerCase{
+			{Name: "split", Question: q, WantOp: []string{"lookup"}, WantParts: true},
+			{Name: "split-needlessly", Question: q, WantOp: []string{"lookup"}},
+		},
+	}
+	model := &scriptedLLM{}
+	reply := `{"operation":"lookup","query":"q","searches":["limits","price"]}`
+	model.replies = []string{reply, reply}
+	ctx := llm.WithClients(context.Background(), map[llm.Provider]llm.Client{llm.ProviderOpenAI: model})
+	r := RunPlannerEval(ctx, &config.Config{}, data)
+	if !r.Results[0].PartsOK || r.Results[1].PartsOK || r.PartsAccuracy != 0.5 || len(r.Results[0].GotSearches) != 2 {
+		t.Fatalf("report = %+v", r)
+	}
+}
+
 func TestRunAnswerEval_Scores(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Prompts.ContextTemplate = "{{.Context}}\nQuestion: {{.Question}}"

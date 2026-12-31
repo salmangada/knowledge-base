@@ -1,6 +1,7 @@
 import io
 import logging
 
+from cleanup import name_table_columns
 from .base import BaseParser
 from .markitdown_parser import MarkItDownParser
 
@@ -18,7 +19,7 @@ class DocxParser(BaseParser):
         try:
             result = self._markitdown.parse(file_content, file_name)
             if result and result.strip():
-                return result
+                return name_table_columns(result)
         except Exception as e:
             logger.warning(f"MarkItDown failed for {file_name}, falling back to python-docx: {e}")
 

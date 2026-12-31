@@ -192,6 +192,29 @@ func TestCompare_ContextHitIsGated(t *testing.T) {
 	}
 }
 
+func TestCompare_TwoPartQuestionsAreGated(t *testing.T) {
+	ranks := map[string]int{"a": 1, "b": 2}
+	run := func(both int) service.EvalReport {
+		r := withContext(report(baseMetrics(), ranks), 90, "b")
+		r.Context.TwoPart, r.Context.TwoPartHits, r.Context.TwoPartOneSearch = 12, both, 7
+		r.Context.TwoPartMissed = []string{"limits and price?"}
+		return r
+	}
+	b := NewBaseline(run(12), "golden.json", model, DefaultTolerance(), time.Now())
+	if v := Compare(b, run(12), model); !v.Pass || !strings.Contains(v.Markdown(), "| Two-part, one search | 7/12 | 7/12 | +0 | info |") {
+		t.Fatalf("same score:\n%s", v.Markdown())
+	}
+	v := Compare(b, run(11), model)
+	if md := v.Markdown(); v.Pass || !strings.Contains(md, "| Two-part questions | 12/12 | 11/12 | -1 | ❌ below tolerance |") || !strings.Contains(md, "- limits and price?") {
+		t.Fatalf("losing half an answer must fail:\n%s", md)
+	}
+	// A baseline made before these questions existed has nothing to compare.
+	old := contextBaseline()
+	if v := Compare(old, run(3), model); !v.Pass || !strings.Contains(v.Markdown(), "| Two-part questions | — | 3/12 |") {
+		t.Fatalf("older baseline:\n%s", v.Markdown())
+	}
+}
+
 func TestCompare_BaselineWithoutContextScoresIsNotGatedOnThem(t *testing.T) {
 	v := Compare(baseline(t), withContext(report(baseMetrics(), map[string]int{"a": 1}), 10), model)
 	if !v.Pass {

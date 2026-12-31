@@ -40,6 +40,8 @@ type SearchResult struct {
 	ChunkIndex      int     `json:"chunk_index"`
 	MatchType       string  `json:"match_type"`
 	Metadata        string  `json:"metadata,omitempty"`
+	// Hit is the matching chunk's text when Content also has its neighbours.
+	Hit string `json:"-"`
 }
 
 type QdrantStore struct {

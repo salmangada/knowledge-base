@@ -48,7 +48,7 @@ A self-hosted RAG app built with Go and Vue. Bring your own model, or run everyt
   <tr>
     <td width="50%" valign="top">
       <b>Cited chat</b><br>
-      Answers stream in with numbered sources, tables and one-click follow-ups.
+      Answers stream in with tables, one-click follow-ups and numbered sources that open the document at the cited passage.
       <br><br>
       <img src=".github/assets/screenshots/chat.png" alt="Cited chat">
     </td>
@@ -68,7 +68,7 @@ A self-hosted RAG app built with Go and Vue. Bring your own model, or run everyt
     </td>
     <td width="50%" valign="top">
       <a id="evaluation"></a><b>Evaluation</b><br>
-      Upload a golden set and track Hit@k, MRR, nDCG and MAP for every run, question by question.
+      Upload a golden set, or build one from chat answers you rated down, and track Hit@k, MRR, nDCG and MAP for every run, question by question.
       <br><br>
       <img src=".github/assets/screenshots/eval.png" alt="Retrieval evaluation metrics">
     </td>

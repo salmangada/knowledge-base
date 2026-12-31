@@ -1,0 +1,161 @@
+Asset ID;Type;Maker;Lab;Keeper;Next service;Purchase price (EUR)
+LUM-4100;Balance;Quill;Århus;Noor Haddad;2027-09-28;39394,24
+LUM-4107;Spectrometer;Quill;Århus;Léa Fournier;2027-02-15;20783,18
+LUM-4114;Microscope;Quill;München;Mei Lin;2027-08-21;41241,83
+LUM-4121;Spectrometer;Quill;München;Jürgen Vogt;2027-01-02;13365,30
+LUM-4128;Pipetting robot;Halden;Århus;Björn Dahl;2027-08-19;13700,66
+LUM-4135;Freezer;Nordlys;Kraków;Noor Haddad;2027-01-22;6469,58
+LUM-4142;Autoclave;Veritone;Málaga;Asha Raman;2027-06-25;15951,65
+LUM-4149;Autoclave;Halden;Málaga;Jürgen Vogt;2027-07-04;19964,49
+LUM-4156;Microscope;Halden;München;Tomas Berg;2027-04-02;31701,48
+LUM-4163;Incubator;Veritone;Málaga;Tomas Berg;2027-11-09;22978,11
+LUM-4170;Autoclave;Ostrava Labs;München;Mei Lin;2027-02-05;17047,90
+LUM-4177;Microscope;Halden;München;Noor Haddad;2027-08-06;45600,71
+LUM-4184;Freezer;Veritone;Orléans;Léa Fournier;2027-07-21;26049,14
+LUM-4191;Incubator;Veritone;Orléans;Inés Peña;2027-05-28;39745,38
+LUM-4198;Centrifuge;Brisk;Göteborg;Mei Lin;2027-10-21;38711,12
+LUM-4205;Centrifuge;Brisk;Orléans;Noor Haddad;2027-05-01;40898,42
+LUM-4212;Autoclave;Veritone;Málaga;Jürgen Vogt;2027-02-07;39090,81
+LUM-4219;Freezer;Halden;Besançon;Björn Dahl;2027-10-15;9237,75
+LUM-4226;Balance;Quill;Göteborg;Mei Lin;2027-03-21;11001,39
+LUM-4233;Freezer;Quill;Orléans;Tomas Berg;2027-03-24;42120,70
+LUM-4240;Freezer;Nordlys;Zürich;Noor Haddad;2027-10-03;28520,06
+LUM-4247;Microscope;Halden;München;Asha Raman;2027-04-24;47075,50
+LUM-4254;Autoclave;Veritone;Århus;Asha Raman;2027-09-06;5407,16
+LUM-4261;Freezer;Veritone;Málaga;Asha Raman;2027-04-07;1986,08
+LUM-4268;Autoclave;Veritone;Århus;Tomas Berg;2027-01-02;12450,36
+LUM-4275;Fume hood;Quill;Göteborg;Jürgen Vogt;2027-06-05;30413,42
+LUM-4282;Shaker;Quill;Göteborg;Inés Peña;2027-01-16;24327,89
+LUM-4289;Autoclave;Halden;München;Jürgen Vogt;2027-08-03;21285,40
+LUM-4296;Spectrometer;Halden;Málaga;Noor Haddad;2027-09-12;3814,94
+LUM-4303;Spectrometer;Ostrava Labs;Besançon;Jürgen Vogt;2027-11-16;5990,53
+LUM-4310;Centrifuge;Veritone;München;Mei Lin;2027-07-19;1715,77
+LUM-4317;Microscope;Halden;Málaga;Jürgen Vogt;2027-05-14;22536,49
+LUM-4324;Pipetting robot;Veritone;Århus;Noor Haddad;2027-09-03;34893,96
+LUM-4331;Shaker;Halden;Kraków;Jürgen Vogt;2027-08-01;15987,89
+LUM-4338;Microscope;Veritone;Århus;Asha Raman;2027-01-12;20628,18
+LUM-4345;Pipetting robot;Brisk;Göteborg;Björn Dahl;2027-11-15;33557,30
+LUM-4352;Fume hood;Veritone;Kraków;Tomas Berg;2027-11-14;14026,27
+LUM-4359;Incubator;Brisk;Besançon;Tomas Berg;2027-03-05;33436,44
+LUM-4366;Centrifuge;Nordlys;Málaga;Asha Raman;2027-03-04;30433,60
+LUM-4373;Autoclave;Brisk;Zürich;Mei Lin;2027-11-17;33266,86
+LUM-4380;Fume hood;Nordlys;Århus;Björn Dahl;2027-02-27;2963,35
+LUM-4387;Pipetting robot;Halden;Kraków;Björn Dahl;2027-05-21;37864,02
+LUM-4394;Spectrometer;Veritone;Århus;Tomas Berg;2027-01-25;18359,30
+LUM-4401;Spectrometer;Halden;Málaga;Noor Haddad;2027-02-21;35987,83
+LUM-4408;Fume hood;Halden;Orléans;Tomas Berg;2027-08-09;12610,91
+LUM-4415;Centrifuge;Veritone;München;Léa Fournier;2027-04-09;23558,69
+LUM-4422;Shaker;Quill;Göteborg;Mei Lin;2027-12-08;6615,52
+LUM-4429;Incubator;Brisk;Århus;Noor Haddad;2027-04-21;1340,48
+LUM-4436;Shaker;Quill;Besançon;Noor Haddad;2027-06-21;14327,12
+LUM-4443;Microscope;Brisk;Orléans;Mei Lin;2027-02-10;36089,41
+LUM-4450;Autoclave;Nordlys;München;Björn Dahl;2027-09-03;3333,56
+LUM-4457;Fume hood;Quill;Zürich;Asha Raman;2027-08-01;15206,08
+LUM-4464;Incubator;Halden;Göteborg;Björn Dahl;2027-11-26;10107,60
+LUM-4471;Spectrometer;Quill;Århus;Noor Haddad;2027-10-23;6537,97
+LUM-4478;Freezer;Veritone;Kraków;Léa Fournier;2027-09-17;37598,32
+LUM-4485;Autoclave;Nordlys;Zürich;Tomas Berg;2027-05-28;10150,69
+LUM-4492;Shaker;Ostrava Labs;Århus;Tomas Berg;2027-07-18;8389,64
+LUM-4499;Centrifuge;Quill;Zürich;Inés Peña;2027-09-02;34717,51
+LUM-4506;Shaker;Quill;Málaga;Noor Haddad;2027-02-23;11829,08
+LUM-4513;Shaker;Veritone;Zürich;Mei Lin;2027-05-08;31909,63
+LUM-4520;Spectrometer;Ostrava Labs;Zürich;Noor Haddad;2027-09-11;8018,24
+LUM-4527;Incubator;Quill;München;Asha Raman;2027-03-23;2393,04
+LUM-4534;Freezer;Brisk;Orléans;Inés Peña;2027-11-10;22007,92
+LUM-4541;Fume hood;Brisk;Århus;Jürgen Vogt;2027-08-24;39057,15
+LUM-4548;Shaker;Quill;Kraków;Tomas Berg;2027-12-17;29524,02
+LUM-4555;Incubator;Nordlys;Zürich;Léa Fournier;2027-09-07;42273,68
+LUM-4562;Freezer;Quill;Orléans;Léa Fournier;2027-04-24;42049,44
+LUM-4569;Spectrometer;Ostrava Labs;Besançon;Tomas Berg;2027-04-25;13649,12
+LUM-4576;Spectrometer;Brisk;Göteborg;Jürgen Vogt;2027-05-13;7258,55
+LUM-4583;Incubator;Quill;Göteborg;Tomas Berg;2027-07-21;45806,02
+LUM-4590;Microscope;Brisk;Besançon;Björn Dahl;2027-02-23;34040,81
+LUM-4597;Fume hood;Quill;Orléans;Jürgen Vogt;2027-08-04;2492,04
+LUM-4604;Shaker;Quill;Århus;Léa Fournier;2027-04-06;8433,26
+LUM-4611;Spectrometer;Brisk;Kraków;Jürgen Vogt;2027-10-02;9711,87
+LUM-4618;Balance;Halden;Málaga;Björn Dahl;2027-07-15;28847,65
+LUM-4625;Fume hood;Veritone;Orléans;Björn Dahl;2027-01-21;46842,05
+LUM-4632;Freezer;Brisk;Zürich;Noor Haddad;2027-06-24;25161,51
+LUM-4639;Freezer;Quill;Göteborg;Jürgen Vogt;2027-09-26;1910,41
+LUM-4646;Microscope;Nordlys;Zürich;Tomas Berg;2027-09-19;23246,97
+LUM-4653;Autoclave;Ostrava Labs;Málaga;Léa Fournier;2027-07-05;22521,68
+LUM-4660;Fume hood;Veritone;Göteborg;Mei Lin;2027-04-24;13012,09
+LUM-4667;Fume hood;Ostrava Labs;Århus;Jürgen Vogt;2027-01-12;42758,79
+LUM-4674;Centrifuge;Brisk;Kraków;Asha Raman;2027-06-07;44138,51
+LUM-4681;Pipetting robot;Brisk;Málaga;Mei Lin;2027-09-16;42991,27
+LUM-4688;Microscope;Veritone;München;Jürgen Vogt;2027-10-04;16434,32
+LUM-4695;Balance;Veritone;München;Tomas Berg;2027-11-13;1606,12
+LUM-4702;Autoclave;Ostrava Labs;Kraków;Björn Dahl;2027-09-18;34180,53
+LUM-4709;Shaker;Quill;Málaga;Noor Haddad;2027-11-03;36906,76
+LUM-4716;Centrifuge;Veritone;Göteborg;Mei Lin;2027-08-06;33374,69
+LUM-4723;Pipetting robot;Quill;München;Mei Lin;2027-08-14;19540,67
+LUM-4730;Incubator;Quill;Kraków;Björn Dahl;2027-09-10;32569,83
+LUM-4737;Autoclave;Quill;Kraków;Asha Raman;2027-01-01;16957,74
+LUM-4744;Centrifuge;Nordlys;Göteborg;Mei Lin;2027-11-13;4359,40
+LUM-4751;Incubator;Halden;Besançon;Jürgen Vogt;2027-04-14;32200,32
+LUM-4758;Freezer;Halden;Málaga;Noor Haddad;2027-03-27;16968,77
+LUM-4765;Microscope;Halden;Zürich;Noor Haddad;2027-02-07;4311,45
+LUM-4772;Shaker;Brisk;Málaga;Björn Dahl;2027-08-05;44670,53
+LUM-4779;Balance;Quill;Kraków;Mei Lin;2027-06-25;35684,17
+LUM-4786;Autoclave;Nordlys;Göteborg;Tomas Berg;2027-08-04;33861,39
+LUM-4793;Shaker;Quill;Besançon;Asha Raman;2027-05-20;45794,92
+LUM-4800;Pipetting robot;Nordlys;Orléans;Asha Raman;2027-04-07;17215,64
+LUM-4807;Freezer;Nordlys;München;Inés Peña;2027-01-09;17907,54
+LUM-4814;Centrifuge;Quill;München;Jürgen Vogt;2027-04-18;19137,09
+LUM-4821;Microscope;Nordlys;Göteborg;Tomas Berg;2027-11-12;32620,61
+LUM-4828;Fume hood;Brisk;Besançon;Björn Dahl;2027-08-24;9640,09
+LUM-4835;Microscope;Veritone;Orléans;Noor Haddad;2027-07-24;17813,49
+LUM-4842;Spectrometer;Ostrava Labs;Göteborg;Björn Dahl;2027-05-18;12949,54
+LUM-4849;Fume hood;Quill;Málaga;Noor Haddad;2027-06-03;36527,10
+LUM-4856;Incubator;Quill;Århus;Noor Haddad;2027-05-27;1509,09
+LUM-4863;Autoclave;Brisk;Málaga;Asha Raman;2027-08-24;46380,41
+LUM-4870;Autoclave;Brisk;Orléans;Björn Dahl;2027-11-24;22334,46
+LUM-4877;Microscope;Ostrava Labs;Århus;Asha Raman;2027-08-17;20873,58
+LUM-4884;Fume hood;Brisk;Zürich;Tomas Berg;2027-02-12;24857,03
+LUM-4891;Fume hood;Nordlys;Zürich;Mei Lin;2027-04-24;37849,47
+LUM-4898;Incubator;Quill;Göteborg;Léa Fournier;2027-03-03;30677,36
+LUM-4905;Centrifuge;Brisk;München;Léa Fournier;2027-10-10;2364,83
+LUM-4912;Incubator;Halden;Kraków;Jürgen Vogt;2027-06-03;18833,94
+LUM-4919;Microscope;Ostrava Labs;Málaga;Inés Peña;2027-11-21;10329,12
+LUM-4926;Incubator;Brisk;Orléans;Noor Haddad;2027-09-11;30985,50
+LUM-4933;Fume hood;Ostrava Labs;Besançon;Léa Fournier;2027-08-16;36115,92
+LUM-4940;Microscope;Nordlys;München;Mei Lin;2027-11-12;1153,48
+LUM-4947;Microscope;Veritone;München;Björn Dahl;2027-12-01;8104,53
+LUM-4954;Incubator;Brisk;Orléans;Léa Fournier;2027-11-13;45731,21
+LUM-4961;Fume hood;Brisk;Zürich;Mei Lin;2027-09-10;18859,07
+LUM-4968;Balance;Ostrava Labs;Málaga;Asha Raman;2027-11-05;12659,07
+LUM-4975;Balance;Halden;Århus;Inés Peña;2027-06-04;13851,23
+LUM-4982;Fume hood;Brisk;Orléans;Noor Haddad;2027-10-17;15577,56
+LUM-4989;Spectrometer;Ostrava Labs;Zürich;Léa Fournier;2027-05-21;36829,70
+LUM-4996;Balance;Ostrava Labs;Århus;Mei Lin;2027-06-22;36771,98
+LUM-5003;Microscope;Veritone;Orléans;Mei Lin;2027-01-07;9700,49
+LUM-5010;Shaker;Quill;Kraków;Inés Peña;2027-11-08;1612,60
+LUM-5017;Fume hood;Veritone;Orléans;Mei Lin;2027-10-28;11208,53
+LUM-5024;Spectrometer;Ostrava Labs;Göteborg;Asha Raman;2027-09-05;42644,94
+LUM-5031;Pipetting robot;Ostrava Labs;München;Léa Fournier;2027-10-25;12585,00
+LUM-5038;Freezer;Brisk;Göteborg;Jürgen Vogt;2027-06-09;41195,91
+LUM-5045;Shaker;Halden;Århus;Noor Haddad;2027-02-24;39345,69
+LUM-5052;Shaker;Ostrava Labs;München;Tomas Berg;2027-07-07;45610,11
+LUM-5059;Balance;Brisk;München;Mei Lin;2027-09-16;11225,39
+LUM-5066;Fume hood;Ostrava Labs;Zürich;Jürgen Vogt;2027-09-10;31520,85
+LUM-5073;Microscope;Ostrava Labs;Málaga;Léa Fournier;2027-02-22;26736,86
+LUM-5080;Balance;Nordlys;Málaga;Noor Haddad;2027-01-28;25615,91
+LUM-5087;Balance;Brisk;Kraków;Jürgen Vogt;2027-08-25;1586,92
+LUM-5094;Freezer;Quill;Göteborg;Asha Raman;2027-11-13;36274,95
+LUM-5101;Autoclave;Ostrava Labs;Zürich;Jürgen Vogt;2027-05-07;14003,48
+LUM-5108;Microscope;Ostrava Labs;Kraków;Asha Raman;2027-10-16;42864,42
+LUM-5115;Balance;Veritone;Málaga;Jürgen Vogt;2027-03-20;7086,16
+LUM-5122;Spectrometer;Brisk;Orléans;Mei Lin;2027-01-27;31253,75
+LUM-5129;Microscope;Halden;Orléans;Inés Peña;2027-03-04;29330,52
+LUM-5136;Microscope;Ostrava Labs;Zürich;Léa Fournier;2027-11-07;10597,88
+LUM-5143;Incubator;Veritone;Besançon;Mei Lin;2027-10-01;27160,78
+LUM-5150;Fume hood;Brisk;München;Asha Raman;2027-06-07;23328,39
+LUM-5157;Balance;Halden;Zürich;Tomas Berg;2027-09-11;20133,13
+LUM-5164;Pipetting robot;Nordlys;Göteborg;Asha Raman;2027-09-10;36830,29
+LUM-5171;Fume hood;Quill;Göteborg;Tomas Berg;2027-09-23;47222,25
+LUM-5178;Pipetting robot;Halden;Orléans;Jürgen Vogt;2027-03-08;32218,73
+LUM-5185;Incubator;Nordlys;Besançon;Björn Dahl;2027-02-28;24571,34
+LUM-5192;Balance;Halden;Århus;Léa Fournier;2027-04-19;36513,69
+LUM-5199;Shaker;Halden;Kraków;Léa Fournier;2027-12-27;22835,76
+LUM-5206;Spectrometer;Halden;München;Asha Raman;2027-11-12;16685,97
+LUM-5213;Pipetting robot;Ostrava Labs;Göteborg;Léa Fournier;2027-10-18;5898,58

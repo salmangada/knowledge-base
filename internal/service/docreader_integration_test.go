@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/salman/knowledge-base/internal/models"
 	pb "github.com/salman/knowledge-base/proto/docreader"
 	"google.golang.org/grpc/codes"
 )
@@ -64,6 +65,38 @@ func TestDocReaderIntegration_StreamsLargeTextFile(t *testing.T) {
 	// How the file was read reaches the app, for the processing trace.
 	if done.GetParser() != "text" || done.GetChars() < int64(len(text))/2 {
 		t.Fatalf("parse stats: parser %q, %d chars", done.GetParser(), done.GetChars())
+	}
+}
+
+func TestDocReaderIntegration_PartsOfALongTableJoinIntoOne(t *testing.T) {
+	c := realDocReader(t)
+	want := "| Name | Leave days |\n| --- | --- |"
+	file := "Name;Leave days\n"
+	for i := range 500 {
+		file += fmt.Sprintf("J\xfcrgen %d;%d\n", i, i%30) // ü in a Windows encoding
+		want += fmt.Sprintf("\n| Jürgen %d | %d |", i, i%30)
+	}
+	var chunks []*models.Chunk
+	_, err := c.ParseStream(context.Background(), strings.NewReader(file), int64(len(file)), "leave.csv", "csv", 512, 50,
+		func(batch []*pb.DocChunk) error {
+			for _, b := range batch {
+				chunks = append(chunks, &models.Chunk{Content: b.GetContent(), Metadata: b.GetMetadata()})
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) < 10 || !fromCurrentSplitter(chunks) {
+		t.Fatalf("%d chunks, first metadata %s", len(chunks), chunks[0].Metadata)
+	}
+	for i, chunk := range chunks {
+		if !strings.HasPrefix(chunk.Content, "| Name | Leave days |\n") {
+			t.Fatalf("chunk %d has no column names: %.80q", i, chunk.Content)
+		}
+	}
+	if got := joinChunks(chunks); got != want {
+		t.Errorf("joined table differs: %d characters, want %d", len(got), len(want))
 	}
 }
 

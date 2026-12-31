@@ -80,10 +80,10 @@ func main() {
 
 func printPlanner(r service.PlannerEvalReport) {
 	fmt.Printf("\nPLANNER  %d cases, %d model calls, %d fallbacks\n", r.Cases, r.ModelCalls, r.Fallbacks)
-	fmt.Printf("  operation right %.0f%%   documents right %.0f%%   both %.0f%%\n",
-		100*r.OpAccuracy, 100*r.DocsAccuracy, 100*r.BothAccuracy)
+	fmt.Printf("  operation right %.0f%%   documents right %.0f%%   both %.0f%%   split right %.0f%%\n",
+		100*r.OpAccuracy, 100*r.DocsAccuracy, 100*r.BothAccuracy, 100*r.PartsAccuracy)
 	for _, c := range r.Results {
-		if c.OpOK && c.DocsOK {
+		if c.OpOK && c.DocsOK && c.PartsOK {
 			continue
 		}
 		want := strings.Join(c.WantOp, "|")
@@ -93,6 +93,11 @@ func printPlanner(r service.PlannerEvalReport) {
 		got := c.GotOp
 		if len(c.GotDocs) > 0 {
 			got += " " + strings.Join(c.GotDocs, ", ")
+		}
+		if len(c.GotSearches) > 0 {
+			got += fmt.Sprintf(" searches %q", c.GotSearches)
+		} else if !c.PartsOK {
+			got += " not split"
 		}
 		fmt.Printf("  ✗ %-28s %q\n      want %s\n      got  %s (%s)\n", c.Name, c.Question, want, got, c.Source)
 	}

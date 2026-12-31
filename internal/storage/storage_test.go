@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -111,8 +112,8 @@ func TestS3_RoundTrip(t *testing.T) {
 		t.Fatal("object must be gone after delete")
 	}
 	// Open reports a missing object at once, not on the first read.
-	if _, err := s.Open(ctx, ref); err == nil {
-		t.Fatal("open of a deleted object must fail")
+	if _, err := s.Open(ctx, ref); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("open of a deleted object = %v, want fs.ErrNotExist", err)
 	}
 }
 

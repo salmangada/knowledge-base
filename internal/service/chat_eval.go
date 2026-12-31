@@ -35,18 +35,24 @@ type PlannerEvalResult struct {
 	GotDocs   []string `json:"got_docs,omitempty"`
 	Source    string   `json:"source"` // rules (no model call), llm or fallback
 	Followups []string `json:"followups,omitempty"`
-	OpOK      bool     `json:"op_ok"`
-	DocsOK    bool     `json:"docs_ok"`
+	// GotSearches are the parts the planner split the question into.
+	GotSearches []string `json:"got_searches,omitempty"`
+	OpOK        bool     `json:"op_ok"`
+	DocsOK      bool     `json:"docs_ok"`
+	PartsOK     bool     `json:"parts_ok"` // split exactly when it should be
 }
 
 type PlannerEvalReport struct {
-	Cases        int                 `json:"cases"`
-	OpAccuracy   float64             `json:"op_accuracy"`
-	DocsAccuracy float64             `json:"docs_accuracy"`
-	BothAccuracy float64             `json:"both_accuracy"`
-	ModelCalls   int                 `json:"model_calls"`
-	Fallbacks    int                 `json:"fallbacks"`
-	Results      []PlannerEvalResult `json:"results"`
+	Cases        int     `json:"cases"`
+	OpAccuracy   float64 `json:"op_accuracy"`
+	DocsAccuracy float64 `json:"docs_accuracy"`
+	BothAccuracy float64 `json:"both_accuracy"`
+	// PartsAccuracy is the share of questions split into searches exactly
+	// when they ask separate things.
+	PartsAccuracy float64             `json:"parts_accuracy"`
+	ModelCalls    int                 `json:"model_calls"`
+	Fallbacks     int                 `json:"fallbacks"`
+	Results       []PlannerEvalResult `json:"results"`
 }
 
 // evalDocs serves the eval catalog as the knowledge base's ready documents.
@@ -68,7 +74,7 @@ func RunPlannerEval(ctx context.Context, base *config.Config, data evaldata.Plan
 	cfg.Conversation.EnableRewrite = false // a lookup's rewrite is not what is measured
 
 	var report PlannerEvalReport
-	var opOK, docsOK, both int
+	var opOK, docsOK, both, partsOK int
 	for _, tc := range data.Cases {
 		ids, titles := map[string]string{}, map[string]string{} // title → id, id → title
 		var docs []*models.Document
@@ -107,12 +113,13 @@ func RunPlannerEval(ctx context.Context, base *config.Config, data evaldata.Plan
 		plan := s.planQuestion(ctx, pCtx)
 		res := PlannerEvalResult{
 			Name: tc.Name, Question: tc.Question, WantOp: tc.WantOp, WantDocs: tc.WantDocs,
-			GotOp: string(plan.Op), Source: plan.Source, Followups: plan.Followups,
+			GotOp: string(plan.Op), Source: plan.Source, Followups: plan.Followups, GotSearches: plan.Searches,
 		}
 		for _, id := range plan.DocumentIDs {
 			res.GotDocs = append(res.GotDocs, titles[id])
 		}
 		res.OpOK = containsString(tc.WantOp, res.GotOp)
+		res.PartsOK = (len(plan.Searches) > 0) == tc.WantParts
 		res.DocsOK = true
 		if len(tc.WantDocs) > 0 {
 			res.DocsOK = sameSet(res.GotDocs, tc.WantDocs)
@@ -141,11 +148,15 @@ func RunPlannerEval(ctx context.Context, base *config.Config, data evaldata.Plan
 		if res.OpOK && res.DocsOK {
 			both++
 		}
+		if res.PartsOK {
+			partsOK++
+		}
 		report.Results = append(report.Results, res)
 	}
 	report.Cases = len(data.Cases)
 	if n := float64(report.Cases); n > 0 {
 		report.OpAccuracy, report.DocsAccuracy, report.BothAccuracy = float64(opOK)/n, float64(docsOK)/n, float64(both)/n
+		report.PartsAccuracy = float64(partsOK) / n
 	}
 	return report
 }

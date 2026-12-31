@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { ACCEPTED_EXTENSIONS, MAX_FILE_MB } from '../stores/documents'
+import { ACCEPTED_EXTENSIONS, MAX_FILE_MB, uploadProblem } from '../stores/documents'
 
 defineProps<{
   /** Slim one-line variant once the knowledge base already has documents. */
@@ -29,10 +29,8 @@ function accept(files: File[]) {
   const ok: File[] = []
   const rejected: string[] = []
   for (const f of files) {
-    const ext = f.name.slice(f.name.lastIndexOf('.')).toLowerCase()
-    if (!ACCEPTED_EXTENSIONS.includes(ext)) rejected.push(`${f.name}: unsupported file type`)
-    else if (f.size > MAX_FILE_MB * 1024 * 1024) rejected.push(`${f.name}: larger than ${MAX_FILE_MB} MB`)
-    else if (f.size === 0) rejected.push(`${f.name}: file is empty`)
+    const problem = uploadProblem(f.name, f.size)
+    if (problem) rejected.push(`${f.name}: ${problem}`)
     else ok.push(f)
   }
   if (rejected.length) emit('rejected', rejected)

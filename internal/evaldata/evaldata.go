@@ -36,9 +36,22 @@ func (s *StringList) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// TwoPartQuery asks separate things. Search is what the planner would search
+// for that part; the answer needs the evidence of every part.
+type TwoPartQuery struct {
+	Query string         `json:"query"`
+	Parts []QuestionPart `json:"parts"`
+}
+
+type QuestionPart struct {
+	Search   string     `json:"search"`
+	Evidence StringList `json:"evidence"`
+}
+
 type Dataset struct {
-	DefaultKBIDs []string    `json:"default_kb_ids"`
-	Queries      []EvalQuery `json:"queries"`
+	DefaultKBIDs []string       `json:"default_kb_ids"`
+	Queries      []EvalQuery    `json:"queries"`
+	TwoPart      []TwoPartQuery `json:"two_part,omitempty"`
 }
 
 func Load() (Dataset, error) {
@@ -71,7 +84,8 @@ type PlannerTurn struct {
 
 // PlannerCase is one question with the plans that count as right. WantOp
 // lists the acceptable operations; WantDocs, when set, is the exact set of
-// documents (by title); DocsWithin, when set, bounds them.
+// documents (by title); DocsWithin, when set, bounds them. WantParts means the
+// question asks separate things that need a search each.
 type PlannerCase struct {
 	Name       string        `json:"name"`
 	Catalog    []string      `json:"catalog,omitempty"` // titles; default: the whole catalog
@@ -81,6 +95,7 @@ type PlannerCase struct {
 	WantOp     []string      `json:"want_op"`
 	WantDocs   []string      `json:"want_docs,omitempty"`
 	DocsWithin []string      `json:"docs_within,omitempty"`
+	WantParts  bool          `json:"want_parts,omitempty"`
 }
 
 type PlannerDataset struct {

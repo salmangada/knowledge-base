@@ -138,7 +138,7 @@ question ─▶ planner: lookup, summarize, compare, or ask which document?
 3. The file is hashed (SHA-256) while it is stored, so it is read only once.
 4. Duplicates: the same content in the same knowledge base is rejected with `409 {"code":"duplicate_document","document":{...}}`. A unique index on `(knowledge_base_id, content_hash)` makes this hold even for parallel uploads, and a per-user advisory lock keeps the limit checks exact. A failed earlier copy of the file is replaced instead of blocking the upload.
 
-A copy into another knowledge base gets new chunk IDs and is independent: deleting either document leaves the other intact. Because it reuses the stored chunks, a copy keeps the chunking of the document it came from; after a splitter change, delete the old copies to get the new chunking.
+A copy into another knowledge base gets new chunk IDs and is independent: deleting either document leaves the other intact. Chunks are only copied when the current splitter version cut them; otherwise the file is processed normally.
 
 </details>
 
@@ -232,7 +232,7 @@ What stays: the rows of deleted documents and knowledge bases (soft deletes), ch
 **In short:** the Go server never parses files. It streams each file to the Python DocReader over gRPC and gets chunks back in batches.
 
 - Each file type has a chain of parsers; if one fails or finds almost no text, the next is tried, and OCR handles scanned pages.
-- Chunks follow the document's structure: a chunk is made of whole paragraphs, list items or tables, and every heading starts a new chunk.
+- Chunks follow the document's structure: a chunk is made of whole paragraphs, list items or table rows, a heading starts a new chunk, and very short sections are joined.
 - Each chunk carries its page, section and exact position in the text.
 
 <details>
@@ -258,15 +258,15 @@ No message comes near gRPC's size limits, whatever the file size. Go checks that
 |---|---|---|
 | PDF | MinerU (GPU, optional) | `pymupdf4llm` → MarkItDown → RapidOCR (scanned) |
 | DOCX | MarkItDown | `python-docx` |
-| XLSX / CSV | MarkItDown | `openpyxl` / `csv` |
+| XLSX / XLS / CSV | cells read with `pandas` or `csv`, written as tables (`sheets.py`) | none |
 | Image | RapidOCR | none |
-| TXT / Markdown | encoding-tolerant decode | none |
+| TXT / Markdown | encoding-tolerant decode (`text_files.py`, also used for CSV) | none |
 
 For PDFs (`parsers/pdf_parser.py`), each text-layer parser must return at least 100 characters to be used; less, or an error, moves to the next. OCR comes last because it is slowest: it renders every page as an image. If nothing reaches 100 characters, the longest partial result is used, and an empty one fails the document as "no text".
 
 `pymupdf4llm` and OCR work per page and insert `<!-- PAGE n -->` markers, used for page numbers. MarkItDown output has no markers, so its chunks carry no page number.
 
-PDF text is cleaned first (`parsers/pdf_cleanup.py`): lines repeated at the top or bottom of many pages (running headers such as "Acme | Manual | Rev 4") and page numbers there are removed, and a table that continues on the next page under the same header row is joined into one.
+PDF text is cleaned first (`parsers/pdf_cleanup.py`): lines repeated at the top or bottom of many pages (running headers such as "Acme | Manual | Rev 4") and page numbers there are removed, and a table that continues on the next page under the same header row is joined into one. Pictures embedded in the text itself (`data:` URIs) are replaced by their description for every file type (`cleanup.py`).
 
 </details>
 
@@ -277,14 +277,18 @@ PDF text is cleaned first (`parsers/pdf_cleanup.py`): lines repeated at the top 
 
 ```
 text ─▶ blocks: paragraphs and list items (split at blank lines), heading lines,
-        page markers, tables, code and math (never split, any size)
+        page markers, tables, code and math
      ─▶ chunks of whole blocks, up to chunk_size (512 characters)
           • every heading starts a new chunk
-          • only a paragraph longer than chunk_size is cut: lines → sentences → clauses → words
+          • a longer paragraph is cut: lines → sentences → clauses → words
+          • a longer table is cut between rows; each part repeats the header
+          • code and math stay whole up to 2,000 characters, the most a chunk can have
           • overlap: whole trailing pieces up to 50 characters, never across a heading
+     ─▶ a section under 150 characters is joined with its first sub-section, or with
+        a section next to it at the same level
 ```
 
-Why: the earlier splitter cut between any two words once a chunk reached 512 characters, so a list item ("Shift 1: 06:00 | to 14:00") could straddle two chunks and a new section often began at the tail of the previous one. The chunk holding the answer then didn't mention the topic, which hurt the reranker and the answer model. Small sections give chunks under 512 characters; chat adds their neighbours at query time.
+Why: the earlier splitter cut between any two words once a chunk reached 512 characters, so a list item ("Shift 1: 06:00 | to 14:00") could straddle two chunks and a new section often began at the tail of the previous one. The chunk holding the answer then didn't mention the topic, which hurt the reranker and the answer model. Chat adds the neighbours of short chunks at query time.
 
 The splitter trims the text and collapses 3+ newlines into one blank line. It does **not** lowercase or strip punctuation, which carry meaning for embeddings. Reprocess documents to rechunk them.
 
@@ -294,12 +298,12 @@ The splitter trims the text and collapses 3+ newlines into one blank line. It do
 <summary><b>Details: chunk metadata (page, section, offsets)</b></summary>
 
 ```json
-{ "page": 2, "section": "Work Experience", "start": 1842, "end": 2356,
+{ "page": 2, "section": "Kafka at Acme", "section_path": "Work Experience > Kafka at Acme", "start": 1842, "end": 2356,
   "questions": ["What was Kafka built to solve?"] }
 ```
 
-- `start` / `end` come from the splitter (`split_with_offsets`): `text[start:end]` is exactly the chunk, overlap included, in the normalized text.
-- `page` / `section`: `ProvenanceIndex` (`provenance.py`) finds every page marker and heading **once**, then each chunk takes, by binary search, the last marker and heading at or before its `start`. A chunk that begins with a heading gets that heading. 5 MB of text takes about 1.5 s (the old per-chunk rescan was quadratic: minutes for 5 MB, with pages drifting under overlap).
+- `start` / `end` come from the splitter (`split_with_offsets`): `text[start:end]` is exactly the chunk, overlap included, in the normalized text. `header_chars` is the length of a table header repeated in front of it.
+- `page` / `section`: `ProvenanceIndex` (`provenance.py`) finds every page marker and heading **once**, then each chunk takes, by binary search, the last marker and heading at or before its `start`. A chunk that begins with a page marker or heading belongs to it; one with several sections belongs to the section above them all. `section_path` adds the headings above (closest three levels), when there are any. 5 MB of text takes about 1.5 s (the old per-chunk rescan was quadratic: minutes for 5 MB, with pages drifting under overlap).
 - `questions` are added later by the Go service (see Enrichment).
 
 </details>
@@ -332,7 +336,7 @@ The splitter trims the text and collapses 3+ newlines into one blank line. It do
 
 ```text
 Document: Kafka.pdf
-Section: Design Goals
+Section: Kafka > Design Goals
 Questions:
 - What was Kafka built to solve?
 <chunk content>
@@ -358,11 +362,12 @@ Questions:
 | `knowledge_bases` | Name, description, type (`general` / `resume`), document count |
 | `documents` | File metadata, content hash, status, summary, model-call count; queue fields (stage, attempts, lease) |
 | `document_sections` | Section summaries of long documents |
-| `chunks` | Text, position, metadata JSON, neighbour links, `embedded` flag, full-text index |
-| `sessions` / `messages` | Chat history with references and how each answer ended (`complete`, `stopped`, `failed`) |
+| `chunks` | Text, position, metadata JSON, neighbour links, `embedded` flag, full-text index (text, title, section, questions) |
+| `sessions` / `messages` | Chat history with references how each answer ended (`complete`, `stopped`, `failed`) and which question it replies to |
+| `message_feedback` | Thumbs up or down with a copy of the question and answer, so it survives asking again |
 | `resume_profiles` | Structured resume fields extracted by a model |
 | `user_settings` | Each user's provider keys (encrypted) and defaults |
-| `eval_jobs` | Evaluation runs and their reports |
+| `eval_jobs` / `golden_questions` | Evaluation runs and their reports; each user's own golden questions |
 | `research_reports` / `research_events` | Deep research reports and their progress events |
 
 <details>
@@ -379,7 +384,7 @@ Search asks Qdrant which chunks match, then loads the text of the fused top resu
 
 Collections are named by dimension only. A model with a **different** dimension gets a new collection; a model with the **same** dimension (e.g. OpenAI 1536 → Gemini 1536) writes into the same one, where old and new vectors aren't comparable. Either way, reprocess every document after changing the embedding provider or model.
 
-Full-text search: migration 000002 adds `search_vector tsvector` with a GIN index and a trigger that keeps it in sync with `content`.
+Full-text search: migration 000002 adds `search_vector tsvector` with a GIN index and a trigger that keeps it in sync; since migration 000019 it also covers the document title, section path and generated questions.
 
 </details>
 
@@ -399,7 +404,7 @@ Entities a model extracts (people, organizations, skills, concepts) and their re
 | Search | Finds | How |
 |---|---|---|
 | **Vector** | Same meaning, different words | Qdrant cosine similarity ≥ 0.3 |
-| **Keyword** | Exact terms, names, codes | Postgres full-text, any word may match |
+| **Keyword** | Exact terms, names, codes, also in the title, section or generated questions | Postgres full-text, any word may match |
 | **Typo** | Misspellings and partial words ("bigtabel", "kestr") | Postgres trigram similarity, only for unknown words |
 | **Graph** (optional) | Related entities | Neo4j |
 
@@ -433,7 +438,7 @@ WITH q AS (
          || to_tsquery('english', $5) AS tsq                    -- plus joined pairs
   FROM websearch_to_tsquery('english', $1) AS w
 )
-SELECT ..., ts_rank(c.search_vector, q.tsq) AS rank
+SELECT ..., ts_rank('{0.1, 0.1, 0.1, 0.1}', c.search_vector, q.tsq) AS rank
 FROM q, chunks c JOIN documents d ON ...  -- ready, not deleted
 WHERE c.search_vector @@ q.tsq
   AND c.knowledge_base_id = ANY($2)
@@ -443,7 +448,7 @@ LIMIT $3
 ```
 
 - `to_tsvector('english', …)` tokenizes, drops stopwords and stems.
-- `websearch_to_tsquery` alone requires every word, so "what are big table used for" only matched chunks with *big*, *table* and *use*. Words are now OR'd (quoted phrases stay phrases; a query with `-exclude` is kept as typed), and `ts_rank` still puts chunks with more of the words first.
+- `websearch_to_tsquery` alone requires every word, so "what are big table used for" only matched chunks with *big*, *table* and *use*. Words are now OR'd (quoted phrases stay phrases; a query with `-exclude` is kept as typed), and `ts_rank` still puts chunks with more of the words first. Text, title, section and questions weigh the same: on the gate, higher weights for headings ranked worse.
 - `keywordCompounds` adds adjacent word pairs joined (`big table` → `bigtable`, up to 8, skipping stopwords).
 - `normalizeKeywordScores` maps ranks to 0..1 using 5th/95th percentile bounds, so outliers don't squash the rest.
 
@@ -523,7 +528,8 @@ load history ─▶ save question
 
 - Answers use temperature 0.2 so they stay close to the sources, cite with `[n]`, and end with 2–3 suggested follow-up questions.
 - If the search fails, the user gets an error; if it finds nothing, a reply saying so. The model never answers without sources, except to small talk.
-- A stopped or failed answer is saved with the text written so far.
+- A stopped or failed answer is saved with the text written so far. Trying again or editing the last question replaces that turn, so the model never reads the discarded answer.
+- A question that asks 2 or 3 separate things gets a search for each, and the best 2 passages of every search are kept first (`chat_parts.go`).
 - The chat UI selects whole knowledge bases, not documents; the planner works out which document "it" or "these" means.
 
 <details>
@@ -539,14 +545,14 @@ D2: Redis.md (cited)
 *selected* are `document_ids` the client sent; *cited* are the documents of the previous answer's references, which is what "these" or "it" usually means. It replies with JSON:
 
 ```json
-{"operation": "compare", "documents": ["D1", "D2"], "query": "What do Kafka.pdf and Redis.md suggest?", "clarify": "", "options": []}
+{"operation": "compare", "documents": ["D1", "D2"], "query": "What do Kafka.pdf and Redis.md suggest?", "searches": [], "clarify": "", "options": []}
 ```
 
 `resolvePlan` then applies rules, so a wrong reply can't widen the scope: unknown ids are dropped; a selection is a hard limit; an operation without documents takes the implied ones (named by title, the only document, the cited ones, or a small KB's documents) or becomes `clarify`; an unknown operation is `lookup`. A lookup is limited to a document only when its full title with extension is in the question; bare names like "notes" never narrow it.
 
 A clarifying reply ends with the same `:::followups` block the answer model writes, shown as buttons: "Summarize Kafka.pdf", "Compare Kafka.pdf and Redis.md", or the planner's own `options`. Clicking one sends a question that names the document, so the title rule makes it land.
 
-**Cost.** For follow-ups the planner replaces the query-rewrite call, so no extra call. A first question calls it only when its wording may need more than a lookup (`needsPlanning`: summary, overview, compare, "this document", "these"…). If the planner fails or replies with something unreadable, the question is a lookup. `conversation.enable_planner: false` turns it off.
+**Cost.** For follow-ups the planner replaces the query-rewrite call, so no extra call. A first question calls it only when its wording may need more than a lookup (`needsPlanning`: summary, overview, compare, "this document", "these", "and also", several question marks…). If the planner fails or replies with something unreadable, the question is a lookup. `conversation.enable_planner: false` turns it off.
 
 For a long document with a stored summary, the context is that summary, the best-matching passages (for a comparison), then the section summaries in order, as many as fit. Without one, it is an outline plus excerpts picked with `spreadOrder` (0, n/2, n/4, 3n/4…) so any budget covers the whole document; the task note tells the model which it got.
 
@@ -570,27 +576,28 @@ For a long document with a stored summary, the context is that summary, the best
    ```
 
    20 hits in a 200k-chunk table take about 2 ms (the old version walked the links one query at a time, up to 5 per hit).
-2. Hits of one document that overlap or touch become one passage, so no text is sent twice. The splitter's `start`/`end` offsets remove the overlap between chunks.
+2. Hits of one document that overlap or touch become one passage, so no text is sent twice. The splitter's `start`/`end` offsets remove the overlap between chunks, and `header_chars` a repeated table header.
 
-Then `filterTopK` keeps the best `rerank_top_k` (16) and `withinBudget` drops the lowest-ranked past `context_budget_chars` (20,000 characters, about 5k tokens; the first result is always kept).
+Then `filterTopK` keeps the best `rerank_top_k` (16) and `withinBudget` leaves out passages that don't fit in `context_budget_chars` (20,000 characters, about 5k tokens; the first result is always kept).
 
 </details>
 
 <details>
 <summary><b>Details: chat API and streamed events</b></summary>
 
-`POST /api/v1/chat/:session_id` with `{query, knowledge_base_ids, document_ids?, provider?, model?}`. `document_ids` limits the chat to those documents; each must belong to the user and to one of the given KBs (else 404).
+`POST /api/v1/chat/:session_id` with `{query, knowledge_base_ids, document_ids?, provider?, model?, replace?}`. `replace` is the id of the chat's last question, to ask this one in its place. `document_ids` limits the chat to those documents; each must belong to the user and to one of the given KBs (else 404).
 
 The response is Server-Sent Events, each `{"type": …, "data": …}`:
 
 | Type | Data | When |
 |---|---|---|
+| `turn` | `{question_id, answer_id}`, the ids the turn is saved under | Once, first |
 | `thinking` | `{content}`, a stage label such as "Searching your knowledge base" or "Reading Kafka.pdf" | As it works |
-| `references` | `{references: [...]}`: chunk text, `document_title`, `chunk_index`, `match_type`, `score` | Once, before the answer |
+| `references` | `{references: [...]}`: chunk text, `document_title`, `chunk_index`, `section`, `page`, `match_type`, `score` | Once, before the answer |
 | `stream` | `{content}`, answer tokens | Repeatedly |
 | `complete` / `error` | none / `{message}` | Once, at the end, written only by `StreamToSSE` (comments keep an idle stream open) |
 
-The prompts ask for scannable Markdown (headings, lists, bold key terms, tables), inline `[n]` citations matching the source numbers, and a trailing `:::followups` block. The UI shows citations as hover chips and follow-ups as buttons; `modelHistory` removes the block and the citation numbers before an answer is reused as history, and keeps the history within `history_budget_chars`.
+The prompts ask for scannable Markdown (headings, lists, bold key terms, tables), inline `[n]` citations matching the source numbers, and a trailing `:::followups` block. The UI shows citations as chips (hover to preview, click to open the document at that passage; PDFs open on the page with the text highlighted) and follow-ups as buttons; `modelHistory` removes the block and the citation numbers before an answer is reused as history, and keeps the history within `history_budget_chars`.
 
 **Quick research** (`POST /api/v1/research/chat`) uses the same format with `web_sources` instead of `references`. It accepts an optional `history` (up to 8 messages); a follow-up is first rewritten into a standalone search query. Research threads are kept in the browser (`localStorage`, per user).
 
@@ -679,7 +686,7 @@ MAP         = mean average precision
 <details>
 <summary><b>Details: the retrieval eval and eval runs</b></summary>
 
-Golden set format (`internal/evaldata/golden.json`, or a file uploaded on the Eval page):
+Golden set format (`internal/evaldata/golden.json`, a file uploaded on the Eval page, or the user's own set, built there from answers rated thumbs down):
 
 ```json
 { "default_kb_ids": [],
@@ -697,13 +704,13 @@ Runs from the Eval page are background jobs (`POST /api/v1/eval/jobs`, then `pen
 
 ```
 internal/evaldata/gate/corpus/*    ─▶ real ingestion: DocReader → chunks → Ollama embeddings → Qdrant + Postgres
-internal/evaldata/gate/golden.json ─▶ 107 questions, top 5 ─▶ compare with baseline.json
+internal/evaldata/gate/golden.json ─▶ 117 questions, top 5 ─▶ compare with baseline.json
                                                                 ├─ within tolerance ─▶ pass
                                                                 └─ below ─▶ fail, listing the questions that moved
 ```
 
 - **Fixed inputs.** Two fictional documents (a Markdown guide and a PDF manual) and their golden set, including vague, reworded questions. Embeddings run on Ollama 0.15.5 with `nomic-embed-text:v1.5`, both pinned, inside the job: no secrets, so pull requests from forks are checked too. No chat model runs, so there are no generated questions or summaries; the gate measures parsing, chunking, embedding and search.
-- **Context hit.** Each question also runs through the chat's own passage steps (`ScoreContext`), to check that the evidence reaches the answer model. Hit@20, Hit@50, context size and repeated text are shown but not gated.
+- **Context hit.** Each question also runs through the chat's own passage steps (`ScoreContext`), to check that the evidence reaches the answer model. Hit@20, Hit@50, context size and repeated text are shown but not gated. Twelve two-part questions must have the evidence for both parts in the context.
 - **Tolerance.** A metric fails only when it drops by more than its tolerance in `baseline.json`: 0.02 for MRR, nDCG@5 and MAP; 2 questions for Hit@1; 1 for Hit@5 and context hit. Precision@5 is shown but not gated. A run with another embedding model, or with questions that errored, fails outright.
 - **Report.** The job summary shows a table per metric and the questions that got worse or better.
 - **Updating the baseline.** After an intended change, run `make eval-baseline` (or the workflow by hand with *update baseline*, which uploads `baseline.json` as an artifact), commit the file, and explain why in the pull request. Improvements become the new floor the same way.
@@ -716,7 +723,7 @@ internal/evaldata/gate/golden.json ─▶ 107 questions, top 5 ─▶ compare wi
 
 `cmd/chateval` scores the planner and answers on fixed, made-up documents (`internal/evaldata/planner.json`, `answers.json`). It reads no stored data and calls only the model (`$OPENAI_API_KEY`; `-model`, default `CHAT_MODEL`), so runs are comparable.
 
-- **Planner** (30 questions, about 24 model calls): runs the real `planQuestion` over a 6-document catalog, with optional history and selection, and checks the operation and the exact documents. A clarifying reply must offer follow-ups.
+- **Planner** (37 questions, about 31 model calls): runs the real `planQuestion` over a 6-document catalog, with optional history and selection, and checks the operation, the exact documents and whether separate questions are split. A clarifying reply must offer follow-ups.
 - **Answers** (12 questions, 24 calls): runs the real context formatting and answer generation over each case's sources. Citations are checked in code (every `[n]` must exist, required ones must be cited). A judge model (`-judge-model`, default the same) grades which required facts are stated, lists unsupported statements, and checks that unanswerable questions are declined.
 
 ```text
@@ -772,13 +779,13 @@ All routes except register, login and `/health` need a `Bearer` token.
 |---|---|
 | Auth | `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `GET /api/v1/auth/me` |
 | Knowledge bases | `GET, POST /knowledge-bases` · `GET, PUT, DELETE /knowledge-bases/:id` · `GET /knowledge-bases/:id/profiles` |
-| Documents | `POST, GET /knowledge-bases/:id/documents` · `GET, DELETE /documents/:id` · `GET /documents/:id/chunks` · `GET /documents/:id/profile` · `POST /documents/:id/process` · `POST /documents/process-pending` |
-| Chat | `GET, POST /sessions` · `PUT, DELETE /sessions/:id` · `GET /sessions/:id/messages` · `POST /chat/:session_id` (SSE) |
+| Documents | `POST, GET /knowledge-bases/:id/documents` · `GET, DELETE /documents/:id` · `GET /documents/:id/chunks` · `GET /documents/:id/file` · `GET /documents/:id/profile` · `POST /documents/:id/process` · `POST /documents/process-pending` |
+| Chat | `GET, POST /sessions` · `PUT, DELETE /sessions/:id` · `GET /sessions/:id/messages` · `POST /chat/:session_id` (SSE) · `PUT, DELETE /messages/:id/feedback` |
 | Search | `POST /search` |
 | Research | `GET /research/providers` · `POST /research/chat` (SSE) |
 | Deep research | `GET, POST /research/reports` · `GET, DELETE /research/reports/:id` · `GET /research/reports/:id/events` (SSE) · `POST …/:id/cancel` · `GET …/:id/download` |
 | Settings | `GET, PUT /settings` · `POST /settings/test` |
-| Evaluation | `GET /eval` · `POST /eval` · `GET, POST /eval/jobs` · `GET, DELETE /eval/jobs/:id` |
+| Evaluation | `GET /eval` · `POST /eval` · `GET, POST /eval/jobs` · `GET, DELETE /eval/jobs/:id` · `GET /eval/feedback` · `GET, POST /eval/golden` · `DELETE /eval/golden/:id` |
 
 Paths after the first row are under `/api/v1`.
 
