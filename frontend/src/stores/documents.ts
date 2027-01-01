@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import * as docsApi from '../api/documents'
 import { errorMessage, useToastStore } from './toast'
-import type { KnowledgeBase, Document, ResumeProfile } from '../types'
+import type { KnowledgeBase, Document } from '../types'
 
 export interface UploadItem {
   id: number
@@ -37,7 +37,6 @@ export const useDocumentStore = defineStore('documents', () => {
   const documents = ref<Document[]>([])
   const totalDocs = ref(0)
   const loading = ref(false)
-  const profiles = ref<ResumeProfile[]>([])
   const uploads = ref<UploadItem[]>([])
   const processingIds = ref<string[]>([])
 
@@ -63,8 +62,8 @@ export const useDocumentStore = defineStore('documents', () => {
     }
   }
 
-  async function createKnowledgeBase(name: string, description: string, type: string = 'general') {
-    const { data } = await docsApi.createKnowledgeBase(name, description, type)
+  async function createKnowledgeBase(name: string, description: string) {
+    const { data } = await docsApi.createKnowledgeBase(name, description)
     knowledgeBases.value.unshift(data)
     return data
   }
@@ -83,7 +82,6 @@ export const useDocumentStore = defineStore('documents', () => {
     if (selectedKB.value?.id === id) {
       selectedKB.value = null
       documents.value = []
-      profiles.value = []
       const next = knowledgeBases.value[0]
       if (next) selectKB(next)
     }
@@ -93,21 +91,6 @@ export const useDocumentStore = defineStore('documents', () => {
     selectedKB.value = kb
     documents.value = []
     fetchDocuments(kb.id)
-    if (kb.type === 'resume') {
-      fetchProfiles(kb.id)
-    } else {
-      profiles.value = []
-    }
-  }
-
-  async function fetchProfiles(kbId: string) {
-    try {
-      const { data } = await docsApi.listProfiles(kbId)
-      profiles.value = data || []
-    } catch (err) {
-      console.error('Failed to fetch profiles:', err)
-      profiles.value = []
-    }
   }
 
   async function fetchDocuments(kbId: string, page = 1, quiet = false) {
@@ -161,7 +144,6 @@ export const useDocumentStore = defineStore('documents', () => {
     }
     polling = false
     fetchKnowledgeBases()
-    if (kb.type === 'resume') fetchProfiles(kb.id)
   }
   function stopPolling() {
     polling = false
@@ -209,7 +191,6 @@ export const useDocumentStore = defineStore('documents', () => {
     await docsApi.deleteDocument(id)
     documents.value = documents.value.filter((d) => d.id !== id)
     fetchKnowledgeBases()
-    if (selectedKB.value?.type === 'resume') fetchProfiles(selectedKB.value.id)
   }
 
   /** Runs a document action and puts the returned document in the list. Errors become toasts. */
@@ -220,8 +201,11 @@ export const useDocumentStore = defineStore('documents', () => {
     try {
       const { data } = await call(id)
       const idx = documents.value.findIndex((d) => d.id === id)
-      if (idx !== -1) documents.value[idx] = data
-      startPolling()
+      // Files opened from Chat or Graph are not in this list.
+      if (idx !== -1) {
+        documents.value[idx] = data
+        startPolling()
+      }
       return data
     } catch (err: any) {
       if (err?.response?.status === 404) {
@@ -265,7 +249,6 @@ export const useDocumentStore = defineStore('documents', () => {
     selectedKB.value = null
     documents.value = []
     totalDocs.value = 0
-    profiles.value = []
     uploads.value = []
     processingIds.value = []
   }
@@ -282,7 +265,6 @@ export const useDocumentStore = defineStore('documents', () => {
     documents,
     totalDocs,
     loading,
-    profiles,
     uploads,
     processingIds,
     hasActiveDocs,
@@ -296,7 +278,6 @@ export const useDocumentStore = defineStore('documents', () => {
     removeUpload,
     removeDocument,
     refreshDocuments,
-    fetchProfiles,
     startPolling,
     stopPolling,
     process,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
 )
 
@@ -15,16 +16,26 @@ var ErrSessionNotFound = errors.New("session not found")
 var ErrNotLastQuestion = errors.New("This chat has newer messages. Reload the page and try again.")
 
 // kbOwnedBy reports whether the knowledge base exists and belongs to userID.
+// A section of Graph is not a knowledge base: it is never owned as one.
 // Only repository failures other than not-found are returned as errors.
 func kbOwnedBy(ctx context.Context, kbs repository.KnowledgeBaseRepository, userID, kbID string) (bool, error) {
+	kb, err := ownedPlace(ctx, kbs, userID, kbID)
+	return kb != nil && kb.Type != models.KBTypeGraph, err
+}
+
+// ownedPlace returns the user's knowledge base or Graph section, nil if none.
+func ownedPlace(ctx context.Context, kbs repository.KnowledgeBaseRepository, userID, kbID string) (*models.KnowledgeBase, error) {
 	kb, err := kbs.GetByID(ctx, kbID)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
-			return false, nil
+			return nil, nil
 		}
-		return false, err
+		return nil, err
 	}
-	return kb != nil && kb.UserID == userID, nil
+	if kb == nil || kb.UserID != userID {
+		return nil, nil
+	}
+	return kb, nil
 }
 
 // uniqueIDs trims ids and drops blanks and repeats, keeping order.

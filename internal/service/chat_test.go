@@ -10,7 +10,7 @@ import (
 )
 
 func TestStreamChat_ReadinessErrorReachesClientUnprefixed(t *testing.T) {
-	svc := NewChatService(nil, nil, map[llm.Provider]llm.Client{}, &planMessages{}, noSessions{}, nil, nil, nil, nil, &config.Config{})
+	svc := NewChatService(nil, nil, map[llm.Provider]llm.Client{}, &planMessages{}, noSessions{}, nil, nil, nil, &config.Config{})
 	err := svc.StreamChat(context.Background(), &ChatRequest{SessionID: "s1", Query: "hi"}, "u1", event.NewEventBus())
 	if err == nil || err.Error() != ErrNeedModelKey.Error() {
 		t.Fatalf("err = %v, want %q", err, ErrNeedModelKey.Error())

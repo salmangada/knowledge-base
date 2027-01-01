@@ -1,0 +1,43 @@
+package graph
+
+import "context"
+
+// Index is the graph database: a copy of what Postgres holds, for following
+// connections. Losing it loses nothing; it is filled again.
+type Index interface {
+	// ReplaceDocument writes a document in place of its earlier version.
+	ReplaceDocument(ctx context.Context, d IndexDocument) error
+	RemoveDocument(ctx context.Context, documentID string) error
+	// Clear removes everything this package wrote.
+	Clear(ctx context.Context) error
+	// Prepare checks the connection and creates what the writes need.
+	Prepare(ctx context.Context) error
+}
+
+// IndexDocument is a document as the graph database stores it.
+type IndexDocument struct {
+	ID        string
+	SectionID string
+	Title     string
+	Entities  []IndexEntity
+	Facts     []IndexFact
+}
+
+type IndexEntity struct {
+	ID    string `db:"id"`
+	Scope string `db:"scope"`
+	Kind  string `db:"kind"`
+	Name  string `db:"name"`
+}
+
+// IndexFact is one connection. From and To are dates (2020-01-01) or "".
+type IndexFact struct {
+	ID         string  `db:"id"`
+	Subject    string  `db:"subject"`
+	Object     string  `db:"object"`
+	Type       string  `db:"type"`
+	From       string  `db:"valid_from"`
+	To         string  `db:"valid_to"`
+	Ongoing    bool    `db:"ongoing"`
+	Confidence float64 `db:"confidence"`
+}

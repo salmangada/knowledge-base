@@ -133,8 +133,6 @@ func (r *RerankService) rerank(ctx context.Context, query string, results []*vec
 			// Source weight: different match types contribute differently
 			sourceWeight := 1.0
 			switch result.MatchType {
-			case "graph":
-				sourceWeight = 0.9
 			case "keyword":
 				sourceWeight = 0.95
 			case "fuzzy":
@@ -165,11 +163,7 @@ func (r *RerankService) rerank(ctx context.Context, query string, results []*vec
 		for _, rr := range rerankResults {
 			if rr.Index >= 0 && rr.Index < len(results) {
 				result := results[rr.Index]
-				sourceWeight := 1.0
-				if result.MatchType == "graph" {
-					sourceWeight = 0.9
-				}
-				composite := (0.6*rr.Score + 0.3*result.OriginalScore + 0.1*sourceWeight) * positionPrior(result)
+				composite := (0.6*rr.Score + 0.3*result.OriginalScore + 0.1) * positionPrior(result)
 				composite = clamp01(composite)
 				if composite >= degraded {
 					result.Score = composite

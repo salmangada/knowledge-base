@@ -116,15 +116,13 @@ func TestEvidence_TheNoteIsTheLastThingTheModelReads(t *testing.T) {
 func TestEvidence_OnlyForLookups(t *testing.T) {
 	for name, c := range map[string]struct {
 		op   PlanOp
-		kb   string
 		want bool
 	}{
-		"lookup":  {PlanLookup, "general", true},
-		"summary": {PlanSummarize, "general", false},
-		"resumes": {PlanLookup, "resume", false}, // the profiles are not in the sources
+		"lookup":  {PlanLookup, true},
+		"summary": {PlanSummarize, false},
 	} {
 		const question = "What does Site X-1 run on?"
-		p := &chatPipelineContext{kbType: c.kb, plan: &QueryPlan{Op: c.op}, request: &ChatRequest{Query: question}, rewrittenQuery: question}
+		p := &chatPipelineContext{plan: &QueryPlan{Op: c.op}, request: &ChatRequest{Query: question}, rewrittenQuery: question}
 		if got := p.evidenceIn([]string{titled("Site X-1", "Site X-1 runs on slot-sync.")}); (len(got.lines) > 0) != c.want {
 			t.Errorf("%s: evidence = %+v", name, got)
 		}

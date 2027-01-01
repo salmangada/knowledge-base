@@ -106,7 +106,7 @@ func (f *controlsFixture) service(model, url string) *DocumentService {
 	if f.model != nil {
 		base[llm.ProviderOpenAI] = f.model
 	}
-	svc := NewDocumentService(f.docs, f.chunks, repository.NewKnowledgeBaseRepository(f.db), nil, nil, embedding, f.q, nil,
+	svc := NewDocumentService(f.docs, f.chunks, repository.NewKnowledgeBaseRepository(f.db), nil, embedding, f.q,
 		base, fakeUserKeys{ready: Readiness{Embedding: true}}, f.cfg)
 	svc.docReader = startFakeParser(f.t, f.parser)
 	svc.wake = func() {}

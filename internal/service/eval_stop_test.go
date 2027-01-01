@@ -54,7 +54,7 @@ func evalDataset(n int) evaldata.Dataset {
 func TestRunEval_UsedUpQuotaStopsTheRun(t *testing.T) {
 	var hits atomic.Int32
 	emb := newGeminiEmbedder(failingEmbedServer(t, http.StatusPaymentRequired, &hits), "gemini-embedding-2", 3)
-	search := NewSearchService(emb, nil, nil, nil, nil, &config.Config{})
+	search := NewSearchService(emb, nil, nil, &config.Config{})
 
 	report, err := RunEval(WithEmbeddingKey(context.Background(), "k"), search, nil, evalDataset(200), 5, nil)
 	if report != nil || !errors.Is(err, ErrEmbeddingQuota) || !strings.HasPrefix(err.Error(), "Evaluation stopped: ") {
@@ -68,7 +68,7 @@ func TestRunEval_UsedUpQuotaStopsTheRun(t *testing.T) {
 func TestRunEval_NothingSearchedIsAFailure(t *testing.T) {
 	var hits atomic.Int32
 	emb := newOpenAIEmbedder(failingEmbedServer(t, http.StatusBadRequest, &hits), true)
-	search := NewSearchService(emb, nil, nil, nil, nil, &config.Config{})
+	search := NewSearchService(emb, nil, nil, &config.Config{})
 
 	report, err := RunEval(WithEmbeddingKey(context.Background(), "k"), search, nil, evalDataset(3), 5, nil)
 	if report != nil || err == nil || !strings.Contains(err.Error(), "No question could be searched: embedding failed: provider returned status 400") {

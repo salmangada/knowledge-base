@@ -9,7 +9,6 @@ const api = vi.hoisted(() => ({
   startOverDocument: vi.fn(),
   resummarizeDocument: vi.fn(),
   processPending: vi.fn(),
-  listProfiles: vi.fn(),
 }))
 vi.mock('../api/documents', () => api)
 vi.mock('../api/settings', () => ({ getSettings: vi.fn(), updateSettings: vi.fn() }))

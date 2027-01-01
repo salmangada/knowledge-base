@@ -124,7 +124,7 @@ func newSummaryFixture(model llm.Client, chunks []*models.Chunk) (*DocumentServi
 	if model != nil {
 		base[llm.ProviderOpenAI] = model
 	}
-	svc := NewDocumentService(nil, &memChunks{chunks: chunks}, nil, nil, nil, nil, nil, nil, base, nil, cfg)
+	svc := NewDocumentService(nil, &memChunks{chunks: chunks}, nil, nil, nil, nil, base, nil, cfg)
 	sums := newMemSummaries()
 	svc.SetSummaries(sums)
 	return svc, sums

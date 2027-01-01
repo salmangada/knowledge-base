@@ -9,6 +9,8 @@ const (
 	StepQuestions = "questions"
 	StepEmbed     = "embed"
 	StepSummarize = "summarize"
+	StepExtract   = "extract" // Graph: read things and connections
+	StepConnect   = "connect" // Graph: match them to what is known and save
 	StepFinalize  = "finalize"
 )
 

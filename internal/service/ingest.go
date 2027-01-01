@@ -8,6 +8,7 @@ package service
 //   - The pipeline is split into stages; each finished stage is saved, so a
 //     retry resumes after it instead of starting over:
 //       parse (or copy) → enrich (questions) → embed → finalize
+//     (files of a Graph section: see graph_stage.go)
 //   - A failed attempt is retried with backoff, up to ingestMaxAttempts;
 //     permanent errors (unsupported file, no text, rejected key) fail at once.
 //   - On shutdown a worker hands its document back; if the process dies, the
@@ -205,7 +206,7 @@ func (s *DocumentService) runClaimed(shutdown context.Context, doc *models.Docum
 		s.cleanupIfDeleted(outcome, doc)
 	case errors.As(err, &pause):
 		trace.Logf(ctx, "Paused %s: %s", doc.ID, pause.reason)
-		s.recordOutcome(outcome, doc, s.docRepo.PauseIngest(outcome, doc.ID, doc.LeaseToken, pause.reason))
+		s.recordOutcome(outcome, doc, s.docRepo.PauseIngest(outcome, doc.ID, doc.LeaseToken, pause.status(), pause.reason))
 	case shutdown.Err() != nil:
 		trace.Logf(ctx, "Handing %s back for the next start (stage %q)", doc.ID, doc.Stage)
 		s.recordOutcome(outcome, doc, s.docRepo.ReleaseIngest(outcome, doc.ID, doc.LeaseToken))
@@ -284,7 +285,7 @@ func (s *DocumentService) keepLease(ctx context.Context, doc *models.Document, l
 // writes.
 func (s *DocumentService) cleanupIfDeleted(ctx context.Context, doc *models.Document) {
 	if _, err := s.docRepo.GetByID(ctx, doc.ID); errors.Is(err, repository.ErrNotFound) {
-		_ = s.purgeDocumentData(ctx, doc) // failures are logged
+		s.purgeDeleted(ctx, doc)
 	}
 }
 
@@ -311,11 +312,22 @@ func isPermanent(err error) bool {
 // runStages runs the pipeline from the stage after doc.Stage. It is the
 // default DocumentService.process.
 func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) error {
+	inGraph, err := s.inGraph(ctx, doc)
+	if err != nil {
+		return err
+	}
 	if doc.Stage == models.StageNone {
 		// Start clean: an earlier attempt, or an earlier run of a reprocessed
 		// document, may have left chunks, vectors or graph data.
 		if err := s.purgeDocumentData(ctx, doc); err != nil {
 			return fmt.Errorf("failed to clear earlier chunks: %w", err)
+		}
+		if inGraph {
+			// Its people and companies stay until the new reading is saved, so
+			// that the owner's answers about them are kept.
+			if err := s.graph.Forget(ctx, doc.ID); err != nil {
+				return fmt.Errorf("failed to clear the earlier reading: %w", err)
+			}
 		}
 		// The same file may already be ready in another of the user's
 		// knowledge bases: copy its chunks and vectors instead.
@@ -340,7 +352,7 @@ func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) e
 			}
 		}
 	}
-	if doc.Stage == models.StageParsed {
+	if doc.Stage == models.StageParsed && !inGraph {
 		if err := s.step(ctx, doc, models.StepQuestions, func(ctx context.Context) error {
 			return s.enrichStage(ctx, doc)
 		}); err != nil {
@@ -350,13 +362,18 @@ func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) e
 			return err
 		}
 	}
-	if doc.Stage == models.StageEnriched {
+	if doc.Stage == models.StageEnriched || (inGraph && doc.Stage == models.StageParsed) {
 		if err := s.step(ctx, doc, models.StepEmbed, func(ctx context.Context) error {
 			return s.embedStage(ctx, doc)
 		}); err != nil {
 			return err
 		}
 		if err := s.advance(ctx, doc, models.StageEmbedded); err != nil {
+			return err
+		}
+	}
+	if inGraph {
+		if err := s.graphStages(ctx, doc); err != nil {
 			return err
 		}
 	}
@@ -376,7 +393,8 @@ func (s *DocumentService) runStages(ctx context.Context, doc *models.Document) e
 			return err
 		}
 	}
-	if doc.Stage == models.StageEmbedded || doc.Stage == models.StageSummarized {
+	switch doc.Stage {
+	case models.StageEmbedded, models.StageSummarized, models.StageConnected:
 		var chunkCount int
 		if err := s.step(ctx, doc, models.StepFinalize, func(ctx context.Context) error {
 			n, err := s.finalizeStage(ctx, doc)
@@ -621,7 +639,7 @@ func (s *DocumentService) enrichStage(ctx context.Context, doc *models.Document)
 			noteStep(ctx, "chunks", todo)
 			noteStep(ctx, "estimated_calls", calls)
 			return &pauseError{reason: fmt.Sprintf(
-				"Paused before generating questions: %d chunks need about %d model calls. Resume to go ahead.", todo, calls)}
+				repository.CostPause+"generating questions: %d chunks need about %d model calls. Resume to go ahead.", todo, calls)}
 		}
 	}
 	return s.enrichChunksWithQuestions(ctx, doc, chunks, func(batch []*models.Chunk) error {
@@ -746,37 +764,26 @@ func labelDimension(label string) int {
 }
 
 // pauseError pauses the document with reason, keeping its progress.
-type pauseError struct{ reason string }
+type pauseError struct {
+	reason   string
+	needsKey bool // it waits for a key, not for the owner's consent
+}
+
+func (e *pauseError) status() models.DocumentStatus {
+	if e.needsKey {
+		return models.DocStatusAwaitingKey
+	}
+	return models.DocStatusPaused
+}
 
 func (e *pauseError) Error() string { return e.reason }
 
-// finalizeStage rebuilds graph and resume data and returns the chunk count.
+// finalizeStage returns the chunk count of a processed document.
 func (s *DocumentService) finalizeStage(ctx context.Context, doc *models.Document) (int, error) {
 	chunks, err := s.chunkRepo.ListByDocumentID(ctx, doc.ID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to load chunks: %w", err)
 	}
-
-	hasModel := s.modelFor(ctx) != nil
-	if s.neo4j != nil && s.config.Neo4j.Enable && hasModel {
-		if err := s.neo4j.DeleteByDocumentID(ctx, doc.KnowledgeBaseID, doc.ID); err != nil {
-			trace.Logf(ctx, "Failed to clear earlier entities of %s: %v", doc.ID, err)
-		}
-		s.extractAndStoreEntities(ctx, doc, chunks)
-	} else {
-		trace.Logf(ctx, "Skipping entity extraction: neo4j_nil=%v, neo4j_enable=%v, model=%v",
-			s.neo4j == nil, s.config.Neo4j.Enable, hasModel)
-	}
-
-	if kb, err := s.kbRepo.GetByID(ctx, doc.KnowledgeBaseID); err == nil && kb.Type == "resume" {
-		if s.resumeProfileRepo != nil {
-			if err := s.resumeProfileRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
-				trace.Logf(ctx, "Failed to clear the earlier resume profile of %s: %v", doc.ID, err)
-			}
-		}
-		s.processResumeDocument(ctx, doc, chunks)
-	}
-
 	return len(chunks), nil
 }
 

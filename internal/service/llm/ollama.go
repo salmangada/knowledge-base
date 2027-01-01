@@ -34,6 +34,7 @@ type ollamaChatRequest struct {
 	Model    string              `json:"model"`
 	Messages []ollamaChatMessage `json:"messages"`
 	Stream   bool                `json:"stream"`
+	Format   json.RawMessage     `json:"format,omitempty"` // JSON schema of the reply
 	Options  *ollamaChatOptions  `json:"options,omitempty"`
 }
 
@@ -71,6 +72,9 @@ func (c *OllamaClient) Chat(ctx context.Context, messages []Message, opts Option
 		Model:    model,
 		Messages: ollamaMsgs,
 		Stream:   false,
+	}
+	if opts.JSONSchema != nil {
+		reqBody.Format = opts.JSONSchema.Schema
 	}
 
 	if opts.Temperature > 0 || opts.MaxTokens > 0 || opts.NumCtx > 0 {

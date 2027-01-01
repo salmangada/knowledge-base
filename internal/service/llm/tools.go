@@ -57,6 +57,7 @@ func Refused(err error) bool {
 	var apiErr *openai.APIError
 	var reqErr *openai.RequestError
 	var statusErr *StatusError
+	var geminiErr *GeminiError
 	switch {
 	case errors.As(err, &apiErr):
 		status = apiErr.HTTPStatusCode
@@ -64,6 +65,8 @@ func Refused(err error) bool {
 		status = reqErr.HTTPStatusCode
 	case errors.As(err, &statusErr):
 		status = statusErr.Status
+	case errors.As(err, &geminiErr) && !geminiErr.KeyRejected:
+		status = geminiErr.HTTPStatus
 	}
 	return status == http.StatusBadRequest || status == http.StatusNotFound || status == http.StatusUnprocessableEntity
 }

@@ -30,7 +30,7 @@ func fileRouter(t *testing.T, files map[string]string) *gin.Engine {
 	}
 	docs.docs["foreign"] = &models.Document{ID: "foreign", UserID: "B", FileName: "b.pdf", FilePath: filepath.Join(dir, "guide.pdf")}
 	docs.docs["gone"] = &models.Document{ID: "gone", UserID: "A", FileName: "gone.pdf", FilePath: filepath.Join(dir, "missing.pdf")}
-	svc := service.NewDocumentService(docs, &ownChunkRepo{}, &ownKBRepo{}, nil, nil, nil, nil, nil,
+	svc := service.NewDocumentService(docs, &ownChunkRepo{}, &ownKBRepo{}, nil, nil, nil,
 		map[llm.Provider]llm.Client{}, &fakeKeys{}, &config.Config{})
 	r := gin.New()
 	r.Use(func(c *gin.Context) { c.Set("userID", "A") })

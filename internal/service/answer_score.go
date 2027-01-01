@@ -234,7 +234,7 @@ func (s *ChatService) gradeAnswer(ctx context.Context, userID string, q evaldata
 
 	req := &ChatRequest{Query: q.Query, KnowledgeBaseIDs: kbIDs}
 	req.Provider, req.Model = applyPreferences(ctx, s.llmClients, req.Provider, req.Model)
-	pCtx := &chatPipelineContext{request: req, userID: userID, kbType: s.kbType(ctx, kbIDs), eventBus: event.NewEventBus()}
+	pCtx := &chatPipelineContext{request: req, userID: userID, eventBus: event.NewEventBus()}
 	if err := s.answer(ctx, pCtx); err != nil {
 		return fail("answer", err)
 	}

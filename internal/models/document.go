@@ -12,7 +12,7 @@ const (
 	DocStatusProcessing DocumentStatus = "processing"
 	DocStatusReady      DocumentStatus = "ready"
 	DocStatusFailed     DocumentStatus = "failed"
-	// DocStatusAwaitingKey marks an upload that is waiting for the owner to add an embedding key.
+	// DocStatusAwaitingKey marks a document that is waiting for the owner to add a key.
 	DocStatusAwaitingKey DocumentStatus = "awaiting_key"
 	// DocStatusPaused: not processed until resumed; error_message gives the reason.
 	DocStatusPaused DocumentStatus = "paused"
@@ -34,7 +34,7 @@ type Document struct {
 	ErrorMessage string         `db:"error_message" json:"error_message,omitempty"`
 	ChunkCount   int            `db:"chunk_count" json:"chunk_count"`
 	// LLMCalls counts the model calls of the document's latest processing
-	// (questions, summary, resume profile, graph entities), retries included.
+	// (questions, summary, graph), retries included.
 	LLMCalls int `db:"llm_calls" json:"llm_calls"`
 	// Summary is written at ingest (migration 000011); "" until then.
 	Summary string `db:"summary" json:"summary,omitempty"`
@@ -68,6 +68,9 @@ const (
 	// StageSummarized: the summary stage ran (it may have written no summary,
 	// e.g. without a model): finalize next.
 	StageSummarized IngestStage = "summarized"
+	// Files of a Graph section go from embedded to these instead.
+	StageExtracted IngestStage = "extracted" // read by the model: match and save next
+	StageConnected IngestStage = "connected" // in the graph: finalize next
 )
 
 // DocumentSection is the summary of one section of a document: chunks

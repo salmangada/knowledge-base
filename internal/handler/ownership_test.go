@@ -93,17 +93,6 @@ func (r *ownKBRepo) Update(context.Context, *models.KnowledgeBase) error  { r.up
 func (r *ownKBRepo) Delete(context.Context, string) error                 { r.deleted++; return nil }
 func (r *ownKBRepo) IncrementDocCount(context.Context, string, int) error { return nil }
 
-type ownProfileRepo struct {
-	repository.ResumeProfileRepository
-}
-
-func (ownProfileRepo) GetByDocumentID(_ context.Context, docID string) (*models.ResumeProfile, error) {
-	return &models.ResumeProfile{DocumentID: docID, KnowledgeBaseID: "kbA"}, nil
-}
-func (ownProfileRepo) ListByKnowledgeBaseID(context.Context, string) ([]*models.ResumeProfile, error) {
-	return nil, nil
-}
-
 func doReq(r *gin.Engine, method, path string, body []byte, ctype string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(method, path, bytes.NewReader(body))
@@ -122,15 +111,15 @@ func TestOwnership_OtherUser404(t *testing.T) {
 	}}
 	chunks := &ownChunkRepo{}
 	kbRepo := &ownKBRepo{kbs: map[string]*models.KnowledgeBase{
-		"kbA": {ID: "kbA", UserID: "A", Type: "resume"},
+		"kbA": {ID: "kbA", UserID: "A", Type: models.KBTypeGeneral},
 	}}
 	cfg := &config.Config{}
 	cfg.Storage.UploadDir = dir
 	keys := &fakeKeys{ready: service.Readiness{Embedding: true}}
-	docSvc := service.NewDocumentService(docs, chunks, kbRepo, nil, nil, nil, nil, nil,
+	docSvc := service.NewDocumentService(docs, chunks, kbRepo, nil, nil, nil,
 		map[llm.Provider]llm.Client{}, keys, cfg)
 	dh := NewDocumentHandler(docSvc)
-	kh := NewKnowledgeBaseHandler(kbRepo, ownProfileRepo{}, docSvc)
+	kh := NewKnowledgeBaseHandler(kbRepo, docSvc)
 
 	// The caller is user B; everything belongs to user A.
 	r := gin.New()
@@ -140,10 +129,8 @@ func TestOwnership_OtherUser404(t *testing.T) {
 	r.GET("/knowledge-bases/:id", kh.Get)
 	r.PUT("/knowledge-bases/:id", kh.Update)
 	r.DELETE("/knowledge-bases/:id", kh.Delete)
-	r.GET("/knowledge-bases/:id/profiles", kh.ListProfiles)
 	r.GET("/documents/:id", dh.Get)
 	r.GET("/documents/:id/chunks", dh.GetChunks)
-	r.GET("/documents/:id/profile", kh.GetDocumentProfile)
 	r.DELETE("/documents/:id", dh.Delete)
 	r.POST("/documents/:id/process", dh.Process)
 	r.POST("/documents/:id/pause", dh.Pause)
@@ -167,7 +154,6 @@ func TestOwnership_OtherUser404(t *testing.T) {
 		{"list", "GET", "/knowledge-bases/kbA/documents", nil, ""},
 		{"get doc", "GET", "/documents/dA", nil, ""},
 		{"chunks", "GET", "/documents/dA/chunks", nil, ""},
-		{"doc profile", "GET", "/documents/dA/profile", nil, ""},
 		{"delete doc", "DELETE", "/documents/dA", nil, ""},
 		{"process", "POST", "/documents/dA/process", nil, ""},
 		{"pause", "POST", "/documents/dA/pause", nil, ""},
@@ -178,7 +164,6 @@ func TestOwnership_OtherUser404(t *testing.T) {
 		{"get kb", "GET", "/knowledge-bases/kbA", nil, ""},
 		{"update kb", "PUT", "/knowledge-bases/kbA", []byte(`{"name":"x"}`), "application/json"},
 		{"delete kb", "DELETE", "/knowledge-bases/kbA", nil, ""},
-		{"kb profiles", "GET", "/knowledge-bases/kbA/profiles", nil, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,7 +195,7 @@ func TestProcessRoutes_StatusCodes(t *testing.T) {
 	}}
 	keys := &fakeKeys{ready: service.Readiness{}}
 	kbRepo := &ownKBRepo{kbs: map[string]*models.KnowledgeBase{"kbA": {ID: "kbA", UserID: "A"}}}
-	svc := service.NewDocumentService(docs, &ownChunkRepo{}, kbRepo, nil, nil, nil, nil, nil,
+	svc := service.NewDocumentService(docs, &ownChunkRepo{}, kbRepo, nil, nil, nil,
 		map[llm.Provider]llm.Client{}, keys, &config.Config{})
 	dh := NewDocumentHandler(svc)
 	r := gin.New()

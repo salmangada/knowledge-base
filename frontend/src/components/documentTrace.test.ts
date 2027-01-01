@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { IngestStep } from '../types'
-import { currentActivity, formatDuration, queueWait, stepFacts, traceSpan } from './documentTrace'
+import { currentActivity, formatDuration, nextStep, queueWait, stepFacts, traceSpan } from './documentTrace'
 
 const step = (over: Partial<IngestStep>): IngestStep => ({
   stage: 'parse', attempt: 1, started_at: '2026-12-30T08:22:07Z', duration_ms: 1000, status: 'ok', ...over,
@@ -84,5 +84,21 @@ describe('paused steps', () => {
   })
   it('a paused document has no live activity', () => {
     expect(currentActivity({ status: 'paused', stage: 'parsed' })).toBeNull()
+  })
+})
+
+describe('files of a Graph section', () => {
+  it('names their own steps', () => {
+    expect(['', 'parsed', 'embedded', 'extracted', 'connected'].map((stage) => nextStep(stage, true)))
+      .toEqual(['Parsing', 'Embedding', 'Finding people and things', 'Connecting', 'Finishing'])
+    expect(nextStep('parsed')).toBe('Generating questions')
+    expect(currentActivity({ status: 'processing', stage: 'parsed' }, { chunks: 4, embedded: 1, with_questions: 0 }, true))
+      .toEqual({ label: 'Embedding', done: 1, total: 4 })
+  })
+  it('says what was found and left out', () => {
+    expect(stepFacts(step({
+      stage: 'extract', model_calls: 1,
+      detail: { things: 14, connections: 1200, model: 'some-model', provider: 'openai', left_out: { 'names no line of the document': 2 } },
+    }))).toEqual(['14 people and things', '1,200 connections', 'left out 2: names no line of the document', 'some-model', '1 model call'])
   })
 })

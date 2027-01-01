@@ -134,6 +134,25 @@ func TestCreate_RejectsOtherUsersKB(t *testing.T) {
 	}
 }
 
+func TestCreate_RejectsOwnGraphSection(t *testing.T) {
+	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom("", stubSearch{}))
+	f.svc.kbs = graphSection{}
+	_, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery, SourcesMode: "kb", KBIDs: []string{"s1"}})
+	var ve *ValidationError
+	if !errors.As(err, &ve) || ve.Msg != "Unknown knowledge base" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// graphSection answers every id with a section of Graph owned by u1.
+type graphSection struct {
+	repository.KnowledgeBaseRepository
+}
+
+func (graphSection) GetByID(_ context.Context, id string) (*models.KnowledgeBase, error) {
+	return &models.KnowledgeBase{ID: id, UserID: "u1", Type: models.KBTypeGraph}, nil
+}
+
 func TestCreate_KBOnlyWithoutWebEngine(t *testing.T) {
 	f := newSvc(t, []string{"openai"}, websearch.NewRegistryFrom(""))
 	rep, err := f.svc.Create(userCtx(f.reg), "u1", CreateInput{Query: goodQuery, SourcesMode: "kb", KBIDs: []string{"kb1"}})

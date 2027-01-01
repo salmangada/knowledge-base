@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -30,21 +31,20 @@ type DocumentService struct {
 	// running maps a document ID to the *workerStop of this process's worker on it.
 	running sync.Map
 
-	docRepo           repository.DocumentRepository
-	chunkRepo         repository.ChunkRepository
-	kbRepo            repository.KnowledgeBaseRepository
-	resumeProfileRepo repository.ResumeProfileRepository
+	docRepo   repository.DocumentRepository
+	chunkRepo repository.ChunkRepository
+	kbRepo    repository.KnowledgeBaseRepository
 	// summaries stores document and section summaries (SetSummaries); nil
 	// turns the summary stage off.
 	summaries repository.SummaryRepository
 	docReader *DocReaderClient
 	embedding *EmbeddingService
 	qdrant    *vectorstore.QdrantStore
-	neo4j     *vectorstore.Neo4jStore
 	base      map[llm.Provider]llm.Client // server-level clients (Ollama only)
 	keys      userKeys
 	config    *config.Config
 	files     storage.Store
+	graph     graphBuilder // SetGraph; nil leaves Graph out
 
 	// process runs the pipeline for one claimed document (runStages); tests
 	// replace it.
@@ -75,35 +75,33 @@ var (
 	ErrDocNotReady = errors.New("Only a ready document can be summarized again")
 	// ErrSummariesOff: summaries are turned off for the server or the user.
 	ErrSummariesOff = errors.New("Summaries are turned off in Settings")
+	// ErrNoSummaryInGraph: files of a Graph section are not summarized.
+	ErrNoSummaryInGraph = errors.New("Files in Graph have no summary")
 )
 
 func NewDocumentService(
 	docRepo repository.DocumentRepository,
 	chunkRepo repository.ChunkRepository,
 	kbRepo repository.KnowledgeBaseRepository,
-	resumeProfileRepo repository.ResumeProfileRepository,
 	docReader *DocReaderClient,
 	embedding *EmbeddingService,
 	qdrant *vectorstore.QdrantStore,
-	neo4j *vectorstore.Neo4jStore,
 	base map[llm.Provider]llm.Client,
 	keys userKeys,
 	cfg *config.Config,
 ) *DocumentService {
 	local := storage.Local{Dir: cfg.Storage.UploadDir}
 	s := &DocumentService{
-		files:             storage.Router{Default: local, Local: local},
-		docRepo:           docRepo,
-		chunkRepo:         chunkRepo,
-		kbRepo:            kbRepo,
-		resumeProfileRepo: resumeProfileRepo,
-		docReader:         docReader,
-		embedding:         embedding,
-		qdrant:            qdrant,
-		neo4j:             neo4j,
-		base:              base,
-		keys:              keys,
-		config:            cfg,
+		files:     storage.Router{Default: local, Local: local},
+		docRepo:   docRepo,
+		chunkRepo: chunkRepo,
+		kbRepo:    kbRepo,
+		docReader: docReader,
+		embedding: embedding,
+		qdrant:    qdrant,
+		base:      base,
+		keys:      keys,
+		config:    cfg,
 	}
 	s.process = s.runStages
 	s.wake = func() {}
@@ -151,49 +149,73 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 	if err := s.ownedKB(ctx, userID, kbID); err != nil {
 		return nil, err
 	}
+	return s.add(ctx, userID, s.knowledgeBasePlace(kbID), newFile{header.Filename, header.Size, header.Header.Get("Content-Type"), file})
+}
+
+// place is where files are added: a knowledge base or a Graph section.
+type place struct {
+	id      string
+	noun    string // in messages
+	maxDocs int    // 0 means no limit
+}
+
+func (s *DocumentService) knowledgeBasePlace(id string) place {
+	return place{id: id, noun: "knowledge base", maxDocs: s.config.Storage.MaxDocsPerKB}
+}
+
+// newFile is a file to add.
+type newFile struct {
+	name        string
+	size        int64
+	contentType string
+	content     io.Reader
+}
+
+// add stores a file and queues it. The caller has checked the owner.
+func (s *DocumentService) add(ctx context.Context, userID string, to place, file newFile) (*models.Document, error) {
 	readiness, err := s.keys.Readiness(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load settings: %w", err)
 	}
-	if strings.EqualFold(filepath.Ext(header.Filename), ".doc") {
+	if strings.EqualFold(filepath.Ext(file.name), ".doc") {
 		return nil, fmt.Errorf("%w: old Word files (.doc) can't be read; save it as .docx and upload that", ErrInvalidUpload)
 	}
-	if detectFileType(header.Filename) == "unknown" {
-		return nil, fmt.Errorf("%w: unsupported file type %q", ErrInvalidUpload, filepath.Ext(header.Filename))
+	if detectFileType(file.name) == "unknown" {
+		return nil, fmt.Errorf("%w: unsupported file type %q", ErrInvalidUpload, filepath.Ext(file.name))
 	}
-	if maxMB := s.config.Storage.MaxFileSizeMB; maxMB > 0 && header.Size > int64(maxMB)<<20 {
+	if maxMB := s.config.Storage.MaxFileSizeMB; maxMB > 0 && file.size > int64(maxMB)<<20 {
 		return nil, fmt.Errorf("%w: file is larger than %d MB", ErrInvalidUpload, maxMB)
 	}
 
 	// Reject an upload that cannot fit before storing it. CreateChecked
 	// checks again, atomically, once the file is saved.
-	limits := s.uploadLimits()
-	if err := s.docRepo.CheckUploadLimits(ctx, userID, kbID, header.Size, limits); err != nil {
-		return nil, s.limitError(err)
+	limits := s.uploadLimits(to)
+	if err := s.docRepo.CheckUploadLimits(ctx, userID, to.id, file.size, limits); err != nil {
+		return nil, s.limitError(err, to)
 	}
 
 	fileID := uuid.New().String()
-	ext := filepath.Ext(header.Filename)
+	ext := filepath.Ext(file.name)
 	// Object keys group files per user and knowledge base; local storage keeps
 	// only the file name part.
-	key := userID + "/" + kbID + "/" + fileID + strings.ToLower(ext)
+	key := userID + "/" + to.id + "/" + fileID + strings.ToLower(ext)
 	// Hash the file while it is saved, so it is read only once.
 	hasher := sha256.New()
-	filePath, err := s.files.Put(ctx, key, io.TeeReader(file, hasher), header.Size, header.Header.Get("Content-Type"))
+	filePath, err := s.files.Put(ctx, key, io.TeeReader(file.content, hasher), file.size, file.contentType)
 	if err != nil {
 		return nil, fmt.Errorf("failed to save file: %w", err)
 	}
 
-	fileType := detectFileType(header.Filename)
+	fileType := detectFileType(file.name)
 
 	doc := &models.Document{
 		ID:              fileID,
-		KnowledgeBaseID: kbID,
+		KnowledgeBaseID: to.id,
 		UserID:          userID,
-		Title:           strings.TrimSuffix(header.Filename, ext),
-		FileName:        header.Filename,
+		Title:           strings.TrimSuffix(file.name, ext),
+		FileName:        file.name,
 		FileType:        fileType,
-		FileSize:        header.Size,
+		FileSize:        file.size,
 		FilePath:        filePath,
 		ContentHash:     hex.EncodeToString(hasher.Sum(nil)),
 		Status:          models.DocStatusPending,
@@ -213,9 +235,9 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 			if resumable(dup.Existing.Status) && doc.Status == models.DocStatusPending {
 				return s.resume(ctx, dup.Existing)
 			}
-			return nil, &DuplicateDocumentError{Existing: dup.Existing}
+			return nil, &DuplicateDocumentError{Existing: dup.Existing, In: to.noun}
 		}
-		if lerr := s.limitError(err); lerr != err {
+		if lerr := s.limitError(err, to); lerr != err {
 			return nil, lerr
 		}
 		return nil, fmt.Errorf("failed to save document record: %w", err)
@@ -228,30 +250,31 @@ func (s *DocumentService) Upload(ctx context.Context, userID, kbID string, file 
 	return doc, nil
 }
 
-// DuplicateDocumentError means the knowledge base already holds this file.
-// Existing is that document.
+// DuplicateDocumentError means the knowledge base or section already holds
+// this file. Existing is that document.
 type DuplicateDocumentError struct {
 	Existing *models.Document
+	In       string // "knowledge base" or "section"
 }
 
 func (e *DuplicateDocumentError) Error() string {
-	return fmt.Sprintf("This file is already in this knowledge base as %q", e.Existing.Title)
+	return fmt.Sprintf("This file is already in this %s as %q", cmp.Or(e.In, "knowledge base"), e.Existing.Title)
 }
 
 // uploadLimits are the configured limits in the form the repository takes.
-func (s *DocumentService) uploadLimits() repository.UploadLimits {
+func (s *DocumentService) uploadLimits(to place) repository.UploadLimits {
 	return repository.UploadLimits{
-		MaxDocsPerKB:    s.config.Storage.MaxDocsPerKB,
+		MaxDocsPerKB:    to.maxDocs,
 		MaxBytesPerUser: int64(s.config.Storage.MaxStorageMBPerUser) << 20,
 	}
 }
 
 // limitError turns a repository limit error into an invalid-upload error the
 // user can read; other errors are returned unchanged.
-func (s *DocumentService) limitError(err error) error {
+func (s *DocumentService) limitError(err error, to place) error {
 	switch {
 	case errors.Is(err, repository.ErrKBDocLimit):
-		return fmt.Errorf("%w: this knowledge base already has the maximum of %d documents", ErrInvalidUpload, s.config.Storage.MaxDocsPerKB)
+		return fmt.Errorf("%w: this %s already has the maximum of %d documents", ErrInvalidUpload, to.noun, to.maxDocs)
 	case errors.Is(err, repository.ErrUserStorageLimit):
 		return fmt.Errorf("%w: this file would take you over your %d MB storage limit", ErrInvalidUpload, s.config.Storage.MaxStorageMBPerUser)
 	}
@@ -362,6 +385,11 @@ func (s *DocumentService) Resummarize(ctx context.Context, userID, docID string)
 	if !s.summariesEnabled() || !s.userWantsSummaries(ctx, userID) {
 		return nil, ErrSummariesOff
 	}
+	if inGraph, err := s.inGraph(ctx, doc); err != nil {
+		return nil, err
+	} else if inGraph {
+		return nil, ErrNoSummaryInGraph
+	}
 	readiness, err := s.keys.Readiness(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load settings: %w", err)
@@ -369,7 +397,7 @@ func (s *DocumentService) Resummarize(ctx context.Context, userID, docID string)
 	if err := readiness.Require(CapEmbedding, CapModel); err != nil {
 		return nil, err
 	}
-	ok, err := s.docRepo.RedoSummary(ctx, doc.ID)
+	ok, err := s.docRepo.RedoAfterEmbedding(ctx, doc.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -385,11 +413,13 @@ func (s *DocumentService) Resummarize(ctx context.Context, userID, docID string)
 }
 
 // ProcessPending starts every awaiting_key document of the user (optionally
-// within one knowledge base) and returns how many were started.
+// within one knowledge base or section) and returns how many were started.
 func (s *DocumentService) ProcessPending(ctx context.Context, userID, kbID string) (int, error) {
 	if kbID != "" {
-		if err := s.ownedKB(ctx, userID, kbID); err != nil {
+		if kb, err := ownedPlace(ctx, s.kbRepo, userID, kbID); err != nil {
 			return 0, err
+		} else if kb == nil {
+			return 0, ErrKBNotFound
 		}
 	}
 	readiness, err := s.keys.Readiness(ctx, userID)
@@ -405,7 +435,7 @@ func (s *DocumentService) ProcessPending(ctx context.Context, userID, kbID strin
 	}
 	started := 0
 	for _, doc := range docs {
-		ok, err := s.docRepo.SetStatusIf(ctx, doc.ID,
+		ok, err := s.docRepo.ResumeIf(ctx, doc.ID,
 			[]models.DocumentStatus{models.DocStatusAwaitingKey}, models.DocStatusPending)
 		if err != nil {
 			return started, err
@@ -571,405 +601,6 @@ func cloneChunks(src []*models.Chunk, doc *models.Document) (chunks []*models.Ch
 	return chunks, srcOf
 }
 
-// processResumeDocument extracts structured resume data and creates resume-specific Neo4j entities.
-func (s *DocumentService) processResumeDocument(ctx context.Context, doc *models.Document, chunks []*models.Chunk) {
-	model := s.modelFor(ctx)
-	if model == nil || s.resumeProfileRepo == nil {
-		return
-	}
-
-	trace.Logf(ctx, "Processing resume document: %s", doc.FileName)
-
-	// Combine all chunk contents (resumes are typically short)
-	var combinedText strings.Builder
-	for _, chunk := range chunks {
-		combinedText.WriteString(chunk.Content)
-		combinedText.WriteString("\n\n")
-	}
-
-	// Extract structured resume data via LLM
-	prompt := strings.Replace(s.config.Prompts.ResumeExtraction, "{{.Text}}", combinedText.String(), 1)
-	resp, err := model.Chat(ctx, []llm.Message{
-		{Role: "user", Content: prompt},
-	}, llm.Options{Temperature: 0.1, MaxTokens: 4096})
-	if err != nil {
-		trace.Logf(ctx, "Resume extraction failed: %v", err)
-		return
-	}
-
-	// Parse the structured response
-	profile := parseResumeProfile(resp, doc.ID, doc.KnowledgeBaseID)
-	if profile == nil {
-		trace.Logf(ctx, "Failed to parse resume profile from LLM response")
-		return
-	}
-
-	// Store in resume_profiles table
-	if err := s.resumeProfileRepo.Create(ctx, profile); err != nil {
-		trace.Logf(ctx, "Failed to store resume profile: %v", err)
-		return
-	}
-	trace.Logf(ctx, "Stored resume profile for candidate: %s (doc: %s)", profile.CandidateName, doc.ID)
-
-	// Create resume-specific Neo4j entities with typed relationships
-	if s.neo4j != nil && s.config.Neo4j.Enable {
-		s.extractResumeEntities(ctx, doc, profile)
-	}
-}
-
-// resumeExtracted is the expected JSON structure from the LLM resume
-// extraction. Models do not always follow the requested types (a year comes
-// back as 2022, a phone number as a number, skills as one string), so every
-// field accepts the near-miss shapes instead of failing the whole profile.
-type resumeExtracted struct {
-	CandidateName flexString  `json:"candidate_name"`
-	Email         flexString  `json:"email"`
-	Phone         flexString  `json:"phone"`
-	Summary       flexString  `json:"summary"`
-	Skills        flexStrings `json:"skills"`
-	Experience    []struct {
-		Company     flexString `json:"company"`
-		Role        flexString `json:"role"`
-		Duration    flexString `json:"duration"`
-		Description flexString `json:"description"`
-	} `json:"experience"`
-	Education []struct {
-		Institution flexString `json:"institution"`
-		Degree      flexString `json:"degree"`
-		Year        flexString `json:"year"`
-	} `json:"education"`
-	Certifications flexStrings `json:"certifications"`
-}
-
-// flexString decodes a JSON string, number or boolean as text; null and any
-// other shape (object, array) decode as "". It encodes as a plain string.
-type flexString string
-
-func (f *flexString) UnmarshalJSON(b []byte) error {
-	raw := strings.TrimSpace(string(b))
-	switch {
-	case raw == "null" || raw == "":
-		*f = ""
-	case raw[0] == '"':
-		var s string
-		if err := json.Unmarshal(b, &s); err != nil {
-			return err
-		}
-		*f = flexString(strings.TrimSpace(s))
-	case raw[0] == '{' || raw[0] == '[':
-		*f = ""
-	default: // number or boolean: keep its literal text (2022, 3.5, true)
-		*f = flexString(raw)
-	}
-	return nil
-}
-
-// flexStrings decodes a JSON array of scalars, or a single comma-separated
-// string, as a list of non-empty strings. It encodes as a JSON string array.
-type flexStrings []string
-
-func (f *flexStrings) UnmarshalJSON(b []byte) error {
-	raw := strings.TrimSpace(string(b))
-	var out []string
-	switch {
-	case raw == "null" || raw == "":
-	case raw[0] == '[':
-		var items []flexString
-		if err := json.Unmarshal(b, &items); err != nil {
-			return err
-		}
-		for _, it := range items {
-			if it != "" {
-				out = append(out, string(it))
-			}
-		}
-	default:
-		var one flexString
-		if err := json.Unmarshal(b, &one); err != nil {
-			return err
-		}
-		for _, part := range strings.Split(string(one), ",") {
-			if part = strings.TrimSpace(part); part != "" {
-				out = append(out, part)
-			}
-		}
-	}
-	*f = out
-	return nil
-}
-
-func parseResumeProfile(response string, documentID, kbID string) *models.ResumeProfile {
-	response = strings.TrimSpace(response)
-
-	// Remove markdown code blocks if present
-	response = strings.TrimPrefix(response, "```json")
-	response = strings.TrimPrefix(response, "```")
-	response = strings.TrimSuffix(response, "```")
-	response = strings.TrimSpace(response)
-
-	// Find JSON object
-	start := strings.Index(response, "{")
-	end := strings.LastIndex(response, "}")
-	if start == -1 || end == -1 || end <= start {
-		log.Printf("Resume extraction response has no JSON object")
-		return nil
-	}
-	jsonStr := response[start : end+1]
-
-	var extracted resumeExtracted
-	if err := json.Unmarshal([]byte(jsonStr), &extracted); err != nil {
-		log.Printf("Failed to parse resume JSON: %v", err)
-		return nil
-	}
-
-	if extracted.CandidateName == "" {
-		log.Printf("Resume extraction returned empty candidate name")
-		return nil
-	}
-
-	// Marshal structured fields to JSON strings for DB storage
-	skillsJSON, _ := json.Marshal(extracted.Skills)
-	expJSON, _ := json.Marshal(extracted.Experience)
-	eduJSON, _ := json.Marshal(extracted.Education)
-	certJSON, _ := json.Marshal(extracted.Certifications)
-	rawJSON, _ := json.Marshal(extracted)
-
-	return &models.ResumeProfile{
-		ID:              uuid.New().String(),
-		DocumentID:      documentID,
-		KnowledgeBaseID: kbID,
-		CandidateName:   string(extracted.CandidateName),
-		Email:           string(extracted.Email),
-		Phone:           string(extracted.Phone),
-		Summary:         string(extracted.Summary),
-		Skills:          string(skillsJSON),
-		Experience:      string(expJSON),
-		Education:       string(eduJSON),
-		Certifications:  string(certJSON),
-		RawExtracted:    string(rawJSON),
-	}
-}
-
-// extractResumeEntities creates typed Neo4j entities from structured resume data
-func (s *DocumentService) extractResumeEntities(ctx context.Context, doc *models.Document, profile *models.ResumeProfile) {
-	trace.Logf(ctx, "Creating resume Neo4j entities for: %s", profile.CandidateName)
-
-	// Create the candidate entity
-	entities := []*vectorstore.GraphEntity{
-		{
-			Name:        profile.CandidateName,
-			Type:        "candidate",
-			Description: profile.Summary,
-			DocumentID:  doc.ID,
-		},
-	}
-
-	// Parse skills and create skill entities
-	var skills []string
-	json.Unmarshal([]byte(profile.Skills), &skills)
-	for _, skill := range skills {
-		entities = append(entities, &vectorstore.GraphEntity{
-			Name:       skill,
-			Type:       "skill",
-			DocumentID: doc.ID,
-		})
-	}
-
-	// Parse experience and create company entities
-	var experience []struct {
-		Company     string `json:"company"`
-		Role        string `json:"role"`
-		Duration    string `json:"duration"`
-		Description string `json:"description"`
-	}
-	json.Unmarshal([]byte(profile.Experience), &experience)
-	for _, exp := range experience {
-		if exp.Company != "" {
-			entities = append(entities, &vectorstore.GraphEntity{
-				Name:        exp.Company,
-				Type:        "company",
-				Description: fmt.Sprintf("%s (%s)", exp.Role, exp.Duration),
-				DocumentID:  doc.ID,
-			})
-		}
-	}
-
-	// Parse education and create institution entities
-	var education []struct {
-		Institution string `json:"institution"`
-		Degree      string `json:"degree"`
-		Year        string `json:"year"`
-	}
-	json.Unmarshal([]byte(profile.Education), &education)
-	for _, edu := range education {
-		if edu.Institution != "" {
-			entities = append(entities, &vectorstore.GraphEntity{
-				Name:        edu.Institution,
-				Type:        "institution",
-				Description: fmt.Sprintf("%s (%s)", edu.Degree, edu.Year),
-				DocumentID:  doc.ID,
-			})
-		}
-	}
-
-	// Store all entities
-	if err := s.neo4j.AddEntities(ctx, doc.KnowledgeBaseID, entities); err != nil {
-		trace.Logf(ctx, "Failed to store resume entities in Neo4j: %v", err)
-		return
-	}
-
-	// Create typed relationships
-	var relations []*vectorstore.GraphRelation
-
-	for _, skill := range skills {
-		relations = append(relations, &vectorstore.GraphRelation{
-			SourceName: profile.CandidateName,
-			TargetName: skill,
-			Relation:   "HAS_SKILL",
-		})
-	}
-
-	for _, exp := range experience {
-		if exp.Company != "" {
-			relations = append(relations, &vectorstore.GraphRelation{
-				SourceName:  profile.CandidateName,
-				TargetName:  exp.Company,
-				Relation:    "WORKED_AT",
-				Description: fmt.Sprintf("%s (%s)", exp.Role, exp.Duration),
-			})
-		}
-	}
-
-	for _, edu := range education {
-		if edu.Institution != "" {
-			relations = append(relations, &vectorstore.GraphRelation{
-				SourceName:  profile.CandidateName,
-				TargetName:  edu.Institution,
-				Relation:    "STUDIED_AT",
-				Description: fmt.Sprintf("%s (%s)", edu.Degree, edu.Year),
-			})
-		}
-	}
-
-	// Parse certifications
-	var certifications []string
-	json.Unmarshal([]byte(profile.Certifications), &certifications)
-	for _, cert := range certifications {
-		entities = append(entities, &vectorstore.GraphEntity{
-			Name:       cert,
-			Type:       "certification",
-			DocumentID: doc.ID,
-		})
-		relations = append(relations, &vectorstore.GraphRelation{
-			SourceName: profile.CandidateName,
-			TargetName: cert,
-			Relation:   "HAS_CERTIFICATION",
-		})
-	}
-
-	// Store certification entities (they were appended but not yet stored)
-	if len(certifications) > 0 {
-		certEntities := make([]*vectorstore.GraphEntity, 0, len(certifications))
-		for _, cert := range certifications {
-			certEntities = append(certEntities, &vectorstore.GraphEntity{
-				Name:       cert,
-				Type:       "certification",
-				DocumentID: doc.ID,
-			})
-		}
-		if err := s.neo4j.AddEntities(ctx, doc.KnowledgeBaseID, certEntities); err != nil {
-			trace.Logf(ctx, "Failed to store certification entities: %v", err)
-		}
-	}
-
-	if len(relations) > 0 {
-		if err := s.neo4j.AddTypedRelations(ctx, doc.KnowledgeBaseID, relations); err != nil {
-			trace.Logf(ctx, "Failed to store resume relations in Neo4j: %v", err)
-		} else {
-			trace.Logf(ctx, "Stored %d typed relations for candidate %s", len(relations), profile.CandidateName)
-		}
-	}
-}
-
-func (s *DocumentService) extractAndStoreEntities(ctx context.Context, doc *models.Document, chunks []*models.Chunk) {
-	model := s.modelFor(ctx)
-	if model == nil {
-		return
-	}
-	trace.Logf(ctx, "Extracting entities for document: %s", doc.FileName)
-
-	// Combine a sample of chunks for entity extraction
-	var combinedText strings.Builder
-	maxChunks := 10
-	if len(chunks) < maxChunks {
-		maxChunks = len(chunks)
-	}
-	for i := 0; i < maxChunks; i++ {
-		combinedText.WriteString(chunks[i].Content)
-		combinedText.WriteString("\n\n")
-	}
-
-	prompt := strings.Replace(s.config.Prompts.EntityExtraction, "{{.Text}}", combinedText.String(), 1)
-
-	resp, err := model.Chat(ctx, []llm.Message{
-		{Role: "user", Content: prompt},
-	}, llm.Options{Temperature: 0.1, MaxTokens: 2048})
-	if err != nil {
-		trace.Logf(ctx, "Entity extraction failed: %v", err)
-		return
-	}
-
-	// Parse entities from response
-	entities := parseEntities(resp, doc.ID, chunks)
-	if len(entities) > 0 {
-		if err := s.neo4j.AddEntities(ctx, doc.KnowledgeBaseID, entities); err != nil {
-			trace.Logf(ctx, "Failed to store entities in neo4j: %v", err)
-		} else {
-			trace.Logf(ctx, "Stored %d entities in neo4j for document %s", len(entities), doc.ID)
-		}
-	}
-}
-
-func parseEntities(response string, documentID string, chunks []*models.Chunk) []*vectorstore.GraphEntity {
-	// Try to extract JSON array from response
-	response = strings.TrimSpace(response)
-	start := strings.Index(response, "[")
-	end := strings.LastIndex(response, "]")
-	if start == -1 || end == -1 || end <= start {
-		return nil
-	}
-	jsonStr := response[start : end+1]
-
-	var rawEntities []struct {
-		Name        string `json:"name"`
-		Type        string `json:"type"`
-		Description string `json:"description"`
-	}
-
-	if err := json.Unmarshal([]byte(jsonStr), &rawEntities); err != nil {
-		log.Printf("Failed to parse entities JSON: %v", err)
-		return nil
-	}
-
-	chunkIDs := make([]string, 0, len(chunks))
-	for _, c := range chunks {
-		chunkIDs = append(chunkIDs, c.ID)
-	}
-
-	entities := make([]*vectorstore.GraphEntity, 0, len(rawEntities))
-	for _, e := range rawEntities {
-		entities = append(entities, &vectorstore.GraphEntity{
-			Name:        e.Name,
-			Type:        e.Type,
-			Description: e.Description,
-			DocumentID:  documentID,
-			ChunkIDs:    chunkIDs,
-		})
-	}
-
-	return entities
-}
-
 func (s *DocumentService) List(ctx context.Context, userID, kbID string, page, pageSize int) ([]*models.Document, int64, error) {
 	if err := s.ownedKB(ctx, userID, kbID); err != nil {
 		return nil, 0, err
@@ -1056,25 +687,12 @@ func (s *DocumentService) Overview(ctx context.Context, userID, docID string) (*
 	return out, nil
 }
 
-// purgeDocumentData removes everything derived from a document: vectors, graph
-// entities, resume profile and chunks. Failures are logged, not fatal.
-// purgeDocumentData removes a document's vectors, graph entities, resume
-// profile and chunks. Each failure is logged; the chunk delete's is also
+// purgeDocumentData removes a document's vectors, summaries and chunks. Each failure is logged; the chunk delete's is also
 // returned, for callers that must not go on with old chunks in place.
 func (s *DocumentService) purgeDocumentData(ctx context.Context, doc *models.Document) error {
 	if s.qdrant != nil && s.embedding != nil {
 		if err := s.qdrant.DeleteByDocumentID(ctx, s.embedding.Dimension(), doc.ID); err != nil {
 			trace.Logf(ctx, "Failed to delete vectors from qdrant: %v", err)
-		}
-	}
-	if s.neo4j != nil && s.config.Neo4j.Enable {
-		if err := s.neo4j.DeleteByDocumentID(ctx, doc.KnowledgeBaseID, doc.ID); err != nil {
-			trace.Logf(ctx, "Failed to delete entities from neo4j: %v", err)
-		}
-	}
-	if s.resumeProfileRepo != nil {
-		if err := s.resumeProfileRepo.DeleteByDocumentID(ctx, doc.ID); err != nil {
-			trace.Logf(ctx, "Failed to delete resume profile: %v", err)
 		}
 	}
 	if s.summaries != nil {
@@ -1087,6 +705,17 @@ func (s *DocumentService) purgeDocumentData(ctx context.Context, doc *models.Doc
 		return err
 	}
 	return nil
+}
+
+// purgeDeleted removes everything derived from a deleted document. Failures
+// are logged.
+func (s *DocumentService) purgeDeleted(ctx context.Context, doc *models.Document) {
+	_ = s.purgeDocumentData(ctx, doc)
+	if s.graph != nil {
+		if err := s.graph.Remove(ctx, doc.ID); err != nil {
+			trace.Logf(ctx, "Failed to take %s out of the graph: %v", doc.ID, err)
+		}
+	}
 }
 
 func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
@@ -1110,7 +739,7 @@ func (s *DocumentService) Delete(ctx context.Context, userID, id string) error {
 // removeDocument deletes a document and everything derived from it. The row
 // is marked deleted first: from then on the ingest queue skips it, a worker
 // holding it loses its lease at its next write, and no upload copies from
-// it. Then its vectors, graph entities, resume profile, summaries, chunks and
+// it. Then its vectors, graph data, summaries, chunks and
 // stored file are removed. Running it again on a removed document is safe.
 func (s *DocumentService) removeDocument(ctx context.Context, doc *models.Document) error {
 	if !doc.DeletedAt.Valid {
@@ -1120,7 +749,7 @@ func (s *DocumentService) removeDocument(ctx context.Context, doc *models.Docume
 	}
 	// Stop this process's worker on it now.
 	s.stopWorker(doc.ID)
-	_ = s.purgeDocumentData(ctx, doc) // failures are logged
+	s.purgeDeleted(ctx, doc)
 	if doc.FilePath != "" {
 		if err := s.files.Delete(ctx, doc.FilePath); err != nil {
 			trace.Logf(ctx, "Failed to delete file for document %s: %v", doc.ID, err)
@@ -1137,6 +766,12 @@ func (s *DocumentService) DeleteKnowledgeBase(ctx context.Context, userID, kbID 
 	if err := s.ownedKB(ctx, userID, kbID); err != nil {
 		return err
 	}
+	return s.deletePlace(ctx, kbID)
+}
+
+// deletePlace deletes a knowledge base or section with its documents. The
+// caller has checked the owner.
+func (s *DocumentService) deletePlace(ctx context.Context, kbID string) error {
 	if err := s.kbRepo.Delete(ctx, kbID); err != nil {
 		return err
 	}

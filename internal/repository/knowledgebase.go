@@ -33,7 +33,7 @@ func (r *knowledgeBaseRepository) Create(ctx context.Context, kb *models.Knowled
 	kb.CreatedAt = now
 	kb.UpdatedAt = now
 	if kb.Type == "" {
-		kb.Type = "general"
+		kb.Type = models.KBTypeGeneral
 	}
 	_, err := r.db.ExecContext(ctx, KBInsert, kb.ID, kb.UserID, kb.Name, kb.Description, kb.Type, kb.DocCount, kb.CreatedAt, kb.UpdatedAt)
 	return err
@@ -60,13 +60,13 @@ func (r *knowledgeBaseRepository) ListByUserID(ctx context.Context, userID strin
 func (r *knowledgeBaseRepository) ListAllIDs(ctx context.Context) ([]string, error) {
 	var ids []string
 	err := r.db.SelectContext(ctx, &ids,
-		`SELECT id FROM knowledge_bases WHERE deleted_at IS NULL ORDER BY created_at ASC`)
+		`SELECT id FROM knowledge_bases WHERE type <> 'graph' AND deleted_at IS NULL ORDER BY created_at ASC`)
 	return ids, err
 }
 
 func (r *knowledgeBaseRepository) Update(ctx context.Context, kb *models.KnowledgeBase) error {
 	kb.UpdatedAt = time.Now()
-	_, err := r.db.ExecContext(ctx, KBUpdate, kb.Name, kb.Description, kb.Type, kb.DocCount, kb.UpdatedAt, kb.ID)
+	_, err := r.db.ExecContext(ctx, KBUpdate, kb.Name, kb.Description, kb.UpdatedAt, kb.ID)
 	return err
 }
 

@@ -14,6 +14,8 @@ import (
 	"github.com/panjf2000/ants/v2"
 	"github.com/salman/knowledge-base/internal/config"
 	"github.com/salman/knowledge-base/internal/database"
+	"github.com/salman/knowledge-base/internal/graph"
+	"github.com/salman/knowledge-base/internal/graphdb"
 	"github.com/salman/knowledge-base/internal/handler"
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/router"
@@ -59,16 +61,6 @@ func main() {
 	}
 	defer qdrantStore.Close()
 
-	var neo4jStore *vectorstore.Neo4jStore
-	if cfg.Neo4j.Enable {
-		neo4jStore, err = vectorstore.NewNeo4jStore(cfg.Neo4j.URI, cfg.Neo4j.Username, cfg.Neo4j.Password)
-		if err != nil {
-			log.Printf("Warning: Neo4j not available: %v", err)
-		} else {
-			defer neo4jStore.Close(context.Background())
-		}
-	}
-
 	// 5. Initialize LLM clients
 	// The server holds only its own Ollama; every paid key is per user.
 	llmClients := make(map[llm.Provider]llm.Client)
@@ -90,7 +82,6 @@ func main() {
 	sessionRepo := repository.NewSessionRepository(db)
 	messageRepo := repository.NewMessageRepository(db)
 	kbRepo := repository.NewKnowledgeBaseRepository(db)
-	resumeProfileRepo := repository.NewResumeProfileRepository(db)
 	userSettingsRepo := repository.NewUserSettingsRepository(db)
 	evalJobRepo := repository.NewEvalJobRepository(db)
 	if n, err := evalJobRepo.FailInterrupted(context.Background(), "Interrupted by a server restart; run it again."); err != nil {
@@ -101,7 +92,7 @@ func main() {
 	researchReportRepo := repository.NewResearchReportRepository(db)
 
 	// 8. Initialize services
-	searchSvc := service.NewSearchService(embeddingSvc, qdrantStore, neo4jStore, chunkRepo, resumeProfileRepo, cfg)
+	searchSvc := service.NewSearchService(embeddingSvc, qdrantStore, chunkRepo, cfg)
 	crossEncoder := service.NewCrossEncoderClient(cfg.Reranker.URL)
 	if crossEncoder != nil {
 		log.Printf("Cross-encoder reranker enabled: %s", cfg.Reranker.URL)
@@ -109,14 +100,19 @@ func main() {
 		log.Println("Cross-encoder reranker disabled (RERANKER_URL is empty)")
 	}
 	rerankSvc := service.NewRerankService(llmClients, crossEncoder, cfg)
-	chatSvc := service.NewChatService(searchSvc, rerankSvc, llmClients, messageRepo, sessionRepo, chunkRepo, docRepo, kbRepo, resumeProfileRepo, cfg)
+	chatSvc := service.NewChatService(searchSvc, rerankSvc, llmClients, messageRepo, sessionRepo, chunkRepo, docRepo, kbRepo, cfg)
 	settingsSvc := service.NewSettingsService(userSettingsRepo, cfg, embeddingSvc.Info())
 	settingsSvc.SetEmbedder(embeddingSvc)
-	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, resumeProfileRepo, docReaderClient, embeddingSvc, qdrantStore, neo4jStore, llmClients, settingsSvc, cfg)
+	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, docReaderClient, embeddingSvc, qdrantStore, llmClients, settingsSvc, cfg)
 	summaryRepo := repository.NewSummaryRepository(db)
 	docSvc.SetSummaries(summaryRepo)
 	chatSvc.SetSummaries(summaryRepo)
 	docSvc.SetStorage(mustDocumentStorage(cfg))
+	graphStore := graph.NewStore(db)
+	graphSync, stopGraphSync := startGraphSync(cfg, graphStore)
+	defer stopGraphSync()
+	graphBuilder := graph.NewBuilder(graphStore, graphSync, cfg.Graph.ConfirmCalls)
+	docSvc.SetGraph(graphBuilder)
 	if n, err := docSvc.RecoverOnStartup(context.Background()); err != nil {
 		log.Printf("Warning: could not count queued documents: %v", err)
 	} else if n > 0 {
@@ -132,6 +128,11 @@ func main() {
 		if n > 0 {
 			log.Printf("Removed %d document(s) left in deleted knowledge bases", n)
 		}
+		if n, err := graphBuilder.Sweep(context.Background()); err != nil {
+			log.Printf("Warning: cleaning up deleted files in Graph: %v", err)
+		} else if n > 0 {
+			log.Printf("Removed %d deleted file(s) from Graph", n)
+		}
 	}()
 	stopIngest := docSvc.StartIngest(service.IngestOptions{
 		Workers:    cfg.DocReader.IngestWorkers,
@@ -146,7 +147,7 @@ func main() {
 	docHandler := handler.NewDocumentHandler(docSvc)
 	chatHandler := handler.NewChatHandler(chatSvc, settingsSvc)
 	searchHandler := handler.NewSearchHandler(searchSvc, kbRepo, settingsSvc)
-	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo, resumeProfileRepo, docSvc)
+	kbHandler := handler.NewKnowledgeBaseHandler(kbRepo, docSvc)
 	settingsHandler := handler.NewSettingsHandler(settingsSvc)
 	evalHandler := handler.NewEvalHandler(searchSvc, kbRepo, rerankSvc, evalJobRepo, settingsSvc, chatSvc)
 
@@ -191,6 +192,7 @@ func main() {
 		evalHandler,
 		deepResearchHandler,
 		handler.NewFeedbackHandler(repository.NewFeedbackRepository(db)),
+		handler.NewGraphHandler(graphStore, docSvc, graphSync),
 	)
 
 	// 12. Create upload directory (also used to read files saved before a switch to MinIO)
@@ -244,6 +246,35 @@ func main() {
 	}
 
 	log.Println("Server exited gracefully")
+}
+
+// startGraphSync keeps Neo4j up to date in the background. It returns nil
+// when Neo4j is turned off: Graph then works without following connections.
+func startGraphSync(cfg *config.Config, store *graph.Store) (*graph.Syncer, func()) {
+	if !cfg.Neo4j.Enable {
+		log.Println("Graph database: off (set NEO4J_ENABLE=true to use Neo4j)")
+		return nil, func() {}
+	}
+	if cfg.Neo4j.Password == "password" || cfg.Neo4j.Password == "neo4j" {
+		log.Println("Warning: Neo4j uses the default password; set NEO4J_PASSWORD")
+	}
+	neo4jClient, err := graphdb.New(cfg.Neo4j.URI, cfg.Neo4j.Username, cfg.Neo4j.Password)
+	if err != nil {
+		log.Printf("Warning: Graph database: %v", err)
+		return nil, func() {}
+	}
+	sync := graph.NewSyncer(store, graph.NewNeo4jIndex(neo4jClient))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sync.Run(ctx)
+	}()
+	return sync, func() {
+		cancel()
+		<-done
+		_ = neo4jClient.Close(context.Background())
+	}
 }
 
 func buildEmbeddingConfig(cfg *config.Config, pool *ants.Pool) service.EmbeddingConfig {

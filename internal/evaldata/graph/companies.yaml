@@ -1,0 +1,53 @@
+# Made-up company news and reports.
+template: company
+documents:
+  - id: c01
+    title: partners-2026.pdf
+    text: |
+      ## Partner report 2026
+      Acme and Nova Labs signed a partnership in March 2025. Nova Labs is based in Zurich.
+      Acme, which makes the OrderFlow platform, has been owned by Globex since 2021.
+      Lin Wu leads research at Nova Labs.
+    facts:
+      - Acme | PARTNERED_WITH | Nova Labs | 2025-03
+      - Nova Labs | LOCATED_IN | Zurich
+      - Acme | MAKES | OrderFlow
+      - Globex | OWNS | Acme | 2021 to present
+      - Lin Wu | WORKS_AT | Nova Labs
+  - id: c02
+    title: fabrikam-news.txt
+    text: |
+      Fabrikam Ltd (fabrikam.example.com) today announced it has bought Litware Inc.
+      The Bengaluru company will keep selling its Litware Ledger product. Talks with
+      Proseware about a partnership ended without a deal.
+    facts:
+      - Fabrikam Ltd | OWNS | Litware Inc.
+      - Litware Inc. | MAKES | Litware Ledger
+    optional: [Litware Inc. | LOCATED_IN | Bengaluru, Fabrikam Ltd | LOCATED_IN | Bengaluru]
+  - id: c03
+    title: board.docx
+    text: |
+      | Company | Chief executive | Head office |
+      |---|---|---|
+      | Coho Clinic | Ruth Adeyemi | Lagos |
+      | Lamna Healthcare | Marco Ricci | Turin |
+    facts:
+      - Ruth Adeyemi | WORKS_AT | Coho Clinic
+      - Marco Ricci | WORKS_AT | Lamna Healthcare
+      - Coho Clinic | LOCATED_IN | Lagos
+      - Lamna Healthcare | LOCATED_IN | Turin
+  - id: c05
+    title: beteiligungen.txt
+    text: |
+      Die Trey Robotik GmbH mit Sitz in Graz gehört seit Oktober 2022 zur Humongous Holding AG.
+      Die Partnerschaft mit Wingtip Logistik dauerte von März 2019 bis Dezember 2021.
+    facts:
+      - Trey Robotik GmbH | LOCATED_IN | Graz
+      - Humongous Holding AG | OWNS | Trey Robotik GmbH | 2022-10 to present
+      - Trey Robotik GmbH | PARTNERED_WITH | Wingtip Logistik | 2019-03 to 2021-12
+  - id: c04
+    title: rumours.txt
+    text: |
+      Nothing was confirmed this week. Analysts asked whether Relecloud might one day buy
+      Tailspin Labs; both companies declined to comment.
+    facts: []

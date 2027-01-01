@@ -13,6 +13,9 @@ import (
 	"github.com/salman/knowledge-base/internal/models"
 )
 
+// CostPause starts the message of a document paused because of what it costs.
+const CostPause = "Paused before "
+
 type DocumentRepository interface {
 	Create(ctx context.Context, doc *models.Document) error
 	GetByID(ctx context.Context, id string) (*models.Document, error)
@@ -36,12 +39,14 @@ type DocumentRepository interface {
 	ResumeIf(ctx context.Context, id string, from []models.DocumentStatus, to models.DocumentStatus) (bool, error)
 	// StartOver queues the document to be processed from scratch.
 	StartOver(ctx context.Context, id string, from []models.DocumentStatus) (bool, error)
-	// RedoSummary queues a ready document to be summarized again.
-	RedoSummary(ctx context.Context, id string) (bool, error)
+	// RedoAfterEmbedding queues a ready document for the stages after embedding:
+	// its summary, or its part of the graph.
+	RedoAfterEmbedding(ctx context.Context, id string) (bool, error)
 	// Pause pauses a pending or processing document with a reason.
 	Pause(ctx context.Context, id, reason string) (bool, error)
-	// PauseIngest is the worker holding the lease pausing the document.
-	PauseIngest(ctx context.Context, id, token, reason string) error
+	// PauseIngest is the worker holding the lease pausing the document, or
+	// leaving it to wait for a key.
+	PauseIngest(ctx context.Context, id, token string, status models.DocumentStatus, reason string) error
 	// SetEmbeddingModel records the model the document's vectors are made with.
 	SetEmbeddingModel(ctx context.Context, id, token, model string) error
 
@@ -285,9 +290,9 @@ func (r *documentRepository) ListByUserAndStatus(ctx context.Context, userID, kb
 	return docs, err
 }
 
-func (r *documentRepository) RedoSummary(ctx context.Context, id string) (bool, error) {
+func (r *documentRepository) RedoAfterEmbedding(ctx context.Context, id string) (bool, error) {
 	var n int
-	if err := r.db.GetContext(ctx, &n, DocRedoSummary, id, time.Now()); err != nil {
+	if err := r.db.GetContext(ctx, &n, DocRedoAfterEmbedding, id, time.Now()); err != nil {
 		return false, err
 	}
 	return n > 0, nil
@@ -314,8 +319,8 @@ func (r *documentRepository) Pause(ctx context.Context, id, reason string) (bool
 	return n > 0, err
 }
 
-func (r *documentRepository) PauseIngest(ctx context.Context, id, token, reason string) error {
-	return r.execLeased(ctx, DocPauseIngest, id, token, reason)
+func (r *documentRepository) PauseIngest(ctx context.Context, id, token string, status models.DocumentStatus, reason string) error {
+	return r.execLeased(ctx, DocPauseIngest, id, token, reason, status)
 }
 
 func (r *documentRepository) SetEmbeddingModel(ctx context.Context, id, token, model string) error {
@@ -327,7 +332,7 @@ func (r *documentRepository) ResumeIf(ctx context.Context, id string, from []mod
 	for i, f := range from {
 		froms[i] = string(f)
 	}
-	res, err := r.db.ExecContext(ctx, DocResumeIf, to, time.Now(), id, pq.Array(froms))
+	res, err := r.db.ExecContext(ctx, DocResumeIf, to, time.Now(), id, pq.Array(froms), CostPause)
 	if err != nil {
 		return false, err
 	}

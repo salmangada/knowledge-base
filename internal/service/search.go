@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"github.com/salman/knowledge-base/internal/trace"
 	"log"
 	"regexp"
@@ -26,29 +25,23 @@ type vectorIndex interface {
 }
 
 type SearchService struct {
-	embedding         *EmbeddingService
-	qdrant            vectorIndex
-	neo4j             *vectorstore.Neo4jStore
-	chunkRepo         repository.ChunkRepository
-	resumeProfileRepo repository.ResumeProfileRepository
-	config            *config.Config
+	embedding *EmbeddingService
+	qdrant    vectorIndex
+	chunkRepo repository.ChunkRepository
+	config    *config.Config
 }
 
 func NewSearchService(
 	embedding *EmbeddingService,
 	qdrant *vectorstore.QdrantStore,
-	neo4j *vectorstore.Neo4jStore,
 	chunkRepo repository.ChunkRepository,
-	resumeProfileRepo repository.ResumeProfileRepository,
 	cfg *config.Config,
 ) *SearchService {
 	return &SearchService{
-		embedding:         embedding,
-		qdrant:            qdrant,
-		neo4j:             neo4j,
-		chunkRepo:         chunkRepo,
-		resumeProfileRepo: resumeProfileRepo,
-		config:            cfg,
+		embedding: embedding,
+		qdrant:    qdrant,
+		chunkRepo: chunkRepo,
+		config:    cfg,
 	}
 }
 
@@ -64,7 +57,7 @@ func (s *SearchService) HybridSearch(ctx context.Context, query string, kbIDs []
 
 // HybridSearchInDocs is HybridSearch limited to the documents in docIDs; an
 // empty docIDs searches the whole knowledge bases. Every source (vector,
-// keyword, graph and query expansion) applies the same scope. A failing
+// keyword and query expansion) applies the same scope. A failing
 // source is an error only when the others find nothing.
 func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kbIDs, docIDs []string, topK int) ([]*vectorstore.SearchResult, error) {
 	if topK <= 0 {
@@ -83,7 +76,6 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 	var keywordResults []*vectorstore.SearchResult
 	var nameResults []*vectorstore.SearchResult
 	var fuzzyResults []*vectorstore.SearchResult
-	var graphResults []*vectorstore.SearchResult
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	failed := false // a main source (vectors, keywords, chunk text) failed; under mu
@@ -92,26 +84,12 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 	threshold := s.config.Conversation.VectorThreshold
 	trace.Logf(ctx, "HybridSearch: dimension=%d, threshold=%f", dimension, threshold)
 
-	// Step 1.5: Resolve candidate document IDs (for resume-type KBs). They
-	// narrow only the vector search, as before; the caller's docIDs scope
-	// applies to every source.
-	candidateDocIDs := scopeDocIDs(s.resolveCandidateDocIDs(ctx, query, kbIDs), docIDs)
-	if len(candidateDocIDs) > 0 {
-		trace.Logf(ctx, "HybridSearch: resolved candidate doc IDs: %v", candidateDocIDs)
-	}
-
-	// Step 2: Search Qdrant (vector) + PostgreSQL (keyword) + Neo4j (graph) in parallel
+	// Step 2: Search Qdrant (vector) and PostgreSQL (keyword) in parallel
 	for _, kbID := range kbIDs {
 		wg.Add(1)
 		go func(kb string) {
 			defer wg.Done()
-			var results []*vectorstore.SearchResult
-			var err error
-			if len(candidateDocIDs) > 0 {
-				results, err = s.qdrant.Search(ctx, dimension, queryVector, topK, threshold, kb, candidateDocIDs...)
-			} else {
-				results, err = s.qdrant.Search(ctx, dimension, queryVector, topK, threshold, kb)
-			}
+			results, err := s.qdrant.Search(ctx, dimension, queryVector, topK, threshold, kb, docIDs...)
 			if err != nil {
 				trace.Logf(ctx, "Qdrant search error for KB %s: %v", kb, err)
 				mu.Lock()
@@ -154,18 +132,9 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 		}()
 	}
 
-	// Step 4: Search Neo4j if enabled (entity-based search)
-	if s.neo4j != nil && s.config.Neo4j.Enable {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			graphResults = inDocs(s.searchGraph(ctx, query, kbIDs), docIDs)
-		}()
-	}
-
 	wg.Wait()
 
-	// Step 5: Query expansion if vector recall is low
+	// Step 4: Query expansion if vector recall is low
 	if s.config.Conversation.EnableQueryExpansion && QueryExpansionAllowed(ctx) && len(vectorResults) < max(1, topK/2) {
 		trace.Logf(ctx, "Low recall (%d < %d), expanding query", len(vectorResults), topK/2)
 		expansionResults := s.expandAndSearch(ctx, query, kbIDs, docIDs, topK, dimension, threshold)
@@ -175,11 +144,11 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 		}
 	}
 
-	// Step 6: Reciprocal Rank Fusion across vector, keyword, name, fuzzy and
-	// graph sources.
-	allResults := fuseRRF(vectorResults, keywordResults, nameResults, fuzzyResults, graphResults)
+	// Step 5: Reciprocal Rank Fusion across the vector, keyword, name and
+	// fuzzy sources.
+	allResults := fuseRRF(vectorResults, keywordResults, nameResults, fuzzyResults)
 
-	// Step 7: Vector hits carry only IDs; fetch their text from Postgres. This
+	// Step 6: Vector hits carry only IDs; fetch their text from Postgres. This
 	// runs before the topK cut so dropped hits do not leave the list short.
 	allResults, err = s.hydrateResults(ctx, allResults)
 	failed = failed || err != nil
@@ -195,52 +164,11 @@ func (s *SearchService) HybridSearchInDocs(ctx context.Context, query string, kb
 	return allResults, nil
 }
 
-// scopeDocIDs combines the resume candidates found from the query with the
-// caller's document scope. With a scope, candidates outside it are dropped;
-// if none remain, the scope itself is used, so a scoped search never widens.
-func scopeDocIDs(candidates, scope []string) []string {
-	if len(scope) == 0 {
-		return candidates
-	}
-	in := make(map[string]bool, len(scope))
-	for _, id := range scope {
-		in[id] = true
-	}
-	var both []string
-	for _, id := range candidates {
-		if in[id] {
-			both = append(both, id)
-		}
-	}
-	if len(both) > 0 {
-		return both
-	}
-	return scope
-}
-
-// inDocs keeps the results of the given documents; an empty docIDs keeps all.
-func inDocs(results []*vectorstore.SearchResult, docIDs []string) []*vectorstore.SearchResult {
-	if len(docIDs) == 0 {
-		return results
-	}
-	in := make(map[string]bool, len(docIDs))
-	for _, id := range docIDs {
-		in[id] = true
-	}
-	kept := results[:0]
-	for _, r := range results {
-		if in[r.DocumentID] {
-			kept = append(kept, r)
-		}
-	}
-	return kept
-}
-
 // hydrateResults fills the text, metadata and position of vector hits from Postgres,
 // the only place chunk text is stored, with one query for all of them. A hit
 // whose chunk is gone, or whose document is not ready (still processing,
-// failed or deleted), is dropped. Keyword hits already carry their text, and
-// graph hits have no chunk ID; both pass through unchanged.
+// failed or deleted), is dropped. Keyword hits already carry their text and
+// pass through unchanged.
 func (s *SearchService) hydrateResults(ctx context.Context, results []*vectorstore.SearchResult) ([]*vectorstore.SearchResult, error) {
 	if s.chunkRepo == nil {
 		return results, nil
@@ -522,47 +450,6 @@ func (s *SearchService) expandAndSearch(ctx context.Context, query string, kbIDs
 	return allResults
 }
 
-func (s *SearchService) searchGraph(ctx context.Context, query string, kbIDs []string) []*vectorstore.SearchResult {
-	// Extract potential entity names from the query (simple approach: use the query words)
-	words := extractQueryTerms(query)
-	if len(words) == 0 {
-		return nil
-	}
-
-	var results []*vectorstore.SearchResult
-	for _, kbID := range kbIDs {
-		entities, err := s.neo4j.SearchEntities(ctx, kbID, words, 10)
-		if err != nil {
-			trace.Logf(ctx, "Neo4j search error for KB %s: %v", kbID, err)
-			continue
-		}
-
-		for _, entity := range entities {
-			// Build rich content including entity info and its relations
-			var content strings.Builder
-			content.WriteString(fmt.Sprintf("[Entity: %s (%s)] %s", entity.Name, entity.Type, entity.Description))
-
-			// Include relations in the context so the LLM can reason about connections
-			if len(entity.Relations) > 0 {
-				content.WriteString("\nRelations:")
-				for _, rel := range entity.Relations {
-					content.WriteString(fmt.Sprintf("\n  - %s %s %s", entity.Name, rel.Relation, rel.Name))
-				}
-			}
-
-			results = append(results, &vectorstore.SearchResult{
-				Content:         content.String(),
-				Score:           0.7, // Graph matches with relations get a higher base score
-				KnowledgeBaseID: kbID,
-				DocumentID:      entity.DocumentID,
-				MatchType:       "graph",
-			})
-		}
-	}
-
-	return results
-}
-
 // --- Query Expansion (No LLM) ---
 
 // Common English stopwords
@@ -680,72 +567,6 @@ func splitByDelimiters(text string) []string {
 	return result
 }
 
-func extractQueryTerms(query string) []string {
-	// Simple word extraction; in production, you'd use the LLM for entity extraction
-	words := strings.Fields(query)
-	var terms []string
-	for _, w := range words {
-		w = strings.Trim(w, "?!.,;:'\"")
-		if len(w) > 2 {
-			terms = append(terms, w)
-		}
-	}
-	return terms
-}
-
-// resolveCandidateDocIDs checks if the query mentions any candidate names
-// from resume profiles and returns their document IDs for scoped search.
-func (s *SearchService) resolveCandidateDocIDs(ctx context.Context, query string, kbIDs []string) []string {
-	if s.resumeProfileRepo == nil || len(kbIDs) == 0 {
-		return nil
-	}
-
-	queryLower := strings.ToLower(query)
-
-	// Fetch all candidate profiles for the given KBs
-	var allDocIDs []string
-	for _, kbID := range kbIDs {
-		profiles, err := s.resumeProfileRepo.ListByKnowledgeBaseID(ctx, kbID)
-		if err != nil || len(profiles) == 0 {
-			continue
-		}
-
-		for _, p := range profiles {
-			if p.CandidateName == "" {
-				continue
-			}
-			// Check if candidate name appears in query (case-insensitive)
-			candidateLower := strings.ToLower(p.CandidateName)
-
-			// Check full name match
-			if strings.Contains(queryLower, candidateLower) {
-				allDocIDs = append(allDocIDs, p.DocumentID)
-				continue
-			}
-
-			// Check last name match (for "tell me about Smith")
-			parts := strings.Fields(candidateLower)
-			if len(parts) > 1 {
-				lastName := parts[len(parts)-1]
-				if len(lastName) > 2 && strings.Contains(queryLower, lastName) {
-					allDocIDs = append(allDocIDs, p.DocumentID)
-					continue
-				}
-			}
-
-			// Check first name match (for "what are John's skills")
-			if len(parts) > 0 {
-				firstName := parts[0]
-				if len(firstName) > 2 && strings.Contains(queryLower, firstName) {
-					allDocIDs = append(allDocIDs, p.DocumentID)
-				}
-			}
-		}
-	}
-
-	return allDocIDs
-}
-
 func deduplicateResults(results []*vectorstore.SearchResult) []*vectorstore.SearchResult {
 	seen := make(map[string]bool)
 	var unique []*vectorstore.SearchResult
@@ -753,7 +574,7 @@ func deduplicateResults(results []*vectorstore.SearchResult) []*vectorstore.Sear
 	for _, r := range results {
 		key := r.ChunkID
 		if key == "" {
-			key = r.Content // Fallback for graph results
+			key = r.Content
 		}
 		if !seen[key] {
 			seen[key] = true

@@ -139,7 +139,6 @@ function getName(kbId: string): string {
               </svg>
             </span>
             <span class="text-sm text-gray-700 truncate">{{ kb.name }}</span>
-            <span v-if="kb.type === 'resume'" class="text-[10px] bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded font-medium leading-none shrink-0 ml-1.5">Resume</span>
             <span class="ml-auto text-xs text-gray-400 shrink-0">{{ kb.doc_count }} docs</span>
           </button>
         </div>

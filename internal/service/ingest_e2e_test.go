@@ -241,7 +241,7 @@ func testResumesInterruptedEmbedding(t *testing.T, userRetry bool) {
 	cfg := &config.Config{}
 	cfg.Storage.UploadDir = dir
 	cfg.KnowledgeBase.ChunkSize = 500
-	svc := NewDocumentService(docRepo, chunkRepo, kbRepo, nil, reader, embedding, q, nil,
+	svc := NewDocumentService(docRepo, chunkRepo, kbRepo, reader, embedding, q,
 		map[llm.Provider]llm.Client{}, fakeUserKeys{ready: Readiness{Embedding: true}}, cfg)
 	opts := IngestOptions{Workers: 1, Lease: time.Minute}
 

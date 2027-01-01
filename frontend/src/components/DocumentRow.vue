@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { Document } from '../types'
+import { nextStep } from './documentTrace'
 import { relativeTime } from './relativeTime'
 
-const props = defineProps<{ document: Document; embeddingReady?: boolean; busy?: boolean }>()
+const props = defineProps<{
+  document: Document
+  embeddingReady?: boolean
+  busy?: boolean
+  /** A file of a Graph section. */
+  inSection?: boolean
+}>()
 
 const emit = defineEmits<{ open: []; delete: []; process: []; pause: [] }>()
 
@@ -25,23 +32,14 @@ const paused = computed(() => props.document.status === 'paused')
 // A queued document whose last attempt failed and will be tried again.
 const retrying = computed(() => props.document.status === 'pending' && !!props.document.error_message)
 
-// What processing is doing now: the step after the last finished stage.
-const STAGE_STEP: Record<string, string> = {
-  '': 'Parsing',
-  parsed: 'Generating questions',
-  enriched: 'Embedding',
-  embedded: 'Summarizing',
-  summarized: 'Finishing',
-}
-
 const statusLabel = computed(() => {
   switch (props.document.status) {
     case 'awaiting_key':
-      return 'Waiting for embedding key'
+      return props.document.stage ? 'Waiting for model key' : 'Waiting for embedding key'
     case 'pending':
       return retrying.value ? 'Retrying soon' : 'Queued'
     case 'processing':
-      return STAGE_STEP[props.document.stage ?? ''] ?? 'Indexing'
+      return nextStep(props.document.stage, props.inSection)
     case 'ready':
       return 'Ready'
     case 'paused':
@@ -91,15 +89,16 @@ function formatSize(bytes: number): string {
           <span class="hidden sm:inline shrink-0">·</span>
           <span
             class="hidden sm:inline shrink-0"
-            title="Model calls made while processing this document (questions, summary, profile), retries included"
+            title="Model calls made while processing this document (retries included)"
           >{{ document.llm_calls }} model call{{ document.llm_calls === 1 ? '' : 's' }}</span>
         </template>
         <span class="hidden sm:inline shrink-0">·</span>
         <span class="hidden sm:inline shrink-0" :title="new Date(document.created_at).toLocaleString()">{{ relativeTime(document.created_at) }}</span>
       </div>
+      <slot name="note" />
       <p
         v-if="document.error_message"
-        :class="['mt-1 text-xs line-clamp-2', retrying || paused || document.status === 'ready' ? 'text-amber-700' : 'text-red-600']"
+        :class="['mt-1 text-xs line-clamp-2', retrying || waiting || paused || document.status === 'ready' ? 'text-amber-700' : 'text-red-600']"
       >{{ document.error_message }}</p>
       <!-- Indeterminate bar while indexing -->
       <div v-if="active" class="mt-2 h-1 w-full max-w-xs overflow-hidden rounded-full bg-amber-100">

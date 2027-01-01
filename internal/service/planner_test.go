@@ -349,7 +349,7 @@ func newPlanFixture(t *testing.T, docs map[string][]*models.Chunk, history []*mo
 	cfg.Conversation.EnableRewrite = true
 	cfg.Prompts.ContextTemplate = "## Retrieved Knowledge\n{{.Context}}\n## User Question\n{{.Question}}"
 	f.svc = NewChatService(nil, nil, map[llm.Provider]llm.Client{llm.ProviderOpenAI: f.model},
-		f.msgs, noSessions{}, &memChunks{chunks: allChunks}, &planDocs{docs: docRows}, nil, nil, cfg)
+		f.msgs, noSessions{}, &memChunks{chunks: allChunks}, &planDocs{docs: docRows}, nil, cfg)
 	return f
 }
 
@@ -553,8 +553,13 @@ func TestAuthorizeDocuments(t *testing.T) {
 		{ID: "mine", UserID: "u1", KnowledgeBaseID: "kb1"},
 		{ID: "mine2", UserID: "u1", KnowledgeBaseID: "kb2"},
 		{ID: "theirs", UserID: "u2", KnowledgeBaseID: "kb9"},
+		{ID: "resume", UserID: "u1", KnowledgeBaseID: "section"},
 	}}
-	svc := &ChatService{docRepo: docs}
+	svc := &ChatService{docRepo: docs, kbRepo: &fakeKBRepo{kbs: map[string]*models.KnowledgeBase{
+		"kb1":     {ID: "kb1", UserID: "u1"},
+		"kb2":     {ID: "kb2", UserID: "u1"},
+		"section": {ID: "section", UserID: "u1", Type: models.KBTypeGraph},
+	}}}
 	ctx := context.Background()
 
 	ids, kbs, err := svc.AuthorizeDocuments(ctx, "u1", []string{"mine", " mine ", "mine2"}, nil)
@@ -563,6 +568,9 @@ func TestAuthorizeDocuments(t *testing.T) {
 	}
 	if _, _, err := svc.AuthorizeDocuments(ctx, "u1", []string{"theirs"}, nil); !errors.Is(err, ErrDocNotFound) {
 		t.Errorf("another user's document: err = %v, want ErrDocNotFound", err)
+	}
+	if _, _, err := svc.AuthorizeDocuments(ctx, "u1", []string{"resume"}, nil); !errors.Is(err, ErrDocNotFound) {
+		t.Errorf("a file of a Graph section: err = %v, want ErrDocNotFound", err)
 	}
 	if _, _, err := svc.AuthorizeDocuments(ctx, "u1", []string{"mine2"}, []string{"kb1"}); !errors.Is(err, ErrDocNotFound) {
 		t.Errorf("document outside the chat's KBs: err = %v, want ErrDocNotFound", err)

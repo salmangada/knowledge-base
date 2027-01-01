@@ -50,6 +50,7 @@ services:
       - UPLOAD_DIR=/app/uploads
       - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
       - MAX_DOCS_PER_KB=${MAX_DOCS_PER_KB:-100}
+      - MAX_DOCS_PER_SECTION=${MAX_DOCS_PER_SECTION:-1000}
       - MAX_STORAGE_MB_PER_USER=${MAX_STORAGE_MB_PER_USER:-2048}
       # Uploaded files: "minio" (below) or "local" (the upload-data volume)
       - STORAGE_BACKEND=${STORAGE_BACKEND:-minio}
@@ -135,7 +136,7 @@ services:
     restart: unless-stopped
 
   neo4j:
-    image: neo4j:5-community
+    image: neo4j:5.26-community
     container_name: kb-neo4j
     environment:
       NEO4J_AUTH: ${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD:-password}

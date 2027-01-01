@@ -42,7 +42,6 @@ func (s *ChatService) offerSecondSearch(pCtx *chatPipelineContext) bool {
 	return s.config.Conversation.EnableSecondSearch &&
 		pCtx.secondSearch == "" &&
 		pCtx.plan != nil && pCtx.plan.Op == PlanLookup &&
-		pCtx.kbType != "resume" && // its profiles are already in the context
 		len(pCtx.request.KnowledgeBaseIDs) > 0 &&
 		slices.ContainsFunc(pCtx.sources(), pCtx.subject().in)
 }

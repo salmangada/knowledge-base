@@ -94,7 +94,7 @@ func newOutcomeFixture(t *testing.T, embedStatus int) *outcomeFixture {
 	search := searchOver(t, f.index, f.repo, embedStatus)
 	docs := &planDocs{docs: []*models.Document{{ID: "kafka", KnowledgeBaseID: "kb1", UserID: "u1", Title: "Kafka.pdf", Status: models.DocStatusReady}}}
 	f.svc = NewChatService(search, nil, map[llm.Provider]llm.Client{llm.ProviderOpenAI: f.model},
-		f.msgs, f.sessions, f.repo, docs, namedKBs{}, nil, search.config)
+		f.msgs, f.sessions, f.repo, docs, namedKBs{}, search.config)
 	return f
 }
 

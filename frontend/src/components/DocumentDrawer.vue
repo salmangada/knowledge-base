@@ -12,8 +12,10 @@ const props = defineProps<{
   document: Document | null
   /** The passage to open at and highlight. */
   cited?: CitedPassage | null
+  /** A file of a Graph section: it has no summary. */
+  inSection?: boolean
 }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; changed: [document: Document] }>()
 
 // pdf.js is large, so it loads with the first PDF opened.
 const PdfViewer = defineAsyncComponent(() => import('./PdfViewer.vue'))
@@ -65,7 +67,7 @@ async function loadOverview(id: string, quiet = false) {
   }
 }
 
-const activity = computed(() => (doc.value ? currentActivity(doc.value, overview.value?.progress) : null))
+const activity = computed(() => (doc.value ? currentActivity(doc.value, overview.value?.progress, props.inSection) : null))
 const activityPercent = computed(() => {
   const a = activity.value
   if (!a || !a.total) return null
@@ -106,7 +108,10 @@ async function act(action: Action) {
     return
   }
   confirming.value = null
-  if (await RUN[action](id)) loadOverview(id, true)
+  const updated = await RUN[action](id)
+  if (!updated) return
+  emit('changed', updated)
+  loadOverview(id, true)
 }
 
 const STATUS_STYLES: Record<string, string> = {
@@ -192,7 +197,7 @@ watch(view, (v, old) => {
 
 // ---- The cited passage ----
 const citedChunk = computed(() => chunks.value.find((c) => c.id === props.cited?.chunkId))
-const citedText = computed(() => (citedChunk.value ? ownText(citedChunk.value.content, citedChunk.value.metadata) : props.cited?.text))
+const citedText = computed(() => props.cited?.quote ?? (citedChunk.value ? ownText(citedChunk.value.content, citedChunk.value.metadata) : props.cited?.text))
 /** The document was processed again, so the cited chunk no longer exists. */
 const citedMoved = ref(false)
 let scrollToCited = false
@@ -391,11 +396,11 @@ onBeforeUnmount(() => {
                     'ml-auto rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-50',
                     confirming === 'startOver' ? 'border-red-300 bg-red-50 text-red-700 hover:bg-red-100' : 'border-border bg-white text-gray-600 hover:bg-surface-secondary',
                   ]"
-                  title="Process it again from scratch: its chunks, questions and vectors are discarded"
+                  title="Process it again from scratch: its chunks and what was read from them are discarded"
                 >{{ confirming === 'startOver' ? 'Discard everything and start over?' : 'Start over' }}</button>
               </section>
 
-              <section v-if="(doc?.status === 'paused' || doc?.status === 'ready') && doc.error_message" class="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+              <section v-if="['awaiting_key', 'paused', 'ready'].includes(doc?.status ?? '') && doc?.error_message" class="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
                 {{ doc.error_message }}
               </section>
 
@@ -420,8 +425,10 @@ onBeforeUnmount(() => {
                 {{ doc.error_message }}
               </section>
 
+              <slot name="overview" />
+
               <!-- Summary -->
-              <section>
+              <section v-if="!inSection">
                 <div class="mb-2 flex items-center gap-2">
                   <h4 class="text-xs font-semibold uppercase tracking-wide text-gray-500">Summary</h4>
                   <button
@@ -564,7 +571,7 @@ onBeforeUnmount(() => {
 
             <div v-else :class="['space-y-3 p-4', chunksLoading && 'opacity-60']">
               <p v-if="citedMoved" class="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-                This document was processed again after the answer was written, so the cited passage may have moved.
+                This document was processed again after this was written, so the cited passage may have moved.
               </p>
               <p v-if="!total" class="py-12 text-center text-sm text-gray-500">No chunks contain “{{ filter }}”.</p>
               <article

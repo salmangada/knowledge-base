@@ -124,7 +124,7 @@ func (s *Service) Create(ctx context.Context, userID string, in CreateInput) (*m
 		}
 		for _, id := range kbIDs {
 			kb, err := s.kbs.GetByID(ctx, id)
-			if err != nil || kb == nil || kb.UserID != userID {
+			if err != nil || kb == nil || kb.UserID != userID || kb.Type == models.KBTypeGraph {
 				if err != nil && !errors.Is(err, repository.ErrNotFound) {
 					return nil, err
 				}
