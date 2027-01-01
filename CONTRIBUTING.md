@@ -23,7 +23,7 @@ git clone git@github.com:<your-username>/knowledge-base.git
 cd knowledge-base
 make setup        # creates .env, installs Go modules and frontend packages
 make proto-gen    # generates the gRPC code (not committed)
-make dev-infra    # starts Postgres, Qdrant, MinIO and DocReader in Docker
+make dev-infra    # starts Postgres, Qdrant, Neo4j, MinIO and DocReader in Docker
 make run          # backend on http://localhost:8080
 make frontend-dev # frontend on http://localhost:5173
 ```

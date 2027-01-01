@@ -1,0 +1,115 @@
+name: Resumes
+description: Candidates, where they worked and studied, their projects and what they know.
+document_subject: person
+entity_types:
+  person:
+    label: Candidate
+    plural: Candidates
+    kind: person
+    keys: [email, phone]
+    same_name: ask
+    attrs: [email, phone, headline, location]
+    hint: The person the resume is about. Other people only when the text connects them to something.
+  company:
+    label: Company
+    plural: Companies
+    kind: organization
+    same_name: merge
+    hint: An employer. Keep the name as written, with any former name in brackets.
+  university:
+    label: University
+    plural: Universities
+    kind: organization
+    same_name: merge
+    hint: A school, college or university.
+  skill:
+    label: Skill
+    plural: Skills
+    kind: topic
+    same_name: merge
+    hint: One technology, tool, language or method per entity, in its short usual form. Not soft skills.
+    aliases: # usual name: [what people also write]
+      Kubernetes: [K8s]
+      JavaScript: [JS]
+      TypeScript: [TS]
+      Go: [Golang, Go Lang]
+      PostgreSQL: [Postgres, Postgre SQL]
+      MongoDB: [Mongo, Mongo DB]
+      Node.js: [Node]
+      React: [React.js, ReactJS]
+      Vue.js: [Vue]
+      Next.js: [Next JS]
+      Amazon Web Services: [AWS, Amazon AWS]
+      Google Cloud Platform: [GCP, Google Cloud]
+      Microsoft Azure: [Azure]
+      Amazon S3: [S3, AWS S3]
+      Amazon EC2: [EC2, AWS EC2]
+      AWS Lambda: [Amazon Lambda]
+      Apache Kafka: [Kafka]
+      Apache Spark: [Spark]
+      Apache Airflow: [Airflow]
+      Spring Boot: [Java Spring Boot]
+      REST API: [REST, REST APIs, RESTful API, RESTful APIs, RESTful]
+      CI/CD: [CICD, CI CD]
+      Machine Learning: [ML]
+      Natural Language Processing: [NLP]
+      Retrieval-Augmented Generation: [RAG]
+      Large Language Model: [LLM, LLMs, Large Language Models]
+      HTML: [HTML5]
+      CSS: [CSS3]
+      .NET: [dotnet, dot net]
+      scikit-learn: [sklearn, scikit learn]
+      Elasticsearch: [Elastic Search]
+  certification:
+    label: Certification
+    plural: Certifications
+    kind: work
+    same_name: merge
+  project:
+    label: Project
+    plural: Projects
+    kind: product
+    same_name: own
+    hint: A piece of work the resume lists as a project, by its title. Not an employer, and not a tool it uses.
+relation_types:
+  WORKED_AT:
+    label: worked at
+    inverse: people who worked here
+    from: [person]
+    to: [company]
+    attrs: [title]
+    dates: true
+  STUDIED_AT:
+    label: studied at
+    inverse: people who studied here
+    from: [person]
+    to: [university]
+    attrs: [degree]
+    dates: true
+  HAS_SKILL:
+    label: knows
+    inverse: people who know this
+    from: [person]
+    to: [skill]
+  HAS_CERTIFICATION:
+    label: is certified in
+    inverse: people with this certification
+    from: [person]
+    to: [certification]
+    dates: true
+  WORKED_ON:
+    label: worked on
+    inverse: people who worked on this
+    from: [person]
+    to: [project]
+    attrs: [role, technologies, summary]
+    dates: true
+# How a candidate's page looks. Each of their resumes is a version.
+profile:
+  headline: headline
+  parts:
+    - {connection: WORKED_AT, title: Experience, show: timeline, main: title, total: true}
+    - {connection: WORKED_ON, title: Projects, show: cards, main: role}
+    - {connection: STUDIED_AT, title: Education, show: timeline, main: degree}
+    - {connection: HAS_SKILL, title: Skills, show: chips}
+    - {connection: HAS_CERTIFICATION, title: Certifications, show: chips}

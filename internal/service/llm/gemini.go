@@ -67,6 +67,9 @@ type geminiContent struct {
 type geminiGenerationConfig struct {
 	Temperature     *float64 `json:"temperature,omitempty"`
 	MaxOutputTokens int      `json:"maxOutputTokens,omitempty"`
+	// Both are set to get a reply of a given JSON shape.
+	ResponseMIMEType   string          `json:"responseMimeType,omitempty"`
+	ResponseJSONSchema json.RawMessage `json:"responseJsonSchema,omitempty"`
 }
 
 type geminiRequest struct {
@@ -121,7 +124,11 @@ func buildGeminiRequest(messages []Message, opts Options) geminiRequest {
 	if opts.MaxTokens > 0 {
 		gc.MaxOutputTokens = max(opts.MaxTokens, geminiMinOutputTokens)
 	}
-	if gc.Temperature != nil || gc.MaxOutputTokens > 0 {
+	if opts.JSONSchema != nil {
+		gc.ResponseMIMEType = "application/json"
+		gc.ResponseJSONSchema = opts.JSONSchema.Schema
+	}
+	if gc.Temperature != nil || gc.MaxOutputTokens > 0 || gc.ResponseMIMEType != "" {
 		req.GenerationConfig = gc
 	}
 	return req

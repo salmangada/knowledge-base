@@ -50,10 +50,9 @@ func (e evidence) note() string {
 	return strings.TrimSpace(b.String())
 }
 
-// evidenceIn finds the evidence for a lookup in its sources. Resume chats
-// have none: their profiles are not among the sources.
+// evidenceIn finds the evidence for a lookup in its sources.
 func (p *chatPipelineContext) evidenceIn(sources []string) evidence {
-	if p.plan == nil || p.plan.Op != PlanLookup || p.kbType == "resume" {
+	if p.plan == nil || p.plan.Op != PlanLookup {
 		return evidence{}
 	}
 	question := firstNonEmpty(p.rewrittenQuery, p.request.Query)

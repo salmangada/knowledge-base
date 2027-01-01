@@ -1,0 +1,67 @@
+name: Companies
+description: Companies, their partners, owners, people, products and places.
+entity_types:
+  company:
+    label: Company
+    plural: Companies
+    kind: organization
+    keys: [domain]
+    same_name: merge
+    attrs: [domain, industry]
+    hint: A company or other organization, with the name as written.
+  person:
+    label: Person
+    plural: People
+    kind: person
+    keys: [email]
+    same_name: ask
+    attrs: [email]
+  product:
+    label: Product
+    plural: Products
+    kind: product
+    same_name: merge
+  location:
+    label: Place
+    plural: Places
+    kind: place
+    same_name: merge
+    hint: A city, region or country.
+    aliases: # usual name: [what people also write]
+      Bengaluru: [Bangalore]
+      Mumbai: [Bombay]
+      Chennai: [Madras]
+      Gurugram: [Gurgaon]
+      United States: [USA, US, "United States of America"]
+      United Kingdom: [UK, Great Britain]
+      New York City: [NYC]
+relation_types:
+  PARTNERED_WITH:
+    label: is a partner of
+    inverse: is a partner of
+    from: [company]
+    to: [company]
+    dates: true
+  OWNS:
+    label: owns
+    inverse: is owned by
+    from: [company, person]
+    to: [company]
+    dates: true
+  WORKS_AT:
+    label: works at
+    inverse: people who work here
+    from: [person]
+    to: [company]
+    attrs: [title]
+    dates: true
+  MAKES:
+    label: makes
+    inverse: is made by
+    from: [company]
+    to: [product]
+  LOCATED_IN:
+    label: is located in
+    inverse: is the location of
+    from: [company]
+    to: [location]

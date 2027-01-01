@@ -1,9 +1,9 @@
 import api from './client'
-import type { Document, KnowledgeBase, ChunkPage, DocumentOverview, ResumeProfile } from '../types'
+import type { Document, KnowledgeBase, ChunkPage, DocumentOverview } from '../types'
 
 // Knowledge Bases
-export const createKnowledgeBase = (name: string, description: string, type: string = 'general') =>
-  api.post<KnowledgeBase>('/knowledge-bases', { name, description, type })
+export const createKnowledgeBase = (name: string, description: string) =>
+  api.post<KnowledgeBase>('/knowledge-bases', { name, description })
 
 export const listKnowledgeBases = () =>
   api.get<KnowledgeBase[]>('/knowledge-bases')
@@ -11,7 +11,7 @@ export const listKnowledgeBases = () =>
 export const getKnowledgeBase = (id: string) =>
   api.get<KnowledgeBase>(`/knowledge-bases/${id}`)
 
-export const updateKnowledgeBase = (id: string, data: { name?: string; description?: string; type?: string }) =>
+export const updateKnowledgeBase = (id: string, data: { name?: string; description?: string }) =>
   api.put<KnowledgeBase>(`/knowledge-bases/${id}`, data)
 
 export const deleteKnowledgeBase = (id: string) =>
@@ -65,10 +65,3 @@ export const processPending = (kbId?: string) =>
 
 export const deleteDocument = (id: string) =>
   api.delete(`/documents/${id}`)
-
-// Resume Profiles
-export const listProfiles = (kbId: string) =>
-  api.get<ResumeProfile[]>(`/knowledge-bases/${kbId}/profiles`)
-
-export const getDocumentProfile = (docId: string) =>
-  api.get<ResumeProfile>(`/documents/${docId}/profile`)

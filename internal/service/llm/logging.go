@@ -98,6 +98,15 @@ func (t *tracedClient) ChatStream(ctx context.Context, messages []Message, opts 
 	return t.inner.ChatStream(ctx, messages, opts)
 }
 
+// privatePromptsKey marks a context whose prompts are never logged.
+type privatePromptsKey struct{}
+
+// WithPrivatePrompts returns a context whose model calls log only their
+// sizes, even in full mode: their prompts hold personal documents.
+func WithPrivatePrompts(ctx context.Context) context.Context {
+	return context.WithValue(ctx, privatePromptsKey{}, true)
+}
+
 // promptLog is the JSON line written per model call. It is one line:
 // newlines inside the prompt are escaped by JSON.
 type promptLog struct {
@@ -132,7 +141,7 @@ func (t *tracedClient) logPrompt(ctx context.Context, kind string, messages []Me
 	for _, tool := range opts.Tools {
 		entry.Tools = append(entry.Tools, tool.Name)
 	}
-	if mode == LogFull {
+	if private, _ := ctx.Value(privatePromptsKey{}).(bool); mode == LogFull && !private {
 		entry.Query = make([]Message, len(messages))
 		for i, m := range messages {
 			m.Content = clipLog(m.Content)

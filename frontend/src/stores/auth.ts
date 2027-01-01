@@ -5,6 +5,7 @@ import { useSettingsStore } from './settings'
 import { useDocumentStore } from './documents'
 import { useChatStore } from './chat'
 import { useDeepResearchStore } from './deepResearch'
+import { useGraphStore } from './graph'
 import type { User } from '../types'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -45,6 +46,7 @@ export const useAuthStore = defineStore('auth', () => {
     useDocumentStore().reset()
     useChatStore().reset()
     useDeepResearchStore().reset()
+    useGraphStore().reset()
   }
 
   return { user, token, isAuthenticated, login, register, fetchUser, logout }

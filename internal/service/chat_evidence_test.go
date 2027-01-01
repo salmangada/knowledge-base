@@ -145,7 +145,7 @@ func followUpChat(t *testing.T, hits map[string][]string, plan string, replies .
 		{Role: models.RoleAssistant, Content: "Team Twite [1].", References: `[{"chunk_id":"old-0","document_id":"old"},{"chunk_id":"old-1","document_id":"old"}]`},
 	}
 	docs := &planDocs{docs: []*models.Document{{ID: "old", KnowledgeBaseID: "kb1", UserID: "u1", Title: "Services.md", Status: models.DocStatusReady}}}
-	f.svc = NewChatService(search, nil, map[llm.Provider]llm.Client{llm.ProviderOpenAI: model}, f.msgs, f.sessions, repo, docs, namedKBs{}, nil, search.config)
+	f.svc = NewChatService(search, nil, map[llm.Provider]llm.Client{llm.ProviderOpenAI: model}, f.msgs, f.sessions, repo, docs, namedKBs{}, search.config)
 	f.svc.config.Prompts.ContextTemplate = "{{.Context}}\nQuestion: {{.Question}}"
 	return f, model, searched
 }

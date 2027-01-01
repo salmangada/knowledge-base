@@ -61,7 +61,7 @@ func secondSearchChat(t *testing.T, turns ...[]string) (*outcomeFixture, *turnsL
 		{ID: "owner", KnowledgeBaseID: "kb1", UserID: "u1", Title: "Services.md", Status: models.DocStatusReady},
 	}}
 	f.svc = NewChatService(search, nil, map[llm.Provider]llm.Client{llm.ProviderOpenAI: model},
-		f.msgs, f.sessions, repo, docs, namedKBs{}, nil, search.config)
+		f.msgs, f.sessions, repo, docs, namedKBs{}, search.config)
 	f.svc.config.Prompts.ContextTemplate = "{{.Context}}\nQuestion: {{.Question}}"
 	return f, model, repo
 }
@@ -142,7 +142,7 @@ func TestSecondSearch_OfferedOnlyForLookups(t *testing.T) {
 	f, _, _ := secondSearchChat(t)
 	lookup := func() *chatPipelineContext {
 		return &chatPipelineContext{
-			kbType: "general", plan: &QueryPlan{Op: PlanLookup},
+			plan:          &QueryPlan{Op: PlanLookup},
 			request:       &ChatRequest{Query: siteQuestion, KnowledgeBaseIDs: []string{"kb1"}},
 			rerankResults: []*vectorstore.SearchResult{{Content: "Site X runs on slot-sync."}},
 		}
@@ -155,7 +155,6 @@ func TestSecondSearch_OfferedOnlyForLookups(t *testing.T) {
 		"no plan":        func(p *chatPipelineContext) { p.plan = nil },
 		"no knowledge":   func(p *chatPipelineContext) { p.request.KnowledgeBaseIDs = nil },
 		"nothing found":  func(p *chatPipelineContext) { p.rerankResults = nil },
-		"resumes":        func(p *chatPipelineContext) { p.kbType = "resume" },
 		"another name":   func(p *chatPipelineContext) { p.request.Query = "Who owns slot-sync-v2?" },
 		"already did it": func(p *chatPipelineContext) { p.secondSearch = "x" },
 		"switched off":   func(*chatPipelineContext) { f.svc.config.Conversation.EnableSecondSearch = false },

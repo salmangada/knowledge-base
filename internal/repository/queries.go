@@ -22,13 +22,14 @@ const (
 	KBSelectByID = `
 		SELECT * FROM knowledge_bases WHERE id = $1 AND deleted_at IS NULL`
 
+	// KBSelectByUserID leaves out the sections of Graph.
 	KBSelectByUserID = `
-		SELECT * FROM knowledge_bases WHERE user_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC`
+		SELECT * FROM knowledge_bases WHERE user_id = $1 AND type <> 'graph' AND deleted_at IS NULL ORDER BY created_at DESC`
 
 	KBUpdate = `
 		UPDATE knowledge_bases
-		SET name = $1, description = $2, type = $3, doc_count = $4, updated_at = $5
-		WHERE id = $6 AND deleted_at IS NULL`
+		SET name = $1, description = $2, updated_at = $3
+		WHERE id = $4 AND deleted_at IS NULL`
 
 	KBSoftDelete = `
 		UPDATE knowledge_bases SET deleted_at = $1 WHERE id = $2`
@@ -55,11 +56,14 @@ const (
 		SELECT COALESCE(SUM(file_size), 0) FROM documents WHERE user_id = $1 AND deleted_at IS NULL`
 
 	// DocSelectReadyCopy finds a ready document of the user with the same
-	// file contents, other than the document being processed.
+	// file contents, other than the document being processed ($3). A document
+	// of a knowledge base is not copied from Graph: no questions were written there.
 	DocSelectReadyCopy = `
 		SELECT * FROM documents
 		WHERE user_id = $1 AND content_hash = $2 AND content_hash <> '' AND id <> $3
 			AND status = 'ready' AND deleted_at IS NULL AND embedding_model = $4
+			AND (knowledge_base_id NOT IN (SELECT id FROM knowledge_bases WHERE user_id = $1 AND type = 'graph')
+				OR (SELECT d.knowledge_base_id FROM documents d WHERE d.id = $3) IN (SELECT id FROM knowledge_bases WHERE user_id = $1 AND type = 'graph'))
 		ORDER BY updated_at DESC
 		LIMIT 1`
 
@@ -90,11 +94,11 @@ const (
 		WHERE id = $3 AND status = ANY($4) AND deleted_at IS NULL`
 
 	// DocResumeIf queues a document again ($1 = status) if its status is in $4, keeping
-	// its progress; resuming from paused approves the cost guard.
+	// its progress; resuming what the cost guard paused ($5) approves the cost.
 	DocResumeIf = `
 		UPDATE documents SET status = $1, error_message = '', attempts = 0,
 			next_attempt_at = NULL, locked_until = NULL, lease_token = '', updated_at = $2,
-			cost_approved = cost_approved OR status = 'paused'
+			cost_approved = cost_approved OR (status = 'paused' AND starts_with(error_message, $5))
 		WHERE id = $3 AND status = ANY($4) AND deleted_at IS NULL`
 
 	// DocStartOver resets a document ($1) for processing from scratch if its status is in $3.
@@ -115,8 +119,8 @@ const (
 		)
 		SELECT COUNT(*) FROM upd`
 
-	// DocRedoSummary queues a ready document ($1) to be summarized again, removing its summaries.
-	DocRedoSummary = `
+	// DocRedoAfterEmbedding queues a ready document ($1) for the stages after embedding, removing its summaries.
+	DocRedoAfterEmbedding = `
 		WITH old AS (
 			SELECT id, knowledge_base_id FROM documents
 			WHERE id = $1 AND status = 'ready' AND deleted_at IS NULL
@@ -140,9 +144,9 @@ const (
 			locked_until = NULL, lease_token = '', updated_at = now()
 		WHERE id = $1 AND status IN ('pending', 'processing') AND deleted_at IS NULL`
 
-	// DocPauseIngest is the worker pausing the document it holds ($3 = reason).
+	// DocPauseIngest is the worker pausing the document it holds ($3 = reason, $4 = status).
 	DocPauseIngest = `
-		UPDATE documents SET status = 'paused', error_message = $3, next_attempt_at = NULL,
+		UPDATE documents SET status = $4, error_message = $3, next_attempt_at = NULL,
 			locked_until = NULL, lease_token = '', updated_at = now()
 		WHERE ` + leaseHeld
 
@@ -493,28 +497,4 @@ const (
 
 	GoldenDelete = `
 		DELETE FROM golden_questions WHERE user_id = $1 AND id = $2`
-)
-
-// ResumeProfile queries
-const (
-	ResumeProfileInsert = `
-		INSERT INTO resume_profiles (id, document_id, knowledge_base_id, candidate_name, email, phone, summary, skills, experience, education, certifications, raw_extracted, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`
-
-	ResumeProfileSelectByDocID = `
-		SELECT * FROM resume_profiles WHERE document_id = $1`
-
-	ResumeProfileSelectByKBID = `
-		SELECT * FROM resume_profiles WHERE knowledge_base_id = $1 ORDER BY candidate_name ASC`
-
-	ResumeProfileSearchByName = `
-		SELECT * FROM resume_profiles
-		WHERE knowledge_base_id = ANY($1)
-		AND candidate_name ILIKE '%' || $2 || '%'`
-
-	ResumeProfileDelete = `
-		DELETE FROM resume_profiles WHERE id = $1`
-
-	ResumeProfileDeleteByDocID = `
-		DELETE FROM resume_profiles WHERE document_id = $1`
 )

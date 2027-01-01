@@ -1,4 +1,4 @@
-.PHONY: stop stop-backend stop-frontend check chat-eval eval-gate eval-baseline run build dev-infra dev-infra-down dev-infra-reranker dev-infra-gpu proto-gen test lint loadtest frontend-dev frontend-build docker-up docker-down
+.PHONY: stop stop-backend stop-frontend check chat-eval eval-gate eval-baseline run build dev-infra dev-infra-down dev-infra-reranker dev-infra-gpu graph-rebuild proto-gen test lint loadtest frontend-dev frontend-build docker-up docker-down
 
 # Go backend
 run:
@@ -63,7 +63,7 @@ proto-gen:
 		--go-grpc_out=proto/docreader --go-grpc_opt=paths=source_relative \
 		docreader.proto
 
-# Development infrastructure (postgres, qdrant, docreader; neo4j/reranker/gpu optional)
+# Development infrastructure (postgres, qdrant, neo4j, minio, docreader; reranker/gpu optional)
 dev-infra:
 	docker compose -f docker-compose.dev.yml up -d --build
 
@@ -73,6 +73,10 @@ dev-infra-down:
 # The cross-encoder reranker (off by default; the eval uses it when it is up)
 dev-infra-reranker:
 	docker compose -f docker-compose.dev.yml --profile reranker up -d --build reranker
+
+# Fill Neo4j again from Postgres, without model calls
+graph-rebuild:
+	go run ./cmd/graphrebuild
 
 # Development infrastructure with GPU/MinerU support
 dev-infra-gpu:

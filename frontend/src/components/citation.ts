@@ -7,6 +7,8 @@ export interface CitedPassage {
   page?: number
   /** Start of the passage, for when its chunk no longer exists. */
   text: string
+  /** The sentence to highlight, when only part of the chunk is cited. */
+  quote?: string
   /** The source is the document's summary, not a passage. */
   summary?: boolean
 }

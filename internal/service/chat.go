@@ -19,17 +19,16 @@ import (
 )
 
 type ChatService struct {
-	searchSvc         *SearchService
-	rerankSvc         *RerankService
-	llmClients        map[llm.Provider]llm.Client
-	messageRepo       repository.MessageRepository
-	sessionRepo       repository.SessionRepository
-	chunkRepo         repository.ChunkRepository
-	docRepo           repository.DocumentRepository
-	kbRepo            repository.KnowledgeBaseRepository
-	resumeProfileRepo repository.ResumeProfileRepository
-	summaries         repository.SummaryRepository // optional (SetSummaries)
-	config            *config.Config
+	searchSvc   *SearchService
+	rerankSvc   *RerankService
+	llmClients  map[llm.Provider]llm.Client
+	messageRepo repository.MessageRepository
+	sessionRepo repository.SessionRepository
+	chunkRepo   repository.ChunkRepository
+	docRepo     repository.DocumentRepository
+	kbRepo      repository.KnowledgeBaseRepository
+	summaries   repository.SummaryRepository // optional (SetSummaries)
+	config      *config.Config
 }
 
 // SetSummaries lets summaries and comparisons use the section summaries
@@ -45,20 +44,18 @@ func NewChatService(
 	chunkRepo repository.ChunkRepository,
 	docRepo repository.DocumentRepository,
 	kbRepo repository.KnowledgeBaseRepository,
-	resumeProfileRepo repository.ResumeProfileRepository,
 	cfg *config.Config,
 ) *ChatService {
 	return &ChatService{
-		searchSvc:         searchSvc,
-		rerankSvc:         rerankSvc,
-		llmClients:        llmClients,
-		messageRepo:       messageRepo,
-		sessionRepo:       sessionRepo,
-		chunkRepo:         chunkRepo,
-		docRepo:           docRepo,
-		kbRepo:            kbRepo,
-		resumeProfileRepo: resumeProfileRepo,
-		config:            cfg,
+		searchSvc:   searchSvc,
+		rerankSvc:   rerankSvc,
+		llmClients:  llmClients,
+		messageRepo: messageRepo,
+		sessionRepo: sessionRepo,
+		chunkRepo:   chunkRepo,
+		docRepo:     docRepo,
+		kbRepo:      kbRepo,
+		config:      cfg,
 	}
 }
 
@@ -78,7 +75,6 @@ type ChatRequest struct {
 type chatPipelineContext struct {
 	request        *ChatRequest
 	userID         string
-	kbType         string // "general", "resume", etc.
 	history        []llm.Message
 	rawMessages    []*models.Message // Raw messages for history reference extraction
 	replaced       *models.Message   // the question asked again (request.Replace)
@@ -143,7 +139,15 @@ func (s *ChatService) AuthorizeDocuments(ctx context.Context, userID string, doc
 		docKBs = append(docKBs, doc.KnowledgeBaseID)
 	}
 	if len(kbIDs) == 0 {
+		// A file of a Graph section is not for chat.
 		kbIDs = uniqueIDs(docKBs)
+		owned, err := OwnedKBIDs(ctx, s.kbRepo, userID, kbIDs)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(owned) != len(kbIDs) {
+			return nil, nil, ErrDocNotFound
+		}
 	}
 	return docIDs, kbIDs, nil
 }
@@ -156,7 +160,6 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	pCtx := &chatPipelineContext{
 		request:  req,
 		userID:   userID,
-		kbType:   s.kbType(ctx, req.KnowledgeBaseIDs),
 		eventBus: eventBus,
 	}
 
@@ -180,17 +183,6 @@ func (s *ChatService) StreamChat(ctx context.Context, req *ChatRequest, userID s
 	err := s.answer(ctx, pCtx)
 	s.saveAnswer(ctx, pCtx, answerStatus(ctx, err))
 	return err
-}
-
-// kbType is the type of the chat's first knowledge base, "general" by default.
-func (s *ChatService) kbType(ctx context.Context, kbIDs []string) string {
-	if len(kbIDs) > 0 && s.kbRepo != nil {
-		if kb, err := s.kbRepo.GetByID(ctx, kbIDs[0]); err == nil && kb.Type != "" {
-			trace.Logf(ctx, "Chat using KB type: %s", kb.Type)
-			return kb.Type
-		}
-	}
-	return "general"
 }
 
 // answer plans, gathers context for and streams the answer to one question.
@@ -250,7 +242,7 @@ func (s *ChatService) sendReferences(ctx context.Context, pCtx *chatPipelineCont
 func (s *ChatService) runLookup(ctx context.Context, pCtx *chatPipelineContext) error {
 	eventBus := pCtx.eventBus
 
-	// Stage 3: Hybrid search (vector + keyword + graph)
+	// Stage 3: Hybrid search (vector + keyword)
 	if len(pCtx.request.KnowledgeBaseIDs) > 0 {
 		label := "Searching your knowledge base"
 		if pCtx.plan != nil && len(pCtx.plan.Searches) > 0 {
@@ -484,18 +476,6 @@ func (s *ChatService) formatContext(pCtx *chatPipelineContext) {
 
 	sources := pCtx.sourcesText(0)
 
-	// Use resume-specific template when applicable
-	if pCtx.kbType == "resume" && s.config.Prompts.ResumeContextTemplate != "" {
-		template := s.config.Prompts.ResumeContextTemplate
-		// Build profile summary from search results' document IDs
-		profileSummary := s.buildResumeProfileSummary(context.Background(), pCtx)
-		template = strings.Replace(template, "{{.Profile}}", profileSummary, 1)
-		template = strings.Replace(template, "{{.Context}}", sources, 1)
-		template = strings.Replace(template, "{{.Question}}", pCtx.rewrittenQuery, 1)
-		pCtx.finalContext = withTaskNote(pCtx.taskNote, template)
-		return
-	}
-
 	template := s.config.Prompts.ContextTemplate
 	template = strings.Replace(template, "{{.Context}}", sources, 1)
 	template = strings.Replace(template, "{{.Question}}", pCtx.rewrittenQuery, 1)
@@ -511,50 +491,13 @@ func withTaskNote(note, prompt string) string {
 	return note + "\n\n" + prompt
 }
 
-// buildResumeProfileSummary renders the saved profile of every resume among
-// the final results, in result order.
-func (s *ChatService) buildResumeProfileSummary(ctx context.Context, pCtx *chatPipelineContext) string {
-	if s.resumeProfileRepo == nil || len(pCtx.rerankResults) == 0 {
-		return "No candidate profiles found."
-	}
-
-	now := time.Now()
-	seenDocs := make(map[string]bool)
-	var summary strings.Builder
-	var cands []namedRoles
-	for _, r := range pCtx.rerankResults {
-		if r.DocumentID == "" || seenDocs[r.DocumentID] {
-			continue
-		}
-		seenDocs[r.DocumentID] = true
-		profile, err := s.resumeProfileRepo.GetByDocumentID(ctx, r.DocumentID)
-		if err != nil || profile == nil {
-			continue
-		}
-		summary.WriteString(formatResumeProfile(profile, now))
-		summary.WriteString("\n")
-		cands = append(cands, namedRoles{name: firstNonEmpty(strings.TrimSpace(profile.CandidateName), "Candidate"), roles: profileRoles(profile, now)})
-	}
-	summary.WriteString(sharedEmploymentBlock(cands))
-
-	if summary.Len() == 0 {
-		return "No candidate profiles found."
-	}
-	return summary.String()
-}
-
 func (s *ChatService) streamGenerate(ctx context.Context, pCtx *chatPipelineContext) error {
 	llmClient := s.getLLMClient(ctx, pCtx.request.Provider)
 	if llmClient == nil {
 		return ErrNeedModelKey
 	}
 
-	// Select system prompt based on KB type
-	systemPrompt := s.config.Prompts.System
-	if pCtx.kbType == "resume" && s.config.Prompts.ResumeSystem != "" {
-		systemPrompt = s.config.Prompts.ResumeSystem
-	}
-	systemPrompt = withTodayDate(systemPrompt, time.Now())
+	systemPrompt := withTodayDate(s.config.Prompts.System, time.Now())
 
 	messages := []llm.Message{
 		{Role: "system", Content: systemPrompt},

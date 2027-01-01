@@ -60,8 +60,7 @@ func main() {
 
 	chunkRepo := repository.NewChunkRepository(db)
 	kbRepo := repository.NewKnowledgeBaseRepository(db)
-	resumeProfileRepo := repository.NewResumeProfileRepository(db)
-	searchSvc := service.NewSearchService(embeddingSvc, qdrant, nil, chunkRepo, resumeProfileRepo, cfg)
+	searchSvc := service.NewSearchService(embeddingSvc, qdrant, chunkRepo, cfg)
 
 	crossEncoder := service.NewCrossEncoderClient(cfg.Reranker.URL)
 	var rerankSvc *service.RerankService

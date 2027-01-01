@@ -8,11 +8,11 @@ import { errorMessage, useToastStore } from '../stores/toast'
 import FileUpload from '../components/FileUpload.vue'
 import DocumentRow from '../components/DocumentRow.vue'
 import DocumentDrawer from '../components/DocumentDrawer.vue'
-import CandidateProfiles from '../components/CandidateProfiles.vue'
+import GraphNote from '../components/GraphNote.vue'
+import UploadList from '../components/UploadList.vue'
 import KnowledgeBaseFormModal, { type KBFormPayload } from '../components/KnowledgeBaseFormModal.vue'
 import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
 import BaseButton from '../components/ui/BaseButton.vue'
-import BaseSpinner from '../components/ui/BaseSpinner.vue'
 import type { Document, KnowledgeBase } from '../types'
 
 const store = useDocumentStore()
@@ -65,7 +65,7 @@ async function submitKB(payload: KBFormPayload) {
     await store.updateKnowledgeBase(kbForm.value.kb.id, { name: payload.name, description: payload.description })
     toast.success('Knowledge base updated')
   } else {
-    const kb = await store.createKnowledgeBase(payload.name, payload.description, payload.type)
+    const kb = await store.createKnowledgeBase(payload.name, payload.description)
     store.selectKB(kb)
     toast.success('Knowledge base created', 'Add some documents to get started.')
   }
@@ -87,7 +87,6 @@ async function confirmDeleteKB() {
 }
 
 function kbColor(kb: KnowledgeBase) {
-  if (kb.type === 'resume') return 'from-amber-300 to-amber-500'
   const palette = ['from-primary-400 to-primary-600', 'from-sky-400 to-sky-600', 'from-violet-400 to-violet-600', 'from-rose-400 to-rose-500', 'from-teal-400 to-teal-600']
   let h = 0
   for (const c of kb.id) h = (h * 31 + c.charCodeAt(0)) >>> 0
@@ -236,10 +235,7 @@ function startChat() {
               {{ kb.name.charAt(0).toUpperCase() }}
             </span>
             <span class="min-w-0 flex-1">
-              <span class="flex items-center gap-1.5">
-                <span :class="['truncate text-sm font-medium', store.selectedKB?.id === kb.id ? 'text-primary-800' : 'text-gray-800']">{{ kb.name }}</span>
-                <span v-if="kb.type === 'resume'" class="shrink-0 rounded-full bg-amber-100 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wide text-amber-700">Resume</span>
-              </span>
+              <span :class="['block truncate text-sm font-medium', store.selectedKB?.id === kb.id ? 'text-primary-800' : 'text-gray-800']">{{ kb.name }}</span>
               <span class="block text-[11px] text-gray-400">{{ kb.doc_count }} document{{ kb.doc_count === 1 ? '' : 's' }}</span>
             </span>
           </div>
@@ -276,10 +272,7 @@ function startChat() {
             {{ store.selectedKB.name.charAt(0).toUpperCase() }}
           </span>
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2">
-              <h1 class="truncate text-2xl font-semibold tracking-tight text-gray-900">{{ store.selectedKB.name }}</h1>
-              <span v-if="store.selectedKB.type === 'resume'" class="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-700">Resume</span>
-            </div>
+            <h1 class="truncate text-2xl font-semibold tracking-tight text-gray-900">{{ store.selectedKB.name }}</h1>
             <p v-if="store.selectedKB.description" class="mt-1 text-sm text-gray-500">{{ store.selectedKB.description }}</p>
             <button
               v-else
@@ -362,57 +355,13 @@ function startChat() {
           <BaseButton v-else :disabled="startingAll" @click="startAll">Start processing</BaseButton>
         </div>
 
-        <CandidateProfiles v-if="store.selectedKB.type === 'resume' && store.profiles.length" :profiles="store.profiles" />
-
         <!-- Upload -->
         <div class="space-y-2">
           <FileUpload :compact="store.documents.length > 0" @upload="onUpload" @rejected="onRejected" />
-          <TransitionGroup name="list-stagger" tag="div" class="space-y-2">
-            <div
-              v-for="u in store.uploads"
-              :key="u.id"
-              :class="['flex items-center gap-3 rounded-xl border bg-white px-4 py-2.5', u.status === 'error' ? 'border-red-200' : 'border-border']"
-            >
-              <span
-                :class="[
-                  'w-7 h-7 shrink-0 rounded-lg flex items-center justify-center',
-                  u.status === 'error' ? 'bg-red-50 text-red-600' : u.status === 'done' ? 'bg-primary-100 text-primary-700' : 'bg-sky-50 text-sky-600',
-                ]"
-              >
-                <svg v-if="u.status === 'done'" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" />
-                </svg>
-                <svg v-else-if="u.status === 'error'" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M12 8v4m0 4h.01" />
-                </svg>
-                <BaseSpinner v-else size="sm" />
-              </span>
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center justify-between gap-2 text-sm">
-                  <span class="truncate text-gray-800">{{ u.name }}</span>
-                  <span class="shrink-0 text-xs text-gray-400 tabular-nums">
-                    {{ u.status === 'error' ? 'Failed' : u.status === 'done' ? 'Uploaded' : `${Math.round(u.progress * 100)}%` }}
-                  </span>
-                </div>
-                <p v-if="u.error" class="text-xs text-red-600">{{ u.error }}</p>
-                <div v-else class="mt-1.5 h-1 overflow-hidden rounded-full bg-surface-tertiary">
-                  <div class="h-full rounded-full bg-primary-500 transition-all duration-300" :style="{ width: `${u.progress * 100}%` }" />
-                </div>
-              </div>
-              <button
-                v-if="u.status === 'error'"
-                type="button"
-                @click="store.removeUpload(u.id)"
-                class="shrink-0 rounded p-1 text-gray-400 hover:text-gray-700"
-                aria-label="Dismiss"
-              >
-                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
-            </div>
-          </TransitionGroup>
+          <UploadList :uploads="store.uploads" @dismiss="store.removeUpload" />
         </div>
+
+        <GraphNote />
 
         <!-- Documents -->
         <section v-if="store.documents.length > 0 || store.loading">
@@ -501,6 +450,7 @@ function startChat() {
         <div class="mt-6">
           <BaseButton @click="kbForm = { open: true, kb: null }">Create a knowledge base</BaseButton>
         </div>
+        <GraphNote class="mt-8 text-left" />
       </div>
     </div>
 

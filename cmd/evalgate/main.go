@@ -107,13 +107,12 @@ func run(ctx context.Context, dir string, update bool, summaryPath string, keep 
 	kbRepo := repository.NewKnowledgeBaseRepository(db)
 	docRepo := repository.NewDocumentRepository(db)
 	chunkRepo := repository.NewChunkRepository(db)
-	profileRepo := repository.NewResumeProfileRepository(db)
 	settingsSvc := service.NewSettingsService(repository.NewUserSettingsRepository(db), cfg, embeddingSvc.Info())
 	settingsSvc.SetEmbedder(embeddingSvc)
 	noModels := map[llm.Provider]llm.Client{}
-	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, profileRepo, service.NewDocReaderClient(cfg.DocReader.Addr, time.Duration(cfg.DocReader.ParseTimeoutMinutes)*time.Minute), embeddingSvc, qdrant, nil, noModels, settingsSvc, cfg)
+	docSvc := service.NewDocumentService(docRepo, chunkRepo, kbRepo, service.NewDocReaderClient(cfg.DocReader.Addr, time.Duration(cfg.DocReader.ParseTimeoutMinutes)*time.Minute), embeddingSvc, qdrant, noModels, settingsSvc, cfg)
 	docSvc.SetStorage(storageFor(cfg))
-	searchSvc := service.NewSearchService(embeddingSvc, qdrant, nil, chunkRepo, profileRepo, cfg)
+	searchSvc := service.NewSearchService(embeddingSvc, qdrant, chunkRepo, cfg)
 
 	userID, err := gateUser(ctx, userRepo)
 	if err != nil {
@@ -158,7 +157,7 @@ func run(ctx context.Context, dir string, update bool, summaryPath string, keep 
 	if err != nil {
 		return 0, fmt.Errorf("eval: %w", err)
 	}
-	chatSvc := service.NewChatService(searchSvc, nil, noModels, nil, nil, chunkRepo, docRepo, kbRepo, profileRepo, cfg)
+	chatSvc := service.NewChatService(searchSvc, nil, noModels, nil, nil, chunkRepo, docRepo, kbRepo, cfg)
 	if err := chatSvc.ScoreContext(ctx, dataset, nil, report); err != nil {
 		return 0, fmt.Errorf("scoring the context: %w", err)
 	}

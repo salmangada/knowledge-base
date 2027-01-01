@@ -13,7 +13,7 @@ import (
 // responsesClient is a client of OpenAI's own server, here srv.
 func responsesClient(url string) *OpenAIClient {
 	c := NewOpenAIClient("key", url)
-	c.responsesAPI = true
+	c.officialAPI = true
 	return c
 }
 
@@ -96,11 +96,11 @@ func TestResponses_ClassicModelsKeepTheirSettings(t *testing.T) {
 
 func TestResponses_OnlyForToolsOnOpenAIsOwnServer(t *testing.T) {
 	for url, own := range map[string]bool{"": true, "https://api.openai.com/v1": true, "https://eu.api.openai.com/v1/": true, "http://localhost:8000/v1": false, "https://api.openai.com.example.org/v1": false} {
-		if got := NewOpenAIClient("k", url).responsesAPI; got != own {
+		if got := NewOpenAIClient("k", url).officialAPI; got != own {
 			t.Errorf("%q: Responses API = %v", url, got)
 		}
 	}
-	if NewDeepSeekClient("k", "", "").responsesAPI {
+	if NewDeepSeekClient("k", "", "").officialAPI {
 		t.Error("DeepSeek has no Responses API")
 	}
 	srv := newSSEServer(t, plainAnswer)

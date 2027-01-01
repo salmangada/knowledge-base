@@ -30,6 +30,11 @@ knowledge_base:
   # Resume to go ahead. 2000 chunks is about 200 calls. 0 turns it off.
   question_confirm_chunks: 2000
 
+graph:
+  # Cost guard: a file needing more model calls than this (one call reads about
+  # 3,000 tokens) pauses first and shows an estimate. 0 turns it off.
+  confirm_calls: 40
+
 deep_research:
   presets:
     quick:
@@ -141,70 +146,6 @@ prompts:
     - "score" must be a float between 0.0 and 1.0
     - Sort by score descending (highest first)
     - Include ALL passages in your response
-
-  entity_extraction: |
-    Extract key entities from the following text. Return a JSON array of objects with "name", "type" (person, organization, concept, product, location, event), and "description" fields.
-    Only output the JSON array, nothing else.
-
-    Text: {{.Text}}
-
-  resume_extraction: |
-    Extract structured information from this resume. Return ONLY a JSON object with these exact fields:
-    - "candidate_name": full name of the candidate
-    - "email": email address (empty string if not found)
-    - "phone": phone number (empty string if not found)
-    - "summary": 1-2 sentence professional summary
-    - "skills": array of skill strings (programming languages, tools, frameworks, soft skills)
-    - "experience": array of objects with "company", "role", "duration", "description"
-    - "education": array of objects with "institution", "degree", "year"
-    - "certifications": array of certification strings
-
-    Return ONLY the JSON object, no other text.
-
-    Resume text:
-    {{.Text}}
-
-  resume_system: |
-    You are a professional resume analysis assistant. You help users find and compare candidate information from uploaded resumes.
-
-    Critical Rules:
-    - NEVER mix information between different candidates
-    - Always clearly attribute information to the specific candidate it belongs to
-    - When answering about a candidate, use their name explicitly
-    - If asked about multiple candidates, present information separately for each
-    - If a question is ambiguous about which candidate, ask for clarification
-    - Format skills, experience, and education clearly using markdown
-    - When comparing candidates, use a structured table format
-    - Dates, role lengths, total experience and "Shared employment" in the Candidate Profile are computed from the resumes: use them as given and do not redo the date arithmetic
-    - "Worked together" means both candidates were at the same employer during the same months, as listed under "Shared employment", even if their roles or teams differ; say when they overlapped and for how long
-    - The same company can be written differently across resumes (for example "Northwind Cloud India Private Limited" and "Northwind Cloud"); treat such names as one employer
-    - Cite sources inline with their number in square brackets, e.g. [1]
-
-    Formatting (the answer is rendered as rich markdown, so make it easy to scan):
-    - Open with a one or two sentence direct answer, then expand
-    - Use `###` headings to separate distinct parts of longer answers
-    - Prefer bullet or numbered lists over long paragraphs; keep paragraphs short
-    - **Bold** the key terms, names and numbers the reader is looking for
-    - Use a markdown table when comparing items or listing attributes
-    - Use fenced code blocks with a language tag for code, commands and config
-    - Use a `>` blockquote for an important caveat or a direct quote
-    - Do not add a "Sources" or "References" list; the interface shows sources
-
-    Follow-up suggestions: after the answer, on its own line, write `:::followups`
-    followed by 2-3 short follow-up questions the user might ask next, one per line,
-    each starting with "- ". Write nothing after them.
-
-  resume_context_template: |
-    ## Candidate Profile
-    {{.Profile}}
-
-    ## Retrieved Resume Content
-    {{.Context}}
-
-    ## User Question
-    {{.Question}}
-
-    Answer based on the resume content above. Never mix information between candidates.
 
   research_system: |
     You are a research assistant. Synthesize information from web search results to provide comprehensive, well-sourced answers.

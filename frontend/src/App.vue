@@ -29,12 +29,14 @@ function logout() {
 const navItems = [
   { to: '/', name: 'documents', label: 'Documents', icon: 'folder', auth: true },
   { to: '/chat', name: 'chat', label: 'Chat', icon: 'chat', auth: true },
+  { to: '/graph', name: 'graph', label: 'Graph', icon: 'graph', auth: true },
   { to: '/eval', name: 'eval', label: 'Eval', icon: 'eval', auth: true },
   { to: '/research', name: 'research', label: 'Research', icon: 'globe' },
 ]
 
 function isActive(item: { name: string; to: string }) {
   if (item.name === 'documents') return route.path === '/'
+  if (item.name === 'graph') return route.path.startsWith('/graph')
   return route.name === item.name
 }
 </script>
@@ -89,6 +91,15 @@ function isActive(item: { name: string; to: string }) {
                     stroke="currentColor"
                   >
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+                  </svg>
+                  <svg
+                    v-else-if="item.icon === 'graph'"
+                    class="w-4 h-4"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                  >
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 7a2 2 0 11-4 0 2 2 0 014 0zm14-1a2 2 0 11-4 0 2 2 0 014 0zm-7 12a2 2 0 11-4 0 2 2 0 014 0zM7 7l10-1M6 9l5 7m6.5-8.3L13 16" />
                   </svg>
                   <svg
                     v-else-if="item.icon === 'eval'"

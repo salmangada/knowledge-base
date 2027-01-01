@@ -23,7 +23,7 @@ import (
 func (r *ownKBRepo) ListByUserID(_ context.Context, userID string) ([]*models.KnowledgeBase, error) {
 	var out []*models.KnowledgeBase
 	for _, kb := range r.kbs {
-		if kb.UserID == userID {
+		if kb.UserID == userID && kb.Type != models.KBTypeGraph { // as the SQL does
 			c := *kb
 			out = append(out, &c)
 		}
@@ -44,6 +44,8 @@ func twoUserKBs() *ownKBRepo {
 	return &ownKBRepo{kbs: map[string]*models.KnowledgeBase{
 		"kbA": {ID: "kbA", UserID: "A"},
 		"kbB": {ID: "kbB", UserID: "B"},
+		// B's own Graph section: as unreachable from here as A's knowledge base.
+		"sectionB": {ID: "sectionB", UserID: "B", Type: models.KBTypeGraph},
 	}}
 }
 
@@ -165,8 +167,8 @@ func TestEval_FallbackUsesCallersKBsOnly(t *testing.T) {
 func TestEval_ForeignIDsFilteredFromEverySource(t *testing.T) {
 	rec := &evalRecorder{}
 	r := newEvalRouter(twoUserKBs(), &fakeJobRepo{}, rec, "B")
-	body := `{"default_kb_ids":["kbA","kbB"],"queries":[{"query":"q","knowledge_base_ids":["kbA","kbB"],"evidence":"x"},{"query":"q2","knowledge_base_ids":["kbA"],"evidence":"x"}]}`
-	w := doReq(r, "POST", "/eval?kb_ids=kbA,kbB", []byte(body), "application/json")
+	body := `{"default_kb_ids":["kbA","kbB","sectionB"],"queries":[{"query":"q","knowledge_base_ids":["kbA","kbB","sectionB"],"evidence":"x"},{"query":"q2","knowledge_base_ids":["kbA"],"evidence":"x"}]}`
+	w := doReq(r, "POST", "/eval?kb_ids=kbA,kbB,sectionB", []byte(body), "application/json")
 	if w.Code != http.StatusOK {
 		t.Fatalf("code %d %s", w.Code, w.Body.String())
 	}
@@ -191,7 +193,7 @@ func TestEvalJob_ForeignIDsFilteredAndStored(t *testing.T) {
 	rec := &evalRecorder{ran: make(chan struct{}, 1)}
 	jobs := &fakeJobRepo{}
 	r := newEvalRouter(twoUserKBs(), jobs, rec, "B")
-	body := `{"kb_ids":["kbA","kbB"],"dataset":{"default_kb_ids":["kbA"],"queries":[{"query":"q","knowledge_base_ids":["kbA"],"evidence":"x"}]}}`
+	body := `{"kb_ids":["kbA","kbB","sectionB"],"dataset":{"default_kb_ids":["kbA","sectionB"],"queries":[{"query":"q","knowledge_base_ids":["kbA"],"evidence":"x"}]}}`
 	w := doReq(r, "POST", "/eval/jobs", []byte(body), "application/json")
 	if w.Code != http.StatusCreated {
 		t.Fatalf("code %d %s", w.Code, w.Body.String())
@@ -225,7 +227,7 @@ func TestEvalJob_GetOtherUsersJob404(t *testing.T) {
 func TestSearch_ForeignKB404(t *testing.T) {
 	r := asUser("B")
 	r.POST("/search", NewSearchHandler(nil, twoUserKBs(), &fakeKeys{ready: service.Readiness{Embedding: true}}).Search)
-	for _, ids := range []string{`["kbA"]`, `["kbB","kbA"]`, `["missing"]`} {
+	for _, ids := range []string{`["kbA"]`, `["kbB","kbA"]`, `["missing"]`, `["sectionB"]`} {
 		w := postJSON(r, "/search", `{"query":"q","knowledge_base_ids":`+ids+`}`)
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("%s: code %d %s, want 404", ids, w.Code, w.Body.String())
@@ -297,7 +299,7 @@ func TestChat_CrossUserSessionsAndKBs404(t *testing.T) {
 		"sB": {ID: "sB", UserID: "B"},
 	}}
 	msgs := &fakeMessageRepo{}
-	svc := service.NewChatService(nil, nil, nil, msgs, sessions, nil, nil, twoUserKBs(), nil, &config.Config{})
+	svc := service.NewChatService(nil, nil, nil, msgs, sessions, nil, nil, twoUserKBs(), &config.Config{})
 	h := NewChatHandler(svc, &fakeKeys{ready: service.Readiness{Embedding: true, Model: true}})
 	r := asUser("B")
 	r.POST("/chat/:session_id", h.Chat)
@@ -309,6 +311,7 @@ func TestChat_CrossUserSessionsAndKBs404(t *testing.T) {
 		{"post into A's session", "POST", "/chat/sA", `{"query":"hi"}`},
 		{"post with A's KB", "POST", "/chat/sB", `{"query":"hi","knowledge_base_ids":["kbA"]}`},
 		{"post with mixed KBs", "POST", "/chat/sB", `{"query":"hi","knowledge_base_ids":["kbB","kbA"]}`},
+		{"post with own Graph section", "POST", "/chat/sB", `{"query":"hi","knowledge_base_ids":["sectionB"]}`},
 		{"post into missing session", "POST", "/chat/nope", `{"query":"hi"}`},
 		{"read A's messages", "GET", "/sessions/sA/messages", ""},
 		{"rename A's session", "PUT", "/sessions/sA", `{"title":"x"}`},

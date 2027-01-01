@@ -92,6 +92,9 @@ func (q *QdrantStore) EnsureCollection(ctx context.Context, dimension int) error
 			},
 		},
 	})
+	if status.Code(err) == codes.AlreadyExists {
+		return nil // another worker created it at the same moment
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create collection %s: %w", name, err)
 	}

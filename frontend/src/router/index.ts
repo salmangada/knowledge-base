@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
+import { scrollBehavior } from './scroll'
 
 const routes = [
   {
@@ -31,6 +32,24 @@ const routes = [
     meta: { requiresAuth: true },
   },
   {
+    path: '/graph',
+    name: 'graph',
+    component: () => import('../views/GraphView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
+    path: '/graph/sections/:id',
+    name: 'graph-section',
+    component: () => import('../views/GraphSectionView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
+    path: '/graph/things/:id',
+    name: 'graph-thing',
+    component: () => import('../views/GraphThingView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
     // The standalone search page was removed: chat answers now show the
     // retrieved passages (with scores) inline.
     path: '/search',
@@ -53,6 +72,7 @@ const routes = [
 const router = createRouter({
   history: createWebHistory(),
   routes,
+  scrollBehavior,
 })
 
 router.beforeEach((to) => {

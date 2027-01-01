@@ -22,6 +22,8 @@ export const STEP_LABELS: Record<string, string> = {
   questions: 'Generate questions',
   embed: 'Embed',
   summarize: 'Summarize',
+  extract: 'Find people and things',
+  connect: 'Connect them',
   finalize: 'Finalize',
 }
 
@@ -72,6 +74,18 @@ export function stepFacts(step: IngestStep): string[] {
       if (n(d.sections)) facts.push(`${fmt(d.sections_summarized ?? d.sections)} of ${fmt(d.sections)} parts`)
       if (d.copied_from) facts.push(`copied from ${d.copied_from}`)
       break
+    case 'extract':
+    case 'connect':
+      if (d.things !== undefined) facts.push(`${fmt(d.things)} people and things`, `${fmt(d.connections)} connections`)
+      if (n(d.new)) facts.push(`${fmt(d.new)} new`)
+      if (n(d.questions)) facts.push(`${fmt(d.questions)} to review`)
+      if (d.left_out && typeof d.left_out === 'object') {
+        for (const [reason, count] of Object.entries(d.left_out)) facts.push(`left out ${fmt(count)}: ${reason}`)
+      }
+      if (d.model) facts.push(String(d.model))
+      else if (d.provider) facts.push(String(d.provider))
+      if (n(d.estimated_calls)) facts.push(`about ${fmt(d.estimated_calls)} model calls`)
+      break
   }
   if (step.status === 'skipped' && d.skipped) facts.unshift(`skipped: ${d.skipped}`)
   if (n(step.model_calls)) facts.push(`${fmt(step.model_calls)} model call${n(step.model_calls) === 1 ? '' : 's'}`)
@@ -97,21 +111,33 @@ export interface Activity {
   total?: number
 }
 
+// The step after the last finished stage, for knowledge base documents and
+// for files of a Graph section.
+const NEXT_STEP: Record<string, string> = {
+  '': 'Parsing', parsed: 'Generating questions', enriched: 'Embedding', embedded: 'Summarizing',
+}
+const NEXT_SECTION_STEP: Record<string, string> = {
+  '': 'Parsing', parsed: 'Embedding', embedded: 'Finding people and things', extracted: 'Connecting',
+}
+
+/** What a document in processing is doing now. */
+export function nextStep(stage = '', inSection = false): string {
+  return (inSection ? NEXT_SECTION_STEP : NEXT_STEP)[stage] ?? 'Finishing'
+}
+
 /** What a document being processed is doing now, with counts when known. */
-export function currentActivity(doc: Pick<Document, 'status' | 'stage'>, progress?: ChunkProgress): Activity | null {
+export function currentActivity(doc: Pick<Document, 'status' | 'stage'>, progress?: ChunkProgress, inSection = false): Activity | null {
   if (doc.status === 'pending') return { label: 'Waiting for a worker' }
   if (doc.status !== 'processing') return null
   const p = progress ?? { chunks: 0, embedded: 0, with_questions: 0 }
-  switch (doc.stage ?? '') {
-    case '':
-      return p.chunks ? { label: 'Parsing', done: p.chunks } : { label: 'Parsing' }
-    case 'parsed':
-      return { label: 'Generating questions', done: p.with_questions, total: p.chunks }
-    case 'enriched':
-      return { label: 'Embedding', done: p.embedded, total: p.chunks }
-    case 'embedded':
-      return { label: 'Summarizing' }
-    default:
-      return { label: 'Finishing' }
+  const label = nextStep(doc.stage, inSection)
+  switch (label) {
+    case 'Parsing':
+      return p.chunks ? { label, done: p.chunks } : { label }
+    case 'Generating questions':
+      return { label, done: p.with_questions, total: p.chunks }
+    case 'Embedding':
+      return { label, done: p.embedded, total: p.chunks }
   }
+  return { label }
 }

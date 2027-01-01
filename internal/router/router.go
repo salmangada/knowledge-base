@@ -20,7 +20,8 @@ type Options struct {
 // privateProxies are the addresses whose X-Forwarded-For is trusted.
 var privateProxies = []string{"127.0.0.1", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"}
 
-const uploadRoute = "/api/v1/knowledge-bases/:id/documents"
+// uploadRoutes take a file, so their bodies may be larger.
+var uploadRoutes = []string{"/api/v1/knowledge-bases/:id/documents", "/api/v1/graph/sections/:id/documents"}
 
 func NewRouter(
 	jwtSecret string,
@@ -35,6 +36,7 @@ func NewRouter(
 	evalHandler *handler.EvalHandler,
 	deepResearchHandler *handler.DeepResearchHandler,
 	feedbackHandler *handler.FeedbackHandler,
+	graphHandler *handler.GraphHandler,
 ) *gin.Engine {
 	r := gin.New()
 	if err := r.SetTrustedProxies(privateProxies); err != nil {
@@ -45,7 +47,11 @@ func NewRouter(
 	if cors := middleware.CORSMiddleware(opts.CORSOrigins); cors != nil {
 		r.Use(cors)
 	}
-	r.Use(middleware.BodyLimit(opts.MaxBodyBytes, map[string]int64{uploadRoute: opts.MaxUploadBytes}))
+	uploads := map[string]int64{}
+	for _, route := range uploadRoutes {
+		uploads[route] = opts.MaxUploadBytes
+	}
+	r.Use(middleware.BodyLimit(opts.MaxBodyBytes, uploads))
 
 	// Health check
 	r.GET("/health", func(c *gin.Context) {
@@ -74,7 +80,6 @@ func NewRouter(
 			kb.DELETE("/:id", kbHandler.Delete)
 			kb.POST("/:id/documents", docHandler.Upload)
 			kb.GET("/:id/documents", docHandler.List)
-			kb.GET("/:id/profiles", kbHandler.ListProfiles)
 		}
 
 		// Documents
@@ -82,13 +87,36 @@ func NewRouter(
 		api.GET("/documents/:id/chunks", docHandler.GetChunks)
 		api.GET("/documents/:id/overview", docHandler.Overview)
 		api.GET("/documents/:id/file", docHandler.File)
-		api.GET("/documents/:id/profile", kbHandler.GetDocumentProfile)
 		api.DELETE("/documents/:id", docHandler.Delete)
 		api.POST("/documents/process-pending", docHandler.ProcessPending)
 		api.POST("/documents/:id/process", docHandler.Process)
 		api.POST("/documents/:id/pause", docHandler.Pause)
 		api.POST("/documents/:id/start-over", docHandler.StartOver)
 		api.POST("/documents/:id/resummarize", docHandler.Resummarize)
+
+		// Graph. Files there also use the /documents/:id routes above.
+		g := api.Group("/graph")
+		{
+			g.GET("/templates", graphHandler.Templates)
+			g.GET("/sections", graphHandler.ListSections)
+			g.POST("/sections", graphHandler.CreateSection)
+			g.GET("/sections/:id", graphHandler.GetSection)
+			g.PUT("/sections/:id", graphHandler.UpdateSection)
+			g.DELETE("/sections/:id", graphHandler.DeleteSection)
+			g.PUT("/sections/:id/schema", graphHandler.UpdateSchema)
+			g.GET("/sections/:id/documents", graphHandler.ListDocuments)
+			g.POST("/sections/:id/documents", graphHandler.Upload)
+			g.POST("/sections/:id/text", graphHandler.AddText)
+			g.POST("/sections/:id/extract-again", graphHandler.ExtractAgain)
+			g.GET("/entities", graphHandler.ListEntities)
+			g.POST("/entities/merge", graphHandler.Merge)
+			g.GET("/entities/:id", graphHandler.GetEntity)
+			g.POST("/entities/:id/separate", graphHandler.Separate)
+			g.GET("/reviews", graphHandler.ListReviews)
+			g.POST("/reviews/:id", graphHandler.AnswerReview)
+			g.POST("/reviews/:id/undo", graphHandler.UndoReview)
+			g.PUT("/facts/:id", graphHandler.CorrectFact)
+		}
 
 		// Sessions
 		api.POST("/sessions", chatHandler.CreateSession)

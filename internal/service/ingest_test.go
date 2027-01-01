@@ -27,22 +27,27 @@ type fakeParser struct {
 	batches [][]string
 	total   int32
 	fail    codes.Code // when not OK, abort with this code instead
+	mu      sync.Mutex // several workers may parse at once
 	gotSize int64
 	gotData int
 	calls   int
 }
 
 func (f *fakeParser) ParseDocumentStream(stream pb.DocReader_ParseDocumentStreamServer) error {
+	f.mu.Lock()
 	f.calls++
+	f.mu.Unlock()
 	for {
 		req, err := stream.Recv()
 		if err != nil {
 			break
 		}
+		f.mu.Lock()
 		if h := req.GetHeader(); h != nil {
 			f.gotSize = h.GetFileSize()
 		}
 		f.gotData += len(req.GetData())
+		f.mu.Unlock()
 	}
 	if f.fail != codes.OK {
 		return status.Error(f.fail, "parser said no")
@@ -117,7 +122,7 @@ func newParseFixture(t *testing.T, p *fakeParser) (*DocumentService, *storedChun
 	cfg.Storage.UploadDir = dir
 	cfg.KnowledgeBase.ChunkSize = 500
 	chunks := &storedChunks{}
-	svc := NewDocumentService(newFakeDocRepo(), chunks, &fakeKBRepo{}, nil, startFakeParser(t, p), nil, nil, nil,
+	svc := NewDocumentService(newFakeDocRepo(), chunks, &fakeKBRepo{}, startFakeParser(t, p), nil, nil,
 		map[llm.Provider]llm.Client{}, fakeUserKeys{}, cfg)
 	doc := &models.Document{ID: "d1", UserID: "A", KnowledgeBaseID: "kbA", FileName: "a.txt",
 		FileType: "txt", FilePath: path, FileSize: int64(len(data))}
@@ -275,7 +280,7 @@ func newQueueService(t *testing.T, repo *queueRepo) (*DocumentService, *storedCh
 	cfg := &config.Config{}
 	cfg.Storage.UploadDir = t.TempDir()
 	chunks := &storedChunks{}
-	svc := NewDocumentService(repo, chunks, &fakeKBRepo{}, nil, nil, nil, nil, nil,
+	svc := NewDocumentService(repo, chunks, &fakeKBRepo{}, nil, nil, nil,
 		map[llm.Provider]llm.Client{}, fakeUserKeys{}, cfg)
 	return svc, chunks
 }

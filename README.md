@@ -73,9 +73,23 @@ A self-hosted RAG app built with Go and Vue. Bring your own model, or run everyt
       <img src=".github/assets/screenshots/eval.png" alt="Retrieval evaluation metrics">
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a id="graph"></a><b>Graph</b><br>
+      Add resumes, papers or company documents and see the people, companies and topics in them, how they connect across sections, and the sentence each connection was read in. <a href="GRAPH.md">How it works and how to run it</a>.
+      <br><br>
+      <img src=".github/assets/screenshots/graph.png" alt="Graph sections and what they have in common">
+    </td>
+    <td width="50%" valign="top">
+      <b>Candidate profiles</b><br>
+      Each resume of the same person is a version: work and studies with the latest first, projects, skills, and what changed since the last one.
+      <br><br>
+      <img src=".github/assets/screenshots/graph-profile.png" alt="A candidate's profile with a tab for each resume">
+    </td>
+  </tr>
 </table>
 
-**Also included:** duplicate detection and instant copies across knowledge bases, a summary for every document, per-user upload limits, an optional Neo4j knowledge graph, an optional cross-encoder reranker, and a DocReader load-test tool.
+**Also included:** duplicate detection and instant copies across knowledge bases, a summary for every document, per-user upload limits, an optional cross-encoder reranker, and a DocReader load-test tool.
 
 ## How it works
 
@@ -126,7 +140,7 @@ Open **http://localhost**, create an account, and add a model key under **Settin
 ```bash
 make setup          # .env, Go modules, frontend packages
 make proto-gen      # generate the gRPC code
-make dev-infra      # Postgres, Qdrant, MinIO, DocReader in Docker
+make dev-infra      # Postgres, Qdrant, Neo4j, MinIO, DocReader in Docker
 make run            # backend on http://localhost:8080
 make frontend-dev   # frontend on http://localhost:5173
 ```
@@ -172,6 +186,7 @@ make dev-infra           # dev infrastructure (rebuilds DocReader)
 make dev-infra-down      # stop dev infrastructure
 make dev-infra-gpu       # dev infrastructure + MinerU on GPU
 make dev-infra-reranker  # add the optional cross-encoder reranker
+make graph-rebuild       # fill Neo4j again from Postgres
 make run                 # run the Go server
 make build               # build the binary
 make frontend-dev        # Vite dev server

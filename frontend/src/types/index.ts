@@ -16,21 +16,6 @@ export interface KnowledgeBase {
   updated_at: string
 }
 
-export interface ResumeProfile {
-  id: string
-  document_id: string
-  knowledge_base_id: string
-  candidate_name: string
-  email: string
-  phone: string
-  summary: string
-  skills: string[]
-  experience: { company: string; role: string; duration: string; description: string }[]
-  education: { institution: string; degree: string; year: string }[]
-  certifications: string[]
-  created_at: string
-}
-
 export interface Document {
   id: string
   knowledge_base_id: string
@@ -40,18 +25,18 @@ export interface Document {
   file_size: number
   // paused: waits until resumed; error_message gives the reason.
   status: 'awaiting_key' | 'pending' | 'processing' | 'ready' | 'failed' | 'paused'
-  // Last finished processing stage: '' (none yet), 'parsed', 'enriched', 'embedded', 'summarized'.
-  stage?: '' | 'parsed' | 'enriched' | 'embedded' | 'summarized'
+  // Last finished processing stage, '' for none. Files of a Graph section have 'extracted' and 'connected'.
+  stage?: '' | 'parsed' | 'enriched' | 'embedded' | 'summarized' | 'extracted' | 'connected'
   error_message?: string
   chunk_count: number
-  // Model calls of the latest processing (questions, summary, profile), retries included.
+  // Model calls of the latest processing (questions and summary, or reading it into Graph), retries included.
   llm_calls?: number
   created_at: string
 }
 
 // One run of one processing stage, as recorded in the document's trace.
 export interface IngestStep {
-  stage: 'parse' | 'copy' | 'questions' | 'embed' | 'summarize' | 'finalize' | string
+  stage: 'parse' | 'copy' | 'questions' | 'embed' | 'summarize' | 'extract' | 'connect' | 'finalize' | string
   attempt: number
   started_at: string
   duration_ms: number
@@ -59,7 +44,7 @@ export interface IngestStep {
   error?: string
   model_calls?: number
   // Stage-specific facts: parser, pages, chunks, calls, why it was skipped.
-  detail?: Record<string, string | number>
+  detail?: Record<string, string | number | Record<string, number>>
 }
 
 export interface DocumentSection {

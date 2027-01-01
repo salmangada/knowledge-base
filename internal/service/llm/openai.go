@@ -16,9 +16,9 @@ type OpenAIClient struct {
 	apiKey       string
 	baseURL      string
 	defaultModel string
-	// responsesAPI sends requests with tools to OpenAI's Responses API: its
-	// newer models take them only there. Compatible servers rarely have it.
-	responsesAPI bool
+	// officialAPI is OpenAI itself, not a compatible server. Requests with
+	// tools go to its Responses API, and replies can follow a JSON schema.
+	officialAPI bool
 	// sendReasoning gives every earlier assistant message its reasoning when
 	// tools are sent, which DeepSeek requires.
 	sendReasoning bool
@@ -38,7 +38,7 @@ func NewOpenAIClientWithModel(apiKey, baseURL, defaultModel string) *OpenAIClien
 		apiKey:       apiKey,
 		baseURL:      strings.TrimRight(config.BaseURL, "/"),
 		defaultModel: defaultModel,
-		responsesAPI: isOpenAIServer(config.BaseURL),
+		officialAPI:  isOpenAIServer(config.BaseURL),
 	}
 }
 
@@ -64,6 +64,14 @@ func (c *OpenAIClient) modelFor(opts Options) string {
 
 func (c *OpenAIClient) Chat(ctx context.Context, messages []Message, opts Options) (string, error) {
 	req := buildChatRequest(c.modelFor(opts), messages, opts, false)
+	if opts.JSONSchema != nil && c.officialAPI {
+		req.ResponseFormat = &openai.ChatCompletionResponseFormat{
+			Type: openai.ChatCompletionResponseFormatTypeJSONSchema,
+			JSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+				Name: opts.JSONSchema.Name, Schema: opts.JSONSchema.Schema, Strict: true,
+			},
+		}
+	}
 
 	resp, err := c.client.CreateChatCompletion(ctx, req)
 	if err != nil {
@@ -79,7 +87,7 @@ func (c *OpenAIClient) Chat(ctx context.Context, messages []Message, opts Option
 
 func (c *OpenAIClient) ChatStream(ctx context.Context, messages []Message, opts Options) (<-chan StreamChunk, error) {
 	model := c.modelFor(opts)
-	if len(opts.Tools) > 0 && c.responsesAPI {
+	if len(opts.Tools) > 0 && c.officialAPI {
 		return c.streamResponses(ctx, model, messages, opts)
 	}
 	req := buildChatRequest(model, messages, opts, true)

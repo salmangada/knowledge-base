@@ -1,0 +1,179 @@
+# Made-up first pages of papers.
+template: research
+documents:
+  - id: p01
+    title: sparse-routing.pdf
+    text: |
+      # Sparse Routing for Small Language Models
+      Lin Wu¹, Asha Rao², Tomás Keller¹
+      ¹ Nova Labs  ² Savitri University
+
+      **Abstract.** We present sparse routing, a way to send each token through few
+      experts. On the TinyBench dataset it halves inference cost for mixture of experts models.
+    facts:
+      - Lin Wu | AUTHORED | Sparse Routing for Small Language Models
+      - Asha Rao | AUTHORED | Sparse Routing for Small Language Models
+      - Tomás Keller | AUTHORED | Sparse Routing for Small Language Models
+      - Lin Wu | AFFILIATED_WITH | Nova Labs
+      - Tomás Keller | AFFILIATED_WITH | Nova Labs
+      - Asha Rao | AFFILIATED_WITH | Savitri University
+      - Sparse Routing for Small Language Models | ABOUT | mixture of experts
+    optional:
+      - Sparse Routing for Small Language Models | ABOUT | sparse routing
+      - Sparse Routing for Small Language Models | ABOUT | Small Language Models
+      - Sparse Routing for Small Language Models | ABOUT | TinyBench
+      - Sparse Routing for Small Language Models | ABOUT | inference cost
+  - id: p02
+    title: soil-moisture.pdf
+    text: |
+      # Estimating Soil Moisture from Phone Cameras
+      Grace Mwangi (Lakeview University), Ola Bergström (Fjord University of Technology)
+      doi:10.5555/soil.2024.017
+
+      Farmers need soil moisture estimates. We train a convolutional neural network on
+      phone photos and compare it with probe readings.
+    facts:
+      - Grace Mwangi | AUTHORED | Estimating Soil Moisture from Phone Cameras
+      - Ola Bergström | AUTHORED | Estimating Soil Moisture from Phone Cameras
+      - Grace Mwangi | AFFILIATED_WITH | Lakeview University
+      - Ola Bergström | AFFILIATED_WITH | Fjord University of Technology
+      - Estimating Soil Moisture from Phone Cameras | ABOUT | soil moisture
+      - Estimating Soil Moisture from Phone Cameras | ABOUT | convolutional neural network
+  - id: p03
+    title: graph-dedupe.pdf
+    text: |
+      Joining Records Without Mixing People
+      Priyanka Das and Noah Stein, Acme Research
+
+      Entity resolution joins records of the same person. We study how often name-only
+      rules mix up two people, and propose asking a reviewer when evidence is thin.
+      Our work builds on "Blocking Keys at Scale" by Stein and Ortega.
+    facts:
+      - Priyanka Das | AUTHORED | Joining Records Without Mixing People
+      - Noah Stein | AUTHORED | Joining Records Without Mixing People
+      - Priyanka Das | AFFILIATED_WITH | Acme Research
+      - Noah Stein | AFFILIATED_WITH | Acme Research
+      - Joining Records Without Mixing People | ABOUT | Entity resolution
+      - Joining Records Without Mixing People | CITES | Blocking Keys at Scale
+    optional:
+      - Stein | AUTHORED | Blocking Keys at Scale
+      - Noah Stein | AUTHORED | Blocking Keys at Scale
+      - Ortega | AUTHORED | Blocking Keys at Scale
+  - id: p04
+    title: battery.pdf
+    text: |
+      ## Fast Charging Without Lithium Plating
+      Hana Sato, Kyoto Energy Institute, hana.sato@example.ac.jp
+      Luca Romano, Wingtip Robotics
+
+      Lithium plating limits fast charging. A model predictive control scheme keeps the
+      anode potential above zero and cuts charge time by 28%.
+    facts:
+      - Hana Sato | AUTHORED | Fast Charging Without Lithium Plating
+      - Luca Romano | AUTHORED | Fast Charging Without Lithium Plating
+      - Hana Sato | AFFILIATED_WITH | Kyoto Energy Institute
+      - Luca Romano | AFFILIATED_WITH | Wingtip Robotics
+      - Fast Charging Without Lithium Plating | ABOUT | Lithium plating
+      - Fast Charging Without Lithium Plating | ABOUT | model predictive control
+    optional: [Fast Charging Without Lithium Plating | ABOUT | fast charging]
+  - id: p05
+    title: reading-tutors.pdf
+    text: |
+      # Do Reading Tutors Help Second Graders?
+      Maya Cohen · Department of Education, Harbour College
+
+      A randomized controlled trial with 412 pupils. Tutored pupils gained 0.21 standard
+      deviations in reading fluency after one term.
+    facts:
+      - Maya Cohen | AUTHORED | Do Reading Tutors Help Second Graders?
+      - Maya Cohen | AFFILIATED_WITH | Harbour College
+      - Do Reading Tutors Help Second Graders? | ABOUT | reading fluency
+      - Do Reading Tutors Help Second Graders? | ABOUT | randomized controlled trial
+  - id: p06
+    title: citations.pdf
+    text: |
+      # Retrieval for Long Contracts
+      Lin Wu, Nova Labs
+
+      Contracts are long and repetitive. We combine keyword search with dense retrieval.
+      Dense retrieval follows [1]; our chunking follows [2].
+
+      References
+      [1] A. Mensah. Dense Passages in Practice. 2021.
+      [2] P. Das. Where to Cut a Document. 2022.
+    facts:
+      - Lin Wu | AUTHORED | Retrieval for Long Contracts
+      - Lin Wu | AFFILIATED_WITH | Nova Labs
+      - Retrieval for Long Contracts | ABOUT | dense retrieval
+      - Retrieval for Long Contracts | ABOUT | keyword search
+      - Retrieval for Long Contracts | CITES | Dense Passages in Practice
+      - Retrieval for Long Contracts | CITES | Where to Cut a Document
+    optional:
+      - A. Mensah | AUTHORED | Dense Passages in Practice
+      - P. Das | AUTHORED | Where to Cut a Document
+  - id: p07
+    title: bees.pdf
+    text: |
+      Urban Bees Prefer Mixed Flower Beds
+      Authors: Sofia Marin; Yusuf Demir
+      Affiliation: City Ecology Lab
+
+      We counted pollinator visits in 60 parks. Mixed beds had twice the visits of
+      single-species beds. Keywords: pollinators, urban ecology
+    facts:
+      - Sofia Marin | AUTHORED | Urban Bees Prefer Mixed Flower Beds
+      - Yusuf Demir | AUTHORED | Urban Bees Prefer Mixed Flower Beds
+      - Sofia Marin | AFFILIATED_WITH | City Ecology Lab
+      - Yusuf Demir | AFFILIATED_WITH | City Ecology Lab
+      - Urban Bees Prefer Mixed Flower Beds | ABOUT | pollinators
+      - Urban Bees Prefer Mixed Flower Beds | ABOUT | urban ecology
+  - id: p08
+    title: vaccines-cold-chain.pdf
+    text: |
+      # Keeping Vaccines Cold on Motorbikes
+      Joseph Otieno* and Ruth Adeyemi†
+      *Lakeview University †Coho Clinic
+
+      Last-mile delivery breaks the cold chain. Phase change materials kept boxes under
+      8 °C for 31 hours in field tests.
+    facts:
+      - Joseph Otieno | AUTHORED | Keeping Vaccines Cold on Motorbikes
+      - Ruth Adeyemi | AUTHORED | Keeping Vaccines Cold on Motorbikes
+      - Joseph Otieno | AFFILIATED_WITH | Lakeview University
+      - Ruth Adeyemi | AFFILIATED_WITH | Coho Clinic
+      - Keeping Vaccines Cold on Motorbikes | ABOUT | cold chain
+      - Keeping Vaccines Cold on Motorbikes | ABOUT | Phase change materials
+    optional: [Keeping Vaccines Cold on Motorbikes | ABOUT | Last-mile delivery]
+  - id: p09
+    title: compiler.pdf
+    text: |
+      Incremental Type Checking in Large Monorepos
+      Dmitri Volkov, Fabrikam
+
+      Type checking a monorepo of 90M lines takes hours. We cache results per module and
+      re-check only what changed, using a dependency graph.
+    facts:
+      - Dmitri Volkov | AUTHORED | Incremental Type Checking in Large Monorepos
+      - Dmitri Volkov | AFFILIATED_WITH | Fabrikam
+      - Incremental Type Checking in Large Monorepos | ABOUT | Type checking
+    optional:
+      - Incremental Type Checking in Large Monorepos | ABOUT | dependency graph
+      - Incremental Type Checking in Large Monorepos | ABOUT | monorepo
+      - Incremental Type Checking in Large Monorepos | ABOUT | Large Monorepos
+  - id: p10
+    title: sleep.pdf
+    text: |
+      # Shift Work and Sleep Debt in Nurses
+      Quinn Abara¹ and Mei Lin²
+      1 Coho Clinic, 2 Woodgrove Health Analytics
+
+      Night shifts add sleep debt. Using wearable sensors on 88 nurses we estimate a loss of
+      41 minutes per shift.
+    facts:
+      - Quinn Abara | AUTHORED | Shift Work and Sleep Debt in Nurses
+      - Mei Lin | AUTHORED | Shift Work and Sleep Debt in Nurses
+      - Quinn Abara | AFFILIATED_WITH | Coho Clinic
+      - Mei Lin | AFFILIATED_WITH | Woodgrove Health Analytics
+      - Shift Work and Sleep Debt in Nurses | ABOUT | sleep debt
+      - Shift Work and Sleep Debt in Nurses | ABOUT | wearable sensors
+    optional: [Shift Work and Sleep Debt in Nurses | ABOUT | shift work]

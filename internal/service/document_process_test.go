@@ -233,7 +233,7 @@ func newDocFixture(t *testing.T, ready bool, docs ...*models.Document) *docFixtu
 	f.kbs = kbs
 	cfg := &config.Config{}
 	cfg.Storage.UploadDir = f.dir
-	f.svc = NewDocumentService(f.docs, f.chunks, kbs, nil, nil, nil, nil, nil,
+	f.svc = NewDocumentService(f.docs, f.chunks, kbs, nil, nil, nil,
 		map[llm.Provider]llm.Client{}, fakeUserKeys{ready: Readiness{Embedding: ready}}, cfg)
 	// No workers run in these tests: requests only queue the document and
 	// wake the pool.
@@ -475,8 +475,6 @@ func TestModelHelpersSkippedWithoutModel(t *testing.T) {
 	if err := f.svc.enrichChunksWithQuestions(ctx, doc, chunks, func([]*models.Chunk) error { saved = true; return nil }); err != nil || saved {
 		t.Fatalf("without a model nothing may be generated or saved: %v, saved=%v", err, saved)
 	}
-	f.svc.extractAndStoreEntities(ctx, doc, chunks)
-	f.svc.processResumeDocument(ctx, doc, chunks)
 	if chunks[0].Metadata != "{}" {
 		t.Fatalf("metadata changed: %s", chunks[0].Metadata)
 	}

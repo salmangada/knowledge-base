@@ -52,7 +52,7 @@ func writeDocError(c *gin.Context, err error) {
 			"document": dup.Existing,
 		})
 	case errors.Is(err, service.ErrDocNotProcessable), errors.Is(err, service.ErrDocNotPausable),
-		errors.Is(err, service.ErrDocNotReady), errors.Is(err, service.ErrSummariesOff):
+		errors.Is(err, service.ErrDocNotReady), errors.Is(err, service.ErrSummariesOff), errors.Is(err, service.ErrNoSummaryInGraph):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, service.ErrInvalidUpload), errors.Is(err, service.ErrNeedEmbeddingKey),
 		errors.Is(err, service.ErrNeedModelKey):

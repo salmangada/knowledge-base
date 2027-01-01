@@ -1,0 +1,58 @@
+name: Research papers
+description: Papers, their authors and institutions, and the concepts they cover.
+document_subject: paper
+entity_types:
+  paper:
+    label: Paper
+    plural: Papers
+    kind: work
+    keys: [doi]
+    same_name: merge
+    attrs: [doi, year]
+    hint: The paper itself, and the papers in its reference list, which it cites. Use the full title.
+  author:
+    label: Author
+    plural: Authors
+    kind: person
+    keys: [email]
+    same_name: shared
+    attrs: [email]
+    hint: Each person named under the title wrote the paper.
+  institution:
+    label: Institution
+    plural: Institutions
+    kind: organization
+    same_name: merge
+    hint: A university, lab or company the authors belong to.
+  concept:
+    label: Concept
+    plural: Concepts
+    kind: topic
+    same_name: merge
+    hint: A method, problem, dataset or field the paper is about, as the term one would search for. Only the main ones, at most 10.
+    aliases: # usual name: [what people also write]
+      Machine Learning: [ML]
+      Natural Language Processing: [NLP]
+      Retrieval-Augmented Generation: [RAG]
+      Large Language Model: [LLM, LLMs, Large Language Models]
+relation_types:
+  AUTHORED:
+    label: wrote
+    inverse: written by
+    from: [author]
+    to: [paper]
+  AFFILIATED_WITH:
+    label: is affiliated with
+    inverse: affiliated people
+    from: [author]
+    to: [institution]
+  ABOUT:
+    label: is about
+    inverse: covered in
+    from: [paper]
+    to: [concept]
+  CITES:
+    label: cites
+    inverse: cited by
+    from: [paper]
+    to: [paper]

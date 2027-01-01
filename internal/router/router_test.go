@@ -12,7 +12,7 @@ import (
 
 func TestResearchAndSettingsTestRequireAuth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	r := NewRouter("secret", Options{MaxBodyBytes: 1 << 20, MaxUploadBytes: 1 << 20}, nil, nil, nil, nil, nil, &handler.ResearchHandler{}, &handler.SettingsHandler{}, nil, nil, nil)
+	r := NewRouter("secret", Options{MaxBodyBytes: 1 << 20, MaxUploadBytes: 1 << 20}, nil, nil, nil, nil, nil, &handler.ResearchHandler{}, &handler.SettingsHandler{}, nil, nil, nil, nil)
 	for _, c := range []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/research/providers"},
 		{http.MethodPost, "/api/v1/research/chat"},

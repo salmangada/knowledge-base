@@ -14,6 +14,7 @@ type Config struct {
 	Server        ServerConfig        `mapstructure:"server"`
 	Conversation  ConversationConfig  `mapstructure:"conversation"`
 	KnowledgeBase KnowledgeBaseConfig `mapstructure:"knowledge_base"`
+	Graph         GraphConfig         `mapstructure:"graph"`
 	Prompts       PromptsConfig       `mapstructure:"prompts"`
 	Logging       LoggingConfig       `mapstructure:"-"`
 	DB            DBConfig
@@ -151,24 +152,25 @@ type KnowledgeBaseConfig struct {
 	QuestionConfirmChunks int `mapstructure:"question_confirm_chunks"`
 }
 
+type GraphConfig struct {
+	// ConfirmCalls pauses a file that needs more model calls than this (0 = off).
+	ConfirmCalls int `mapstructure:"confirm_calls"`
+}
+
 type PromptsConfig struct {
 	System          string `mapstructure:"system"`
 	ContextTemplate string `mapstructure:"context_template"`
 	Rewrite         string `mapstructure:"rewrite"`
 	// Planner overrides the built-in planner prompt (defaultPlannerPrompt).
-	Planner               string `mapstructure:"planner"`
-	Rerank                string `mapstructure:"rerank"`
-	EntityExtraction      string `mapstructure:"entity_extraction"`
-	ResumeExtraction      string `mapstructure:"resume_extraction"`
-	ResumeSystem          string `mapstructure:"resume_system"`
-	ResumeContextTemplate string `mapstructure:"resume_context_template"`
-	ResearchSystem        string `mapstructure:"research_system"`
-	ResearchContext       string `mapstructure:"research_context"`
-	DRPlan                string `mapstructure:"dr_plan"`
-	DRNotes               string `mapstructure:"dr_notes"`
-	DRGap                 string `mapstructure:"dr_gap"`
-	DRSection             string `mapstructure:"dr_section"`
-	DRAssemble            string `mapstructure:"dr_assemble"`
+	Planner         string `mapstructure:"planner"`
+	Rerank          string `mapstructure:"rerank"`
+	ResearchSystem  string `mapstructure:"research_system"`
+	ResearchContext string `mapstructure:"research_context"`
+	DRPlan          string `mapstructure:"dr_plan"`
+	DRNotes         string `mapstructure:"dr_notes"`
+	DRGap           string `mapstructure:"dr_gap"`
+	DRSection       string `mapstructure:"dr_section"`
+	DRAssemble      string `mapstructure:"dr_assemble"`
 }
 
 type ResearchConfig struct {
@@ -258,6 +260,8 @@ type StorageConfig struct {
 	MaxFileSizeMB int
 	// MaxDocsPerKB caps the documents in one knowledge base; 0 means no limit.
 	MaxDocsPerKB int
+	// MaxDocsPerSection is the same for a section of Graph.
+	MaxDocsPerSection int
 	// MaxStorageMBPerUser caps the total size of a user's files; 0 means no limit.
 	MaxStorageMBPerUser int
 	// Backend is "local" (files in UploadDir) or "minio" (any S3-compatible store).
@@ -355,6 +359,7 @@ func Load() (*Config, error) {
 		UploadDir:           getEnv("UPLOAD_DIR", "./uploads"),
 		MaxFileSizeMB:       getEnvInt("MAX_FILE_SIZE_MB", 50),
 		MaxDocsPerKB:        getEnvInt("MAX_DOCS_PER_KB", 100),
+		MaxDocsPerSection:   getEnvInt("MAX_DOCS_PER_SECTION", 1000),
 		MaxStorageMBPerUser: getEnvInt("MAX_STORAGE_MB_PER_USER", 2048),
 		Backend:             strings.ToLower(strings.TrimSpace(getEnv("STORAGE_BACKEND", "local"))),
 		S3: S3StorageConfig{

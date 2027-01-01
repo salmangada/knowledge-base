@@ -98,7 +98,6 @@ func RunPlannerEval(ctx context.Context, base *config.Config, data evaldata.Plan
 		pCtx := &chatPipelineContext{
 			request: &ChatRequest{Query: tc.Question, KnowledgeBaseIDs: []string{evalKB}, DocumentIDs: idsFor(tc.Selected, ids)},
 			userID:  "eval",
-			kbType:  "general",
 		}
 		for _, turn := range tc.History {
 			refs := make([]map[string]string, 0, len(turn.Cited))
@@ -277,7 +276,6 @@ func RunAnswerEval(ctx context.Context, base *config.Config, judgeModel string, 
 		res := AnswerEvalResult{Name: tc.Name, Question: tc.Question, Facts: tc.Facts, Unanswerable: tc.Unanswerable}
 		pCtx := &chatPipelineContext{
 			request:        &ChatRequest{Query: tc.Question},
-			kbType:         "general",
 			rewrittenQuery: tc.Question,
 			docTitles:      map[string]string{},
 			eventBus:       event.NewEventBus(),

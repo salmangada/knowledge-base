@@ -75,8 +75,19 @@ type Options struct {
 	MaxTokens   int     `json:"max_tokens,omitempty"`
 	NumCtx      int     `json:"num_ctx,omitempty"` // context window; honoured by Ollama only
 
+	// JSONSchema asks for a reply of this shape. Chat only, sent by OpenAI,
+	// Gemini and Ollama; the prompt must still describe the shape for the others.
+	JSONSchema *JSONSchema `json:"-"`
+
 	Tools      []Tool     `json:"-"` // ChatStream only, for clients that SupportsTools
 	ToolChoice ToolChoice `json:"-"`
+}
+
+// JSONSchema is the shape of a JSON reply. Every property must be required and
+// no others allowed, which OpenAI's strict mode needs.
+type JSONSchema struct {
+	Name   string
+	Schema json.RawMessage
 }
 
 // StreamChunk represents a single chunk from a streaming response.
