@@ -109,6 +109,7 @@ type ConnectionItem struct {
 // Evidence is one file's statement of a connection.
 type Evidence struct {
 	FactID     string            `json:"fact_id"`
+	Subject    string            `json:"subject,omitempty"` // whose connection it is, in search results
 	DocumentID string            `json:"document_id"`
 	Title      string            `json:"title"`
 	FileName   string            `json:"file_name"`

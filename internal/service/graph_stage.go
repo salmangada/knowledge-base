@@ -69,15 +69,22 @@ func (s *DocumentService) graphStages(ctx context.Context, doc *models.Document)
 
 const noGraphModel = "Finding people, companies and connections needs a model. Add a model key in Settings, then start it."
 
-// graphJob gathers what reading the document needs.
-func (s *DocumentService) graphJob(ctx context.Context, doc *models.Document) (graph.Job, error) {
+// GraphModel returns the model that the user in ctx chose, a nil client when
+// they have none.
+func (s *DocumentService) GraphModel(ctx context.Context) (llm.Client, string) {
 	provider, model := applyPreferences(ctx, s.base, "", "")
 	client := llm.ResolveContext(ctx, s.base, provider)
+	if client != nil && model == "" {
+		_, model = applyPreferences(ctx, s.base, string(client.Provider()), "")
+	}
+	return client, model
+}
+
+// graphJob gathers what reading the document needs.
+func (s *DocumentService) graphJob(ctx context.Context, doc *models.Document) (graph.Job, error) {
+	client, model := s.GraphModel(ctx)
 	if client == nil {
 		return graph.Job{}, &pauseError{reason: noGraphModel, needsKey: true}
-	}
-	if model == "" {
-		_, model = applyPreferences(ctx, s.base, string(client.Provider()), "")
 	}
 	chunks, err := s.chunkRepo.ListByDocumentID(ctx, doc.ID)
 	if err != nil {

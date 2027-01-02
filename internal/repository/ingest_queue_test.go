@@ -356,8 +356,9 @@ func TestChunkListWindows(t *testing.T) {
 		t.Fatalf("no IDs = %d chunks, %v", len(none), err)
 	}
 
-	var indexDef string
-	if err := db.GetContext(ctx, &indexDef, `SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_chunks_doc_chunk_index'`); err != nil {
+	// Only in this test's schema: others are dropped by tests that run at the same time.
+	var exists bool
+	if err := db.GetContext(ctx, &exists, `SELECT to_regclass('idx_chunks_doc_chunk_index') IS NOT NULL`); err != nil || !exists {
 		t.Fatalf("index from migration 000010 is missing: %v", err)
 	}
 }

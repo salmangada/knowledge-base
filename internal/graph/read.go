@@ -258,21 +258,131 @@ type factRow struct {
 	Action         string     `db:"action"`
 }
 
+// factSelect loads facts with their file and what the user said about them.
+const factSelect = `
+	SELECT f.id, f.document_id, f.section_id, f.subject_mention, f.object_mention, a.entity_id AS subject, b.entity_id AS object,
+		a.raw_name AS subject_name, b.raw_name AS object_name, f.type, f.props, f.dates, f.valid_from, f.valid_to, f.ongoing,
+		f.chunk_id, COALESCE(k.chunk_index, 0) AS chunk_index, f.page, f.quote, f.confidence, d.title, d.file_name, COALESCE(c.action, '') AS action
+	FROM graph_facts f
+	JOIN graph_mentions a ON a.id = f.subject_mention JOIN graph_mentions b ON b.id = f.object_mention
+	JOIN documents d ON d.id = f.document_id AND d.deleted_at IS NULL
+	LEFT JOIN chunks k ON k.id = f.chunk_id
+	LEFT JOIN graph_corrections c ON c.subject_entity = a.entity_id AND c.type = f.type AND c.object_entity = b.entity_id`
+
 // facts loads the visible facts of the entities, newest file first.
 func (s *Store) facts(ctx context.Context, sections, entityIDs []string, limit int) ([]factRow, error) {
 	var rows []factRow
-	err := s.db.SelectContext(ctx, &rows, `
-		SELECT f.id, f.document_id, f.section_id, f.subject_mention, f.object_mention, a.entity_id AS subject, b.entity_id AS object,
-			a.raw_name AS subject_name, b.raw_name AS object_name, f.type, f.props, f.dates, f.valid_from, f.valid_to, f.ongoing,
-			f.chunk_id, COALESCE(k.chunk_index, 0) AS chunk_index, f.page, f.quote, f.confidence, d.title, d.file_name, COALESCE(c.action, '') AS action
-		FROM graph_facts f
-		JOIN graph_mentions a ON a.id = f.subject_mention JOIN graph_mentions b ON b.id = f.object_mention
-		JOIN documents d ON d.id = f.document_id AND d.deleted_at IS NULL
-		LEFT JOIN chunks k ON k.id = f.chunk_id
-		LEFT JOIN graph_corrections c ON c.subject_entity = a.entity_id AND c.type = f.type AND c.object_entity = b.entity_id
+	err := s.db.SelectContext(ctx, &rows, factSelect+`
 		WHERE (a.entity_id = ANY($1) OR b.entity_id = ANY($1)) AND f.section_id = ANY($2)
 		ORDER BY d.created_at DESC, f.confidence DESC, f.id LIMIT $3`, pq.Array(entityIDs), pq.Array(sections), limit)
 	return rows, err
+}
+
+// factsByID loads the facts that are visible and not marked as wrong.
+func (s *Store) factsByID(ctx context.Context, sections, ids []string) (map[string]factRow, error) {
+	var rows []factRow
+	err := s.db.SelectContext(ctx, &rows, factSelect+` WHERE f.id = ANY($1) AND f.section_id = ANY($2)`, pq.Array(nonNil(ids)), pq.Array(sections))
+	out := make(map[string]factRow, len(rows))
+	for _, f := range rows {
+		if f.Action != ActionHide {
+			out[f.ID] = f
+		}
+	}
+	return out, err
+}
+
+// textMention is a thing whose file, or a part of it, has some words.
+type textMention struct {
+	Entity string
+	Evidence
+}
+
+// namedInText finds a name that is no known thing in the files' text, and the
+// things of a type that those parts are about.
+func (s *Store) namedInText(ctx context.Context, name, typ string, sections []string) ([]textMention, error) {
+	var chunks []struct {
+		ID         string `db:"id"`
+		DocumentID string `db:"document_id"`
+		Index      int    `db:"chunk_index"`
+		Content    string `db:"content"`
+		Metadata   string `db:"metadata"`
+		Title      string `db:"title"`
+		FileName   string `db:"file_name"`
+	}
+	if err := s.db.SelectContext(ctx, &chunks, `
+		SELECT c.id, c.document_id, c.chunk_index, c.content, COALESCE(c.metadata::text, '') AS metadata, d.title, d.file_name
+		FROM chunks c JOIN documents d ON d.id = c.document_id AND d.deleted_at IS NULL
+		WHERE d.knowledge_base_id = ANY($1) AND c.content ILIKE '%' || $2 || '%' ORDER BY d.created_at DESC, c.chunk_index LIMIT $3`,
+		pq.Array(sections), escapeLike(name), maxTextMentions); err != nil {
+		return nil, err
+	}
+	var hits []PassageHit
+	found := map[string]Evidence{}
+	for _, c := range chunks {
+		for _, l := range strings.Split(c.Content, "\n") {
+			if findWords(wordsOf(l), wordsOf(name)) >= 0 { // whole words only
+				hits = append(hits, PassageHit{DocumentID: c.DocumentID, ChunkID: c.ID})
+				found[c.ID] = Evidence{DocumentID: c.DocumentID, Title: c.Title, FileName: c.FileName, Page: chunkPage(c.Metadata),
+					ChunkID: c.ID, ChunkIndex: c.Index, Quote: clipQuote(plainText(l))}
+				break
+			}
+		}
+	}
+	at, err := s.entitiesIn(ctx, hits, typ, sections)
+	var out []textMention
+	seen := map[string]bool{}
+	for _, h := range hits {
+		for _, id := range at[h.ChunkID] {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, textMention{id, found[h.ChunkID]})
+			}
+		}
+	}
+	return out, err
+}
+
+// entitiesAt lists the things of a type that the passages are about, in their order.
+func (s *Store) entitiesAt(ctx context.Context, hits []PassageHit, typ string, sections []string) ([]string, error) {
+	at, err := s.entitiesIn(ctx, hits, typ, sections)
+	var out []string
+	for _, h := range hits {
+		for _, id := range at[h.ChunkID] {
+			if !slices.Contains(out, id) {
+				out = append(out, id)
+			}
+		}
+	}
+	return out, err
+}
+
+// entitiesIn maps each passage to the things of a type it is about: what its
+// file is about, or else what the passage names.
+func (s *Store) entitiesIn(ctx context.Context, hits []PassageHit, typ string, sections []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if len(hits) == 0 {
+		return out, nil
+	}
+	docs, chunks := make([]string, len(hits)), make([]string, len(hits))
+	for i, h := range hits {
+		docs[i], chunks[i] = h.DocumentID, h.ChunkID
+	}
+	var rows []struct {
+		Chunk  string `db:"chunk"`
+		Entity string `db:"entity"`
+	}
+	err := s.db.SelectContext(ctx, &rows, `
+		SELECT p.chunk, m.entity_id AS entity
+		FROM unnest($1::text[], $2::text[]) AS p(doc, chunk)
+		LEFT JOIN graph_documents g ON g.document_id = p.doc AND NOT g.removed
+		LEFT JOIN graph_mentions subject ON subject.id = g.subject_mention AND subject.type = $3
+		JOIN graph_mentions m ON m.document_id = p.doc AND m.type = $3 AND m.section_id = ANY($4)
+			AND (m.id = subject.id OR (subject.id IS NULL AND p.chunk = ANY(m.chunk_ids)))
+		ORDER BY m.raw_name, m.id`, pq.Array(docs), pq.Array(chunks), typ, pq.Array(sections))
+	for _, r := range rows {
+		out[r.Chunk] = append(out[r.Chunk], r.Entity)
+	}
+	return out, err
 }
 
 func (f factRow) evidence() Evidence {

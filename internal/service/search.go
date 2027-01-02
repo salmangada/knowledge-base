@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/salman/knowledge-base/internal/config"
+	"github.com/salman/knowledge-base/internal/graph"
 	"github.com/salman/knowledge-base/internal/models"
 	"github.com/salman/knowledge-base/internal/repository"
 	"github.com/salman/knowledge-base/internal/vectorstore"
@@ -218,6 +219,17 @@ func (s *SearchService) hydrateResults(ctx context.Context, results []*vectorsto
 // needsHydration reports whether r is a vector hit still waiting for its text.
 func needsHydration(r *vectorstore.SearchResult) bool {
 	return r.ChunkID != "" && r.Content == ""
+}
+
+// FindPassages lists the chunks closest to a question, for the order of Graph
+// search results. It asks no model beyond embedding the question.
+func (s *SearchService) FindPassages(ctx context.Context, question string, sections []string, limit int) ([]graph.PassageHit, error) {
+	found, err := s.HybridSearch(WithoutQueryExpansion(ctx), question, sections, limit)
+	out := make([]graph.PassageHit, len(found))
+	for i, r := range found {
+		out[i] = graph.PassageHit{DocumentID: r.DocumentID, ChunkID: r.ChunkID}
+	}
+	return out, err
 }
 
 // fuseRRF combines multiple ranked result lists with Reciprocal Rank Fusion.

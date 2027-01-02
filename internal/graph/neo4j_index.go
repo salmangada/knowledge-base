@@ -7,7 +7,8 @@ import (
 	"github.com/salman/knowledge-base/internal/graphdb"
 )
 
-// Neo4jIndex is the Index on a Neo4j server. This is the only file with Cypher.
+// Neo4jIndex is the Index on a Neo4j server. Only this file and
+// neo4j_search.go have Cypher.
 //
 //	(:Document {id, section_id, title}) -[:MENTIONS {section_id, document_id}]-> (:Entity {id, scope, kind, name})
 //	(:Entity) -[:<TYPE> {fact_id, document_id, section_id, from, to, ongoing, confidence}]-> (:Entity)

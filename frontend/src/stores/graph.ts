@@ -4,7 +4,7 @@ import * as graphApi from '../api/graph'
 import { deleteDocument } from '../api/documents'
 import { errorMessage } from './toast'
 import type { UploadItem } from './documents'
-import type { GraphDatabase, GraphSchema, GraphSection, GraphTemplate, SectionFile } from '../types/graph'
+import type { GraphDatabase, GraphSchema, GraphSection, GraphTemplate, SearchAnswer, SectionFile } from '../types/graph'
 
 export const FILES_PER_PAGE = 50
 // While files are being read the list refreshes this often, slower over time.
@@ -64,6 +64,8 @@ export const useGraphStore = defineStore('graph', () => {
   const uploads = ref<UploadItem[]>([])
   // The section page as last seen, with its filter and page: links go back to it.
   const lastSeen = ref({ sectionId: '', path: '' })
+  // The last answer of each section's search, so that Back does not ask again.
+  const searches = ref<Record<string, { query: string; everywhere: boolean; answer: SearchAnswer }>>({})
   const hasActiveFiles = computed(() => files.value.some(isActive))
 
   async function open(id: string) {
@@ -175,10 +177,11 @@ export const useGraphStore = defineStore('graph', () => {
     database.value = null
     templates.value = []
     lastSeen.value = { sectionId: '', path: '' }
+    searches.value = {}
   }
 
   return {
-    sections, database, templates, section, files, totalFiles, page, uploads, lastSeen, hasActiveFiles,
+    sections, database, templates, section, files, totalFiles, page, uploads, lastSeen, searches, hasActiveFiles,
     fetchSections, fetchTemplates, createSection, updateSection, saveSchema, refreshSection, deleteSection,
     open, close, fetchFiles, uploadFiles, dismissUpload, addText, removeFile, readAgain, refresh, reset,
   }

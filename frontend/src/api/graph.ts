@@ -1,7 +1,7 @@
 import api from './client'
 import type { Document } from '../types'
 import type {
-  EntityPage, EntitySummary, GraphDatabase, GraphReview, GraphSchema, GraphSection, GraphTemplate, SectionFile,
+  EntityPage, EntitySummary, GraphDatabase, GraphReview, GraphSchema, GraphSection, GraphTemplate, SearchAnswer, SearchForm, SectionFile,
 } from '../types/graph'
 
 export const listTemplates = () =>
@@ -54,6 +54,10 @@ export const extractAgain = (sectionId: string) =>
 // People & things
 export const listEntities = (params: { section?: string; type?: string; q?: string; across?: boolean; merge_with?: string; page?: number }) =>
   api.get<{ entities: EntitySummary[]; total: number; page: number; page_size: number }>('/graph/entities', { params })
+
+// A question in words, or its form after an edit, which asks no model.
+export const searchGraph = (data: { query: string; sections?: string[]; form?: SearchForm }) =>
+  api.post<SearchAnswer>('/graph/search', data)
 
 export const getEntity = (id: string) =>
   api.get<EntityPage>(`/graph/entities/${id}`)

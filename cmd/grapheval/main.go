@@ -5,6 +5,7 @@
 //
 //	go run ./cmd/grapheval -dry-run            # calls and cost, no model call
 //	go run ./cmd/grapheval                     # score the made-up documents
+//	go run ./cmd/grapheval -questions          # how questions to Graph search are understood
 //	go run ./cmd/grapheval -files tmp/resume   # show what real files give (no score)
 package main
 
@@ -53,6 +54,7 @@ func main() {
 	files := flag.String("files", "", "read the files in this folder instead, through DocReader; prints what was found, no score")
 	template := flag.String("template", "resume", "template for -files")
 	only := flag.String("only", "", "only documents whose id or file name starts with this")
+	questions := flag.Bool("questions", false, "test how search questions are understood instead (one short call each)")
 	dryRun := flag.Bool("dry-run", false, "print the number of model calls and the likely cost, and stop")
 	priceIn := flag.Float64("price-in", 0.15, "dollars per million input tokens, for -dry-run")
 	priceOut := flag.Float64("price-out", 0.60, "dollars per million output tokens, for -dry-run")
@@ -65,12 +67,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	docs, err := load(cfg, *files, *template, *only)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if len(docs) == 0 {
-		log.Fatal("no documents to read")
+	var docs []document
+	if !*questions {
+		if docs, err = load(cfg, *files, *template, *only); err != nil {
+			log.Fatal(err)
+		}
+		if len(docs) == 0 {
+			log.Fatal("no documents to read")
+		}
 	}
 	if *model == "" {
 		*model = os.Getenv("CHAT_MODEL")
@@ -78,7 +82,7 @@ func main() {
 	if *model == "" {
 		*model = "gpt-4o-mini"
 	}
-	if *dryRun {
+	if *dryRun && !*questions {
 		printCost(docs, *model, *priceIn, *priceOut)
 		return
 	}
@@ -87,7 +91,40 @@ func main() {
 		log.Fatal("OPENAI_API_KEY is not set")
 	}
 	client := llm.NewOpenAIClientWithModel(key, cfg.LLM.OpenAIBaseURL, *model)
+	if *questions {
+		askQuestions(client, *model)
+		return
+	}
 	run(docs, client, *model, *asJSON)
+}
+
+// askQuestions prints the questions that did not become the expected form.
+func askQuestions(client llm.Client, model string) {
+	sets, err := evaldata.LoadQuestions()
+	if err != nil {
+		log.Fatal(err)
+	}
+	right, all := 0, 0
+	for _, set := range sets {
+		tpl, ok := graph.TemplateByID(set.Template)
+		if !ok {
+			log.Fatalf("unknown template %q", set.Template)
+		}
+		for _, q := range set.Questions {
+			all++
+			form, notUsed, err := graph.ReadQuestion(context.Background(), client, model, tpl.Schema, q[0])
+			got := form.String()
+			if len(notUsed) > 0 {
+				got += " | " + strings.Join(notUsed, ", ")
+			}
+			if err == nil && strings.EqualFold(got, q[1]) {
+				right++
+				continue
+			}
+			fmt.Printf("%s\n  want %s\n  got  %s %v\n", q[0], q[1], got, err)
+		}
+	}
+	fmt.Printf("%s: %d of %d questions understood\n", model, right, all)
 }
 
 func load(cfg *config.Config, dir, templateID, only string) ([]document, error) {

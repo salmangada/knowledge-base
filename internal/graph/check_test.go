@@ -311,8 +311,15 @@ func TestReader_PromptAndShapeFollowTheSchema(t *testing.T) {
 		}
 	}
 	shape := string(f.opts[0].JSONSchema.Schema)
-	if !strings.Contains(shape, `"enum":["HAS_SKILL","WORKED_AT"]`) || !strings.Contains(shape, `"enum":["company","person","skill"]`) || f.opts[0].Model != "m1" {
-		t.Fatalf("shape %s", shape)
+	// Each type has only its own details; types without any share a shape.
+	for _, want := range []string{
+		`{"enum":["company","skill"],"type":"string"},"name":{"type":"string"},"details":{"type":"object","properties":{}`,
+		`{"enum":["person"],"type":"string"},"name":{"type":"string"},"details":{"type":"object","properties":{"email":`,
+		`{"enum":["HAS_SKILL","WORKED_AT"],"type":"string"}`,
+	} {
+		if !strings.Contains(shape, want) || f.opts[0].Model != "m1" {
+			t.Errorf("no %s in shape %s", want, shape)
+		}
 	}
 	// A model writes the fields in this order; an odd one spoils its answer.
 	last := -1
@@ -376,5 +383,59 @@ func TestCombine_TwoPeopleWithOneName(t *testing.T) {
 	})
 	if len(e.Entities) != 2 || e.Entities[0].Attrs["email"] != "a@example.com" || e.Entities[1].Attrs["email"] != "b@example.com" {
 		t.Fatalf("got %+v", e.Entities)
+	}
+}
+
+// A project has a title of its own; what someone built in a job does not.
+func TestCheck_TitledThingsNeedATitle(t *testing.T) {
+	s := testSchema()
+	s.EntityTypes["project"] = EntityType{Label: "Project", Kind: KindProduct, SameName: SameNameOwn, Titled: true}
+	for text, want := range map[string]bool{
+		"Order Map | Go | 2023":                        true,
+		"PROJECTS\n**Order Map**\nShows orders":        true,
+		"1. Order map: shows orders":                   true,
+		"- Order Map, a site for orders":               true,
+		"• Order Map":                                  true,
+		"Project: Order Map":                           true,
+		"2023 - Order Map":                             true,
+		"Built an order map on Kafka":                  false,
+		"- Built the order map":                        false,
+		"Engineer at Acme, order map":                  false,
+		"Wrote a cross-order map":                      false,
+		"- Built the order map\n\nProjects\nOrder Map": true,
+	} {
+		w := window(text)
+		e := checkReply(s, w, modelReply{Entities: []replyEntity{{Type: "project", Name: "Order Map"}}}, nil)
+		if (len(e.Entities) == 1) != want || (e.Dropped[dropNoTitle] == 1) == want {
+			t.Errorf("%q: kept %v, dropped %v", text, e.Entities, e.Dropped)
+		}
+	}
+}
+
+// The technologies of a project are skills of its owner, kept or not.
+func TestCheck_ListedDetailsAreConnectionsToo(t *testing.T) {
+	s := testSchema()
+	s.EntityTypes["project"] = EntityType{Label: "Project", Kind: KindProduct, SameName: SameNameOwn, Titled: true}
+	s.RelationTypes["WORKED_ON"] = RelationType{Label: "worked on", From: []string{"person"}, To: []string{"project"}, Attrs: []string{"tools", "summary"}, Lists: map[string]string{"tools": "HAS_SKILL"}}
+	skills := func(e Extraction) (out []string) {
+		for _, f := range e.Facts {
+			if f.Type == "HAS_SKILL" {
+				out = append(out, e.Entities[f.To].Name)
+			}
+		}
+		return out
+	}
+	reply := modelReply{Subject: "Asha Rao", Entities: []replyEntity{{Type: "person", Name: "Asha Rao"}, {Type: "project", Name: "Order Map"}},
+		Facts: []replyFact{{From: "Asha Rao", Type: "WORKED_ON", To: "Order Map", Line: 2, Attrs: replyDetails{"tools": "Go, React and Cobol", "summary": "shows orders"}}}}
+	e := checkReply(s, window("Asha Rao\nOrder Map: shows orders\nIn Go, with a React page"), reply, nil)
+	if got := e.Facts[0].Attrs; got["tools"] != "Go, React" || got["summary"] != "shows orders" {
+		t.Errorf("details %v", got)
+	}
+	if got := skills(e); !slices.Equal(got, []string{"Go", "React"}) {
+		t.Errorf("skills %v", got)
+	}
+	e = checkReply(s, window("Asha Rao\nBuilt the order map in Go"), reply, nil)
+	if got := skills(e); len(e.Facts) != 1 || !slices.Equal(got, []string{"Go"}) {
+		t.Errorf("without the project: %v, %+v", got, e.Facts)
 	}
 }

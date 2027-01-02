@@ -19,19 +19,23 @@ import (
 // and connections found in them. Every answer is built from the sections the
 // caller may see; anything else is 404.
 type GraphHandler struct {
-	store *graph.Store
-	files *service.DocumentService
-	sync  *graph.Syncer // nil without a graph database
+	store    *graph.Store
+	files    *service.DocumentService
+	sync     *graph.Syncer // nil without a graph database
+	searcher *graph.Searcher
+	keys     userKeys
 }
 
-func NewGraphHandler(store *graph.Store, files *service.DocumentService, sync *graph.Syncer) *GraphHandler {
-	return &GraphHandler{store: store, files: files, sync: sync}
+func NewGraphHandler(store *graph.Store, files *service.DocumentService, sync *graph.Syncer, searcher *graph.Searcher, keys userKeys) *GraphHandler {
+	return &GraphHandler{store: store, files: files, sync: sync, searcher: searcher, keys: keys}
 }
 
 const (
 	maxSectionName = 100
 	maxSectionText = 1000
 	graphPageSize  = 50
+	maxQuestion    = 500
+	maxConditions  = 10
 )
 
 func writeGraphError(c *gin.Context, err error) {
@@ -40,6 +44,10 @@ func writeGraphError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 	case errors.Is(err, graph.ErrSectionInUse), errors.Is(err, graph.ErrDecided), errors.Is(err, graph.ErrCannotMerge):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, graph.ErrEmptyQuestion):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case errors.Is(err, graph.ErrSearchOffline):
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 	default:
 		writeDocError(c, err)
 	}
@@ -336,6 +344,49 @@ func (h *GraphHandler) GetEntity(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, page)
+}
+
+// Search answers a question, or a form the user edited, from the sections
+// asked for (all of the caller's when none are).
+func (h *GraphHandler) Search(c *gin.Context) {
+	var req struct {
+		Query    string      `json:"query"`
+		Form     *graph.Form `json:"form"`
+		Sections []string    `json:"sections"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "The request could not be read"})
+		return
+	}
+	if len([]rune(req.Query)) > maxQuestion || (req.Form != nil && len(req.Form.Conditions)+len(req.Form.About) > maxConditions) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "The question is too long"})
+		return
+	}
+	userID := c.GetString("userID")
+	allowed, err := h.store.AllowedSections(c.Request.Context(), userID)
+	if err != nil {
+		writeGraphError(c, err)
+		return
+	}
+	q := graph.Question{Text: req.Query, Form: req.Form, Sections: graph.Narrow(allowed, req.Sections), Allowed: allowed}
+	if len(q.Sections) == 0 {
+		writeGraphError(c, graph.ErrNotFound)
+		return
+	}
+	ctx, err := h.keys.WithUserKeys(c.Request.Context(), userID)
+	if err != nil {
+		writeGraphError(c, err)
+		return
+	}
+	if req.Form == nil {
+		q.Client, q.Model = h.files.GraphModel(ctx)
+	}
+	answer, err := h.searcher.Search(ctx, q)
+	if err != nil {
+		writeGraphError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, answer)
 }
 
 const maxMerged = 20

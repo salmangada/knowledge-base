@@ -400,3 +400,99 @@ documents:
       - Rosa Bianchi | HAS_SKILL | Java
       - Rosa Bianchi | HAS_SKILL | Hibernate
       - Rosa Bianchi | HAS_SKILL | Oracle
+  - id: r21-project-section
+    title: talia_brandt.pdf
+    text: |
+      TALIA BRANDT
+      talia.brandt@example.de | Leipzig
+
+      EXPERIENCE
+      Lamna Healthcare, Backend Developer, Oct 2021 - Present
+      - Rewrote the appointment reminders in Kotlin and cut missed visits by a fifth
+      - Keeps the patient search running on Elasticsearch
+
+      PROJECTS
+      Tram Delay Map | Python, Leaflet | 2023
+      Shows which tram lines run late and by how much.
+      Recipe Scaler | Svelte
+      Converts a recipe to any number of guests.
+
+      SKILLS
+      Kotlin, Python, Elasticsearch, Docker
+    facts:
+      - Talia Brandt | WORKED_AT | Lamna Healthcare | 2021-10 to present
+      - Talia Brandt | WORKED_ON | Tram Delay Map | 2023
+      - Talia Brandt | WORKED_ON | Recipe Scaler
+      - Talia Brandt | HAS_SKILL | Kotlin
+      - Talia Brandt | HAS_SKILL | Python
+      - Talia Brandt | HAS_SKILL | Elasticsearch
+      - Talia Brandt | HAS_SKILL | Docker
+    optional: [Talia Brandt | HAS_SKILL | Leaflet, Talia Brandt | HAS_SKILL | Svelte]
+  - id: r22-projects-under-a-job
+    title: Emeka resume.docx
+    text: |
+      Emeka Obi
+      emeka.obi@example.ng
+
+      Work history
+      First Up Consultants - Software Consultant - 06/2020 to 09/2024
+      Project: Harvest Ledger
+      Tracks crop sales for village cooperatives. Built with Django and PostgreSQL.
+      Project: Clinic Queue
+      Tells patients by SMS when it is their turn. Flask, Redis.
+
+      Education
+      B.Sc. Mathematics, Riverbend University, 2016 to 2020
+    facts:
+      - Emeka Obi | WORKED_AT | First Up Consultants | 2020-06 to 2024-09
+      - Emeka Obi | WORKED_ON | Harvest Ledger
+      - Emeka Obi | WORKED_ON | Clinic Queue
+      - Emeka Obi | STUDIED_AT | Riverbend University | 2016 to 2020
+      - Emeka Obi | HAS_SKILL | Django
+      - Emeka Obi | HAS_SKILL | PostgreSQL
+      - Emeka Obi | HAS_SKILL | Flask
+      - Emeka Obi | HAS_SKILL | Redis
+  - id: r23-student
+    title: sofia-marin-cv.pdf
+    text: |
+      Sofia Marin
+      Final year student, sofia.marin@example.ro
+
+      Education
+      BEng Electronics, Carpathia Technical University, 2022 - present
+
+      Academic projects
+      1. Line-following robot: PID control in C++ on an STM32 board (spring 2024)
+      2. Library seat finder: Android app in Kotlin that shows free desks
+
+      Internship
+      Tailspin Toys, Firmware Intern, Jul 2024 - Sep 2024
+      Tested motor drivers and wrote test scripts in Python
+    facts:
+      - Sofia Marin | STUDIED_AT | Carpathia Technical University | 2022 to present
+      - Sofia Marin | WORKED_AT | Tailspin Toys | 2024-07 to 2024-09
+      - Sofia Marin | WORKED_ON | Line-following robot
+      - Sofia Marin | WORKED_ON | Library seat finder
+      - Sofia Marin | HAS_SKILL | C++
+      - Sofia Marin | HAS_SKILL | Kotlin
+      - Sofia Marin | HAS_SKILL | Python
+    optional: [Sofia Marin | HAS_SKILL | PID control, Sofia Marin | HAS_SKILL | STM32, Sofia Marin | HAS_SKILL | Android]
+  - id: r24-tasks-are-not-projects
+    title: viktor.pdf
+    text: |
+      Viktor Hale
+      viktor.hale@example.net
+
+      Proseware, Platform Engineer, Jan 2019 - Present
+      • Led the project to move the data warehouse from Oracle to Snowflake
+      • Built an internal deploy tool in Go used by twelve teams
+      • Worked on fraud alerts with Flink
+
+      Skills: Go, Snowflake, Oracle, Flink, Ansible
+    facts:
+      - Viktor Hale | WORKED_AT | Proseware | 2019-01 to present
+      - Viktor Hale | HAS_SKILL | Go
+      - Viktor Hale | HAS_SKILL | Snowflake
+      - Viktor Hale | HAS_SKILL | Oracle
+      - Viktor Hale | HAS_SKILL | Flink
+      - Viktor Hale | HAS_SKILL | Ansible

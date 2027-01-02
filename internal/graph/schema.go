@@ -54,6 +54,8 @@ type EntityType struct {
 	SameName string   `yaml:"same_name" json:"same_name"`
 	Attrs    []string `yaml:"attrs" json:"attrs,omitempty"`
 	Hint     string   `yaml:"hint" json:"hint,omitempty"`
+	// Titled things have a title of their own: a name inside a sentence is not one.
+	Titled bool `yaml:"titled" json:"titled,omitempty"`
 	// Aliases are other names for the same thing: usual name -> what people also write.
 	Aliases map[string][]string `yaml:"aliases" json:"aliases,omitempty"`
 }
@@ -66,6 +68,9 @@ type RelationType struct {
 	To      []string `yaml:"to" json:"to"`
 	Attrs   []string `yaml:"attrs" json:"attrs,omitempty"`
 	Dates   bool     `yaml:"dates" json:"dates,omitempty"`
+	// Lists are details that name other things: detail -> the connection they
+	// also are. A project's technologies are skills of its owner.
+	Lists map[string]string `yaml:"lists" json:"lists,omitempty"`
 }
 
 // Schema is what a section looks for in its documents.

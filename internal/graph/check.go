@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -56,6 +57,7 @@ func (e Extraction) SubjectOf() *Subject {
 const (
 	dropUnknownType   = "unknown type"
 	dropNotInText     = "name not in the document"
+	dropNoTitle       = "named in a sentence, not as a title"
 	dropDetail        = "detail not in the document"
 	dropUnknownLink   = "connection not allowed between these types"
 	dropNoThing       = "connects something not in the document"
@@ -114,6 +116,9 @@ func checkReply(s Schema, w Window, reply modelReply, subject *Subject) Extracti
 	for _, f := range reply.Facts {
 		c.addFact(f)
 	}
+	for _, f := range reply.Facts {
+		c.addListed(f)
+	}
 	return c.out
 }
 
@@ -133,6 +138,10 @@ func (c *checker) addEntity(e replyEntity) {
 	chunks := c.chunksNaming(name)
 	if len(NameForms(t.Kind, name).Names) == 0 || (len(chunks) == 0 && !isSubject) {
 		c.drop(dropNotInText)
+		return
+	}
+	if t.Titled && !c.isTitle(name) {
+		c.drop(dropNoTitle)
 		return
 	}
 	add := Entity{
@@ -195,6 +204,28 @@ func (c *checker) chunksNaming(name string) []string {
 		}
 	}
 	return out
+}
+
+// beforeTitleRe is what may stand before a title on its line: nothing, a
+// number, or anything that ends in a label, bullet or divider.
+var beforeTitleRe = regexp.MustCompile(`^(?:\d+[.)]|.*[:|•·●▪◦–—]|.*\s-|-)?$`)
+
+// isTitle reports whether the name stands as a title somewhere in the text.
+func (c *checker) isTitle(name string) bool {
+	needle := wordsOf(name)
+	for _, p := range c.passages {
+		for i := 0; i+len(needle) <= len(p.words); i++ {
+			if !slices.Equal(p.words[i:i+len(needle)], needle) {
+				continue
+			}
+			at := p.tokens[i].start
+			before := p.Text[strings.LastIndexByte(p.Text[:at], '\n')+1 : at]
+			if beforeTitleRe.MatchString(strings.Trim(before, " \t\r*_#>[(\"'“‘`")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkedDetails keeps the allowed details whose value is in the text.
@@ -415,13 +446,56 @@ func (c *checker) addFact(f replyFact) {
 	near := c.nearby(p)
 	fact := Fact{
 		From: from, To: to, Type: f.Type, ChunkID: p.ChunkID, Page: p.Page, Confidence: confidence,
-		Attrs: c.checkedDetails(f.Attrs, r.Attrs, near),
+		Attrs: c.factDetails(f, r, near),
 		Quote: clipQuote(plainText(p.Text[p.tokens[at].start:p.tokens[at+length-1].end])),
 	}
 	if r.Dates {
 		fact.Dates, fact.Period = c.checkedDates(f, near)
 	}
 	c.out.Facts = append(c.out.Facts, fact)
+}
+
+// factDetails checks a connection's details. One that lists things is checked
+// name by name, as the text may have other words between them.
+func (c *checker) factDetails(f replyFact, r RelationType, text []string) map[string]string {
+	plain, listed := maps.Clone(f.Attrs), map[string]string{}
+	for detail := range r.Lists {
+		var proven []string
+		for _, name := range listParts(plain[detail]) {
+			if containsText(text, wordsOf(name)) {
+				proven = append(proven, name)
+			}
+		}
+		if delete(plain, detail); len(proven) > 0 && slices.Contains(r.Attrs, detail) {
+			listed[detail] = strings.Join(proven, ", ")
+		}
+	}
+	out := c.checkedDetails(plain, r.Attrs, text)
+	if out == nil && len(listed) > 0 {
+		return listed
+	}
+	maps.Copy(out, listed)
+	return out
+}
+
+// addListed adds the connections that a detail stands for, such as the skills
+// in a project's technologies, also when the project itself was not kept.
+func (c *checker) addListed(f replyFact) {
+	lists := c.schema.RelationTypes[f.Type].Lists
+	for _, detail := range sortedKeys(lists) {
+		for _, name := range listParts(f.Attrs[detail]) {
+			if _, ok := c.schema.RelationTypes[lists[detail]]; ok && len(c.chunksNaming(name)) > 0 {
+				c.addFact(replyFact{From: f.From, Type: lists[detail], To: name, Line: f.Line})
+			}
+		}
+	}
+}
+
+var listSepRe = regexp.MustCompile(`\s*[,;|•]\s*(?:and\s+)?|\s+(?:and|&)\s+`)
+
+// listParts splits "Go, React and Kafka" into its names.
+func listParts(s string) []string {
+	return slices.DeleteFunc(listSepRe.Split(strings.TrimSpace(s), -1), func(p string) bool { return p == "" })
 }
 
 func clipQuote(s string) string {
