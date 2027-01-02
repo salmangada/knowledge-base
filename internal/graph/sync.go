@@ -33,6 +33,16 @@ func NewSyncer(store *Store, index Index) *Syncer {
 // Connected reports whether the last pass reached the graph database.
 func (y *Syncer) Connected() bool { return y != nil && y.connected.Load() }
 
+// Finder returns what follows connections, when the graph database answers.
+// It is safe on a nil Syncer.
+func (y *Syncer) Finder() (Finder, bool) {
+	if !y.Connected() {
+		return nil, false
+	}
+	f, ok := y.index.(Finder)
+	return f, ok
+}
+
 // Wake starts a pass now. It is safe on a nil Syncer (no graph database).
 func (y *Syncer) Wake() {
 	if y == nil {

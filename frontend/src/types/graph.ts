@@ -15,6 +15,8 @@ export interface EntityType {
   same_name: SameName
   attrs?: string[]
   hint?: string
+  /** Only things with a title of their own, not ones named in a sentence. */
+  titled?: boolean
   /** Other names for the same thing: usual name -> what people also write. */
   aliases?: Record<string, string[]>
 }
@@ -82,6 +84,8 @@ export interface EntitySummary {
 
 export interface Evidence {
   fact_id: string
+  /** In search results: whose connection it is. */
+  subject?: string
   document_id: string
   title: string
   file_name: string
@@ -156,6 +160,75 @@ export interface EntityPage extends EntitySummary {
   /** How to show it, for what the files are about. */
   profile?: { headline?: string; parts: ProfilePart[] }
   versions?: ProfileVersion[]
+}
+
+/** A name in a question and the known things it stands for. */
+export interface NamedThing {
+  name: string
+  /** None: it is looked for in the files' text. */
+  ids: string[]
+  known?: string
+  /** What else it could be. */
+  options?: EntitySummary[]
+}
+
+export interface SearchCondition extends NamedThing {
+  connection: string
+  inverse?: boolean
+  ongoing?: boolean
+  label: string
+}
+
+/** A question as it was understood; it can be changed and sent back. */
+export interface SearchForm {
+  action: 'find' | 'together' | 'similar' | 'path' | 'shared'
+  type?: string
+  conditions?: SearchCondition[]
+  about?: NamedThing[]
+  connection?: string
+  same_time?: boolean
+}
+
+export interface SearchReason {
+  label: string
+  name: string
+  entity?: EntitySummary
+  /** The words are in the file, but not as a connection. */
+  in_text?: boolean
+  sources: Evidence[]
+}
+
+export interface SearchResult {
+  entity: EntitySummary
+  /** The other one of a pair. */
+  with?: EntitySummary
+  matched: number
+  wanted: number
+  missing?: string[]
+  why?: SearchReason[]
+}
+
+export interface PathStep {
+  from: EntitySummary
+  to: EntitySummary
+  label: string
+  source: Evidence
+}
+
+export interface SearchAnswer {
+  form: SearchForm
+  /** False: only the known names in the question were looked up. */
+  by_model: boolean
+  no_model: boolean
+  not_used: string[]
+  unknown: string[]
+  results: SearchResult[]
+  total: number
+  /** Nothing fits: these come nearest by text. */
+  closest?: boolean
+  /** Files that were read but cannot be searched yet. */
+  waiting?: number
+  paths?: PathStep[][]
 }
 
 export interface ReviewSide {

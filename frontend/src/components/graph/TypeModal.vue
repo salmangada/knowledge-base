@@ -85,6 +85,7 @@ function remove() {
           <BaseInput :model-value="form.type.hint ?? ''" label="What counts as one" placeholder="e.g. An employer, not a client" :maxlength="300" @update:model-value="form.type.hint = $event" />
           <BaseInput :model-value="form.type.plural ?? ''" label="Name for several" placeholder="e.g. Companies" :maxlength="60" @update:model-value="form.type.plural = $event" />
           <BaseSelect :model-value="form.type.same_name" label="When two have the same name" :options="sameName" @update:model-value="form.type.same_name = $event as EntityType['same_name']" />
+          <BaseToggle :model-value="form.type.titled ?? false" label="Only with a title of its own" @update:model-value="form.type.titled = $event" />
           <div v-if="identifying.length">
             <span class="mb-1.5 block text-sm font-medium text-gray-700">Always the same one if equal</span>
             <label v-for="d in identifying" :key="d" class="mr-4 inline-flex items-center gap-1.5 text-sm text-gray-700">

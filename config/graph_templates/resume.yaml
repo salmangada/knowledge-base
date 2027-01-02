@@ -27,7 +27,7 @@ entity_types:
     plural: Skills
     kind: topic
     same_name: merge
-    hint: One technology, tool, language or method per entity, in its short usual form. Not soft skills.
+    hint: One technology, tool, language or method per entity, in its short usual form, also when it is named in the text of a job or a project. Not soft skills.
     aliases: # usual name: [what people also write]
       Kubernetes: [K8s]
       JavaScript: [JS]
@@ -70,7 +70,8 @@ entity_types:
     plural: Projects
     kind: product
     same_name: own
-    hint: A piece of work the resume lists as a project, by its title. Not an employer, and not a tool it uses.
+    titled: true
+    hint: Only what the resume lists as a project under a title of its own. Name it by that title, without the tools. What someone built or did in a job is not a project, and a tool is a skill.
 relation_types:
   WORKED_AT:
     label: worked at
@@ -104,6 +105,7 @@ relation_types:
     to: [project]
     attrs: [role, technologies, summary]
     dates: true
+    lists: {technologies: HAS_SKILL}
 # How a candidate's page looks. Each of their resumes is a version.
 profile:
   headline: headline

@@ -6,6 +6,7 @@ import BaseSpinner from '../components/ui/BaseSpinner.vue'
 import BaseEmptyState from '../components/ui/BaseEmptyState.vue'
 import Breadcrumbs from '../components/graph/Breadcrumbs.vue'
 import KindIcon from '../components/graph/KindIcon.vue'
+import SearchPanel from '../components/graph/SearchPanel.vue'
 import ThingsList from '../components/graph/ThingsList.vue'
 import SectionFiles from '../components/graph/SectionFiles.vue'
 import ReviewList from '../components/graph/ReviewList.vue'
@@ -24,9 +25,10 @@ const { query, text, set } = usePageQuery()
 const id = String(route.params.id)
 const error = ref('')
 
-type Tab = 'things' | 'files' | 'review' | 'settings'
+type Tab = 'things' | 'search' | 'files' | 'review' | 'settings'
 const tabs = computed(() => [
   { key: 'things' as Tab, label: 'People & things' },
+  { key: 'search' as Tab, label: 'Search' },
   { key: 'files' as Tab, label: 'Files', n: store.section?.files },
   { key: 'review' as Tab, label: 'To review', n: store.section?.reviews, attention: true },
   { key: 'settings' as Tab, label: 'Settings' },
@@ -38,7 +40,7 @@ const tab = computed<Tab>(() => tabs.value.find((t) => t.key === text('tab'))?.k
 /** Another tab starts without the filter and page of this one. */
 function show(next: Tab) {
   if (next === tab.value) return
-  set({ tab: next, type: undefined, q: undefined, page: undefined }, 'push')
+  set({ tab: next, type: undefined, q: undefined, page: undefined, ask: undefined }, 'push')
 }
 
 // A thing's page links back to this list as it is now.
@@ -91,6 +93,7 @@ onUnmounted(() => store.close())
       </nav>
       <div class="pt-5">
         <ThingsList v-if="tab === 'things'" :section="store.section" />
+        <SearchPanel v-else-if="tab === 'search'" :section="store.section" />
         <SectionFiles v-else-if="tab === 'files'" />
         <ReviewList v-else-if="tab === 'review'" :section-id="store.section.id" />
         <SectionSettings v-else :section="store.section" />

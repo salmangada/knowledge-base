@@ -49,7 +49,7 @@ func newGraphAPI(t *testing.T) *graphAPI {
 	store := graph.NewStore(db)
 	files.SetGraph(graph.NewBuilder(store, nil, 0))
 	r := NewRouter("secret", Options{MaxBodyBytes: 1 << 20, MaxUploadBytes: 2 << 20}, nil, handler.NewDocumentHandler(files), nil, nil,
-		handler.NewKnowledgeBaseHandler(kbs, files), nil, nil, nil, nil, nil, handler.NewGraphHandler(store, files, nil))
+		handler.NewKnowledgeBaseHandler(kbs, files), nil, nil, nil, nil, nil, handler.NewGraphHandler(store, files, nil, graph.NewSearcher(store, nil, nil), allKeys{}))
 	return &graphAPI{t: t, r: r, store: store, docs: docs}
 }
 
@@ -151,6 +151,7 @@ func TestGraph_EveryRouteIsClosedToOtherUsers(t *testing.T) {
 		{"POST /graph/sections/:id/documents", section + "/documents", form, false},
 		{"POST /graph/sections/:id/text", section + "/text", `{"title":"t","text":"x"}`, false},
 		{"POST /graph/sections/:id/extract-again", section + "/extract-again", "", false},
+		{"POST /graph/search", "/graph/search", `{"query":"Secret Corp","sections":["` + sec.ID + `"]}`, false},
 		{"GET /graph/entities", "/graph/entities", "", true},
 		{"GET /graph/entities", "/graph/entities?section=" + sec.ID, "", false},
 		{"POST /graph/entities/merge", "/graph/entities/merge", `{"ids":["` + entity + `","x"]}`, false},

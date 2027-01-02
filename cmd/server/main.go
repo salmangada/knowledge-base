@@ -192,7 +192,7 @@ func main() {
 		evalHandler,
 		deepResearchHandler,
 		handler.NewFeedbackHandler(repository.NewFeedbackRepository(db)),
-		handler.NewGraphHandler(graphStore, docSvc, graphSync),
+		handler.NewGraphHandler(graphStore, docSvc, graphSync, graph.NewSearcher(graphStore, graphSync, searchSvc), settingsSvc),
 	)
 
 	// 12. Create upload directory (also used to read files saved before a switch to MinIO)

@@ -68,3 +68,20 @@ func LoadGraph() ([]GraphSet, error) {
 	}
 	return out, nil
 }
+
+//go:embed questions.yaml
+var questionsYAML []byte
+
+// QuestionSet is a list of questions to a section, each with the search form
+// it should become.
+type QuestionSet struct {
+	Template  string      `yaml:"template"`
+	Questions [][2]string `yaml:"questions"`
+}
+
+// LoadQuestions returns the questions of the search test.
+func LoadQuestions() ([]QuestionSet, error) {
+	var out []QuestionSet
+	err := yaml.Unmarshal(questionsYAML, &out)
+	return out, err
+}

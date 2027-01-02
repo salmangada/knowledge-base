@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { EntityPage, Evidence, ProfilePart, ProfileVersion } from '../../types/graph'
-import { droppedIn, duration, entriesOf, listed, monthsOf, period, rowsOf, timeOf, totalMonths, valuesOf } from './profile'
+import { droppedIn, duration, entriesOf, listed, monthsOf, mayOverlap, overlap, period, rowsOf, timeOf, totalMonths, valuesOf } from './profile'
 
 const says = (doc: string, over: Partial<Evidence> = {}): Evidence => ({
   fact_id: `${doc}-f`, document_id: doc, title: doc, file_name: doc, chunk_id: 'c', chunk_index: 0, quote: 'q', ...over,
@@ -96,6 +96,21 @@ describe('time', () => {
 it('lists each email of the versions once', () => {
   const with_ = (no: number, email?: string) => ({ ...version(no, `${no}`), details: email ? { email } : {} }) as ProfileVersion
   expect(valuesOf([with_(4, 'new@x.com'), with_(3), with_(2, 'old@x.com'), with_(1, 'New@x.com')], 'email')).toEqual(['new@x.com', 'old@x.com'])
+})
+
+it('tells how long two were there together', () => {
+  const said = (subject: string, from: string, to: string, dates: string) => ({ ...job('d', '', from, to, dates), subject })
+  const now = new Date(2024, 11, 15)
+  const a = said('a', '2020-01-01', '2023-06-30', 'Jan 2020 - Jun 2023')
+  expect(overlap([a, said('b', '2022-03-01', '', 'Mar 2022 - Present')], now)).toBe('1 yr 4 mos')
+  expect(overlap([a, a, said('b', '2022-03-01', '', 'Mar 2022 - Present')], now)).toBe('1 yr 4 mos') // two resumes say so
+  expect(overlap([a, said('b', '2023-07-01', '', 'Jul 2023 - Present')], now)).toBe('')
+  expect(overlap([a, said('b', '2021-01-01', '2023-12-31', '2021 - 2023')], now)).toBe('about 2 yrs')
+  expect(overlap([a], now)).toBe('')
+  const years = [said('a', '2020-01-01', '2023-12-31', '2020 - 2023'), said('b', '2023-01-01', '', '2023 - Present')]
+  expect(overlap(years, now)).toBe('')
+  expect(mayOverlap(years)).toBe(true)
+  expect(mayOverlap([a, said('b', '2023-07-01', '', 'Jul 2023 - Present')])).toBe(false)
 })
 
 it('splits technologies', () => {

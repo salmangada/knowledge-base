@@ -2,7 +2,6 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import * as graphApi from '../api/graph'
-import { getDocument } from '../api/documents'
 import BaseSpinner from '../components/ui/BaseSpinner.vue'
 import BaseEmptyState from '../components/ui/BaseEmptyState.vue'
 import BaseButton from '../components/ui/BaseButton.vue'
@@ -15,9 +14,8 @@ import MergeDialog from '../components/graph/MergeDialog.vue'
 import ProfileView from '../components/graph/ProfileView.vue'
 import { useGraphStore } from '../stores/graph'
 import { errorMessage, useToastStore } from '../stores/toast'
-import type { CitedPassage } from '../components/citation'
-import type { Document } from '../types'
-import type { ConnectionItem, EntityPage, Evidence, MentionedIn } from '../types/graph'
+import type { ConnectionItem, EntityPage, MentionedIn } from '../types/graph'
+import { useSourceFile } from '../components/graph/sourceFile'
 import { MATCHED_BY, count, sentence } from '../components/graph/words'
 
 const route = useRoute()
@@ -74,21 +72,7 @@ const links = computed(() => {
 })
 const sectionName = (sectionId: string) => thing.value?.appears_in.find((s) => s.section_id === sectionId)?.name ?? ''
 
-// ---- Reading a source ----
-const opened = ref<{ document: Document; cited?: CitedPassage } | null>(null)
-let openRequest = 0
-
-async function open(documentId: string, cited?: CitedPassage) {
-  const mine = ++openRequest
-  try {
-    const { data } = await getDocument(documentId)
-    if (mine === openRequest) opened.value = { document: data, cited }
-  } catch (err) {
-    toast.error('Could not open the file', errorMessage(err))
-  }
-}
-const openSource = (s: Evidence) =>
-  open(s.document_id, { chunkId: s.chunk_id, chunkIndex: s.chunk_index, page: s.page, text: s.quote, quote: s.quote })
+const { opened, open, openSource } = useSourceFile()
 
 // ---- Corrections ----
 async function correct(item: ConnectionItem, action: 'hide' | 'confirm' | 'clear') {

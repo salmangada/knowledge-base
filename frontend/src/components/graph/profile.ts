@@ -73,6 +73,24 @@ export function timeOf(said: Evidence[], now = new Date()): string {
   return `about ${duration(Math.max(1, Math.round(months / 12)) * 12)}`
 }
 
+/** How long two had the same thing at once: "1 yr 2 mos", "" when unknown or never. */
+export function overlap(sources: Evidence[], now = new Date()): string {
+  const people = [...new Set(sources.map((s) => s.subject))]
+  const known = sources.filter((s) => monthsOf(s, now))
+  const [a, b] = people.map((p) => known.filter((s) => s.subject === p).map((s) => monthsOf(s, now)!))
+  if (people.length !== 2 || !a.length || !b.length) return ''
+  const shared = a.flatMap(([from, to]) => b.map(([f, t]): [number, number] => [Math.max(from, f), Math.min(to, t)])).filter(([from, to]) => to >= from)
+  const months = totalMonths(shared)
+  if (!months || known.every(hasMonths)) return duration(months)
+  return months < 12 ? 'less than a year' : `about ${duration(Math.round(months / 12) * 12)}`
+}
+
+/** Whether two share at least a year, as "2020 - 2023" and "2023 - Present" do. */
+export function mayOverlap(sources: Evidence[]): boolean {
+  const end = (s: Evidence) => (s.ongoing ? '9999' : (s.to ?? ''))
+  return sources.some((a) => sources.some((b) => a.subject !== b.subject && !!a.from && !!b.from && a.from <= end(b) && b.from <= end(a)))
+}
+
 /** A detail's values in the versions, each once, the newest first. */
 export const valuesOf = (versions: ProfileVersion[], detail: string): string[] =>
   versions.map((v) => v.details[detail]).filter((value, i, all) => value && all.findIndex((v) => plain(v) === plain(value)) === i)

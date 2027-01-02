@@ -41,3 +41,43 @@ type IndexFact struct {
 	Ongoing    bool    `db:"ongoing"`
 	Confidence float64 `db:"confidence"`
 }
+
+// Finder follows connections in the graph database. Each question may use
+// only the connections of the given sections.
+type Finder interface {
+	// Find returns things of a kind that meet the conditions, those that meet
+	// the most first.
+	Find(ctx context.Context, kind Kind, conditions []FindCondition, sections []string) ([]Match, error)
+	// Together returns who has the same thing at the other end of a connection,
+	// if asked only at the same time, the longest first. Without an id it
+	// returns every such pair.
+	Together(ctx context.Context, id, connection string, sameTime bool, sections []string) ([]Match, error)
+	// Similar returns things of the same kind that share the most; what few
+	// share counts more.
+	Similar(ctx context.Context, id string, sections []string) ([]Match, error)
+	// Paths returns the shortest ways from one thing to another as the facts
+	// along them.
+	Paths(ctx context.Context, from, to string, sections []string) ([][]string, error)
+}
+
+// FindCondition is met by a thing connected to one of the entities.
+type FindCondition struct {
+	Connection string // "" for any
+	Inverse    bool   // the entity is the one the connection starts from
+	Ongoing    bool   // only what still goes on
+	Entities   []string
+}
+
+// Match is a thing that was found and the facts that show why.
+type Match struct {
+	ID   string
+	With string // the other one of a pair, for Together
+	Hits []Hit
+}
+
+// Hit is one reason: the condition that is met, or the thing that is shared.
+type Hit struct {
+	Condition int // place in the conditions, for Find
+	Shared    string
+	Facts     []string
+}

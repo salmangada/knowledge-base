@@ -108,6 +108,7 @@ func NewRouter(
 			g.POST("/sections/:id/documents", graphHandler.Upload)
 			g.POST("/sections/:id/text", graphHandler.AddText)
 			g.POST("/sections/:id/extract-again", graphHandler.ExtractAgain)
+			g.POST("/search", graphHandler.Search)
 			g.GET("/entities", graphHandler.ListEntities)
 			g.POST("/entities/merge", graphHandler.Merge)
 			g.GET("/entities/:id", graphHandler.GetEntity)
